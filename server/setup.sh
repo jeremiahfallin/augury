@@ -15,7 +15,7 @@ ROOT=/mnt/nvme/appdata/ppokemon-rl
 ENGINE_REPO=/mnt/nvme/appdata/ppokemon/repo
 mkdir -p "$ROOT/cache/home"
 # Git runs in the container (server/run.sh git pull), which sees the shared repository under /work.
-git -C "$ROOT/ppokemon-rl" remote set-url origin /work/ppokemon-rl.git
+git -c safe.directory="$ROOT/ppokemon-rl" -C "$ROOT/ppokemon-rl" remote set-url origin /work/ppokemon-rl.git
 if [ ! -d "$ROOT/ppokemon-engine/.git" ]; then
   git -c safe.directory='*' clone -q "$ENGINE_REPO" "$ROOT/ppokemon-engine"
   git -C "$ROOT/ppokemon-engine" checkout -q --detach origin/agent-accepted
