@@ -6,6 +6,8 @@ import secrets
 import subprocess
 from pathlib import Path
 
+import ppk_py
+
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 ENGINE_DIR = Path(os.environ.get("PPK_ENGINE_DIR", PROJECT_DIR.parent / "ppokemon-engine"))
 
@@ -28,3 +30,8 @@ def engine_commit() -> str:
 def random_seed(rng: random.Random | None = None) -> str:
     """A Showdown PRNG seed (`sodium,` and 32 hex digits), as `Env` and `random_team` take."""
     return "sodium," + (rng.randbytes(16).hex() if rng else secrets.token_hex(16))
+
+
+def new_battle(rng: random.Random | None = None) -> ppk_py.Env:
+    """A battle between two random legal teams. Same seeds, same battle."""
+    return ppk_py.Env(random_seed(rng), ppk_py.random_team(random_seed(rng)), ppk_py.random_team(random_seed(rng)))

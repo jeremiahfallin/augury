@@ -10,16 +10,31 @@ requires-python = ">=3.13"
 dependencies = [
     "numpy>=2",
     "ppk-py",
+    "torch>=2.14",
 ]
 
 [project.scripts]
 ppk-example = "ppokemon_rl.example:main"
+ppk-train = "ppokemon_rl.ppo:main"
+ppk-eval = "ppokemon_rl.evaluate:main"
 
 [tool.uv.sources]
 # The engine's Python bindings, built from the sibling checkout. Move that checkout with
 # upgrade_engine.py, never by hand.
 ppk-py = { path = "../ppokemon-engine/crates/py" }
+torch = { index = "pytorch-cu130" }
 
 [build-system]
 requires = ["uv_build>=0.11.26,<0.12.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[[tool.uv.index]]
+# CUDA 13.0 builds of PyTorch, for Windows (the PC) and Linux (the server's container) alike.
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

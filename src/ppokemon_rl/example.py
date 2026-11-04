@@ -15,7 +15,7 @@ from collections import Counter
 import numpy as np
 import ppk_py
 
-from .engine import engine_commit, random_seed
+from .engine import engine_commit, new_battle
 from .samples import SampleWriter
 
 SIDES = ("p1", "p2")
@@ -25,11 +25,6 @@ def pick(env: ppk_py.Env, side: str, rng: random.Random) -> str | None:
     """The policy: a random legal choice, or None when `side` has nothing to decide (a wait)."""
     choices = env.legal_choices(side)
     return rng.choice(choices) if choices else None
-
-
-def new_battle(rng: random.Random) -> ppk_py.Env:
-    """A battle between two random legal teams. Same seeds, same battle."""
-    return ppk_py.Env(random_seed(rng), ppk_py.random_team(random_seed(rng)), ppk_py.random_team(random_seed(rng)))
 
 
 def play(env: ppk_py.Env, rng: random.Random, max_decisions: int = 500) -> int:

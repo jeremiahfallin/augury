@@ -20,6 +20,9 @@ The engine's Python bindings (`ppk_py`) are built from `../ppokemon-engine/crate
 
 ```
 uv run ppk-example                          # a short tour of the engine API (src/ppokemon_rl/example.py)
+uv run ppk-train                            # train the PPO agent by self-play (see below)
+uv run ppk-eval runs/<run>/latest.pt        # play a checkpoint against a random player
+uv run pytest                               # tests, including the observation layout check
 uv run --no-project upgrade_engine.py       # move to the newest stable engine and rebuild
 uv run --no-project upgrade_engine.py --status
 ```
@@ -37,6 +40,42 @@ uv run --no-project upgrade_engine.py --status
 - Engine API: see `example.py`, and in the engine repository `crates/py/src/lib.rs`,
   `crates/py/tests/test_env.py`, `docs/OBSERVATION.md` and `docs/RL_TRAINING.md`.
 
+## The PPO agent
+
+A starter: PPO with self-play, a small network (about 2M parameters), and the reward only
+at the end of a battle (+1 win, -1 loss). `uv run ppk-train --help` lists the settings.
+`uv run ppk-train --updates 20` is a one-minute check that it learns: on the PC it goes
+from 50% to about 80% against a random player.
+
+- `features.py`: the engine's observation vector (`observation_array`, laid out as in the
+  engine's `docs/OBSERVATION.md`) as network inputs: dex ids become learned embeddings,
+  other values symlog'd, split into a global row and one row per Pokémon. The layout is
+  pinned to the engine's `OBSERVATION_LEN`; training refuses to start when it changes, and
+  `_layout()` needs updating from the new OBSERVATION.md (`tests/test_features.py` checks
+  it against the dict observation).
+- `actions.py`: a legal choice string ("move rockslide -1 mega, switch 3", "team 3, 5, 1, 2")
+  is scored as a sum of logits from one 119-wide vector, one per active slot (or per picked
+  Pokémon at team preview), and the policy is a softmax over exactly the legal choices.
+- `agent.py`: the network. One MLP per row kind, shared across the six team slots, then a
+  trunk with policy and value heads.
+- `arena.py`: many battles at once, each side played by a batched player (the policy, or
+  random), with one network forward per decision round.
+- `ppo.py`: the training loop (`ppk-train`). Every 10 updates it plays 400 battles against
+  a random player and against its own snapshot from the previous evaluation.
+- `evaluate.py`: `ppk-eval`, a checkpoint against a random player or another checkpoint.
+
+A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `metrics.jsonl`,
+checkpoints (`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if the engine panicked (a
+battle record plus the choices that panicked it, for an engine bug report). Battles go to
+the fuzz campaign through `SampleWriter` when `$PPK_SAMPLES_DIR` is set.
+
+Where to take it next: an opponent pool of past checkpoints (self-play against only the
+current policy can cycle and forget), a stronger fixed opponent than random to measure
+against (a simple damage heuristic), a policy head that scores a move by its embedding
+rather than its slot (so what it learns about a move carries over between Pokémon), and
+rollout throughput (one Python process plays about 7,500 decisions/s in self-play, mostly
+spent reading choice strings and stepping; worker processes would multiply it).
+
 ## On the server
 
 Training runs in a container (the host has no Python): `server/run.sh <command>` runs a
@@ -49,6 +88,7 @@ cd /mnt/nvme/appdata/ppokemon-rl/ppokemon-rl
 server/run.sh git pull                                   # after pushing from the PC
 server/run.sh uv run ppk-example
 server/run.sh uv run --no-project upgrade_engine.py
+nohup server/run.sh uv run ppk-train --run NAME > /tmp/ppk-train-NAME.out 2>&1 &   # detached; progress in runs/NAME/train.log
 ```
 
 First-time setup (done on 2026-11-04):
