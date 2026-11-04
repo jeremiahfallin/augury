@@ -21,5 +21,12 @@ if [ ! -d "$ROOT/ppokemon-engine/.git" ]; then
   git -C "$ROOT/ppokemon-engine" checkout -q --detach origin/agent-accepted
 fi
 chown -R 1000:1000 "$ROOT"
+# The PC pushes as root over ssh, and git only works in repositories owned by its own user:
+# the shared repository stays root's, and the container's git (uid 1000) trusts it.
+chown -R root:root "$ROOT/ppokemon-rl.git"
+GITCONFIG="$ROOT/cache/home/.gitconfig"
+git config --file "$GITCONFIG" --get-all safe.directory 2>/dev/null | grep -qx /work/ppokemon-rl.git ||
+  git config --file "$GITCONFIG" --add safe.directory /work/ppokemon-rl.git
+chown 1000:1000 "$GITCONFIG"
 docker build -q -t ppk-rl "$ROOT/ppokemon-rl/server"
 echo "Ready. Try: $ROOT/ppokemon-rl/server/run.sh uv run ppk-example"
