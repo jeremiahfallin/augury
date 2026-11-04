@@ -1,0 +1,25 @@
+#!/bin/sh
+# Set up training on the server (tower), as root, from the server's working copy. Safe to rerun
+# (also after changing server/Dockerfile).
+#
+#   /mnt/nvme/appdata/ppokemon-rl/
+#     ppokemon-rl.git    this project's shared repository (the PC pushes here)
+#     ppokemon-rl/       the server's working copy
+#     ppokemon-engine/   engine checkout, cloned from the engine supervisor's repository
+#     cache/             uv, cargo and Python caches for the container
+#
+# First time (README.md): create ppokemon-rl.git, push from the PC, clone it to ppokemon-rl/,
+# then: sh /mnt/nvme/appdata/ppokemon-rl/ppokemon-rl/server/setup.sh
+set -e
+ROOT=/mnt/nvme/appdata/ppokemon-rl
+ENGINE_REPO=/mnt/nvme/appdata/ppokemon/repo
+mkdir -p "$ROOT/cache/home"
+# Git runs in the container (server/run.sh git pull), which sees the shared repository under /work.
+git -C "$ROOT/ppokemon-rl" remote set-url origin /work/ppokemon-rl.git
+if [ ! -d "$ROOT/ppokemon-engine/.git" ]; then
+  git -c safe.directory='*' clone -q "$ENGINE_REPO" "$ROOT/ppokemon-engine"
+  git -C "$ROOT/ppokemon-engine" checkout -q --detach origin/agent-accepted
+fi
+chown -R 1000:1000 "$ROOT"
+docker build -q -t ppk-rl "$ROOT/ppokemon-rl/server"
+echo "Ready. Try: $ROOT/ppokemon-rl/server/run.sh uv run ppk-example"
