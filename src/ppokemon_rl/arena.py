@@ -75,6 +75,7 @@ class PolicyPlayer:
         return self.agent(torch.from_numpy(obs).to(self.device))[1].cpu().numpy()
 
 
+# Also a league Snapshot (league.py), which has a `pool` that decides for all snapshots at once.
 Player = RandomPlayer | PolicyPlayer
 
 
@@ -143,13 +144,21 @@ class Arena:
                     d.comps = self.encoder.encode(env, side, d.obs, choices)
                 asked.setdefault(player, []).append(d)
 
-        picks: list[list[str | None]] = [[None, None] for _ in self.envs]
         acted = {}
+        pools: dict = {}  # players with a `pool` (league snapshots): the pool decides for all of them at once
         for player, decisions in asked.items():
-            idx, extra = player.act(decisions)
+            pool = getattr(player, "pool", None)
+            if pool is None:
+                acted[player] = (decisions, *player.act(decisions))
+            else:
+                pools.setdefault(pool, {})[player] = decisions
+        for pool, group in pools.items():
+            for player, (idx, extra) in pool.act_many(group).items():
+                acted[player] = (group[player], idx, extra)
+        picks: list[list[str | None]] = [[None, None] for _ in self.envs]
+        for decisions, idx, _ in acted.values():
             for d, k in zip(decisions, idx):
                 picks[d.battle][d.side] = d.choices[k]
-            acted[player] = (decisions, idx, extra)
 
         finished = []
         for i, env in enumerate(self.envs):

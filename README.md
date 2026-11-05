@@ -61,7 +61,14 @@ from 50% to about 80% against a random player.
 - `arena.py`: many battles at once, each side played by a batched player (the policy, or
   random), with one network forward per decision round.
 - `ppo.py`: the training loop (`ppk-train`). Every 10 updates it plays 400 battles against
-  a random player and against its own snapshot from the previous evaluation.
+  a random player and against its own snapshot from the previous evaluation. The learning
+  rate falls linearly from `--lr` to `--lr-end` (3e-4 to 3e-5).
+- `league.py`: with `--opponent league`, half the training battles are against frozen
+  snapshots of the learner (one every 10 updates), picked mostly from those it still
+  struggles against (prioritized fictitious self-play). All snapshots share one batched
+  forward per round (`torch.vmap`), which still costs about 0.85 s per update. Over 300
+  updates neither it nor the learning-rate decay beat plain self-play (results in
+  `docs/DIRECTIONS.md`), so self-play stays the default.
 - `evaluate.py`: `ppk-eval`, a checkpoint against a random player or another checkpoint.
 
 A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `metrics.jsonl`,
@@ -69,12 +76,13 @@ checkpoints (`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if the engine pa
 battle record plus the choices that panicked it, for an engine bug report). Battles go to
 the fuzz campaign through `SampleWriter` when `$PPK_SAMPLES_DIR` is set.
 
-Where to take it next: an opponent pool of past checkpoints (self-play against only the
-current policy can cycle and forget), a stronger fixed opponent than random to measure
+Where to take it next: a stronger fixed opponent than random to measure
 against (a simple damage heuristic), a policy head that scores a move by its embedding
 rather than its slot (so what it learns about a move carries over between Pokémon), and
 rollout throughput (one Python process plays about 7,500 decisions/s in self-play, mostly
 spent reading choice strings and stepping; worker processes would multiply it).
+`docs/DIRECTIONS.md` compares this agent with two bots that topped the Reg M-C ladder
+(mikumiku37 and Nessie123) and ranks what to take from them.
 
 ## On the server
 

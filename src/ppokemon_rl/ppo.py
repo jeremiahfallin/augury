@@ -1,14 +1,18 @@
 """PPO self-play: the starter agent.
 
     uv run ppk-train                                  # self-play
+    uv run ppk-train --opponent league                # self-play plus a league of past snapshots
     uv run ppk-train --opponent random --updates 30   # a quick check that it learns
     uv run ppk-train --help
 
 Each update plays `--envs` battles at once for `--rounds` decision rounds (a finished battle
 is replaced by a new one between new random teams), then runs PPO on the learner's
 decisions. In self-play the learner plays both sides and learns from both; against
-`random` it plays one side, p1 and p2 in turn. The reward is +1 for a win and -1 for a loss,
-at the side's last decision; a tie, a battle past `--max-decisions`, or an engine panic is 0.
+`random` it plays one side, p1 and p2 in turn. With `league`, `--league-frac` of battles are
+against a past snapshot instead (league.py), the learner on one side. The reward is +1 for a
+win and -1 for a loss, at the side's last decision; a tie, a battle past `--max-decisions`,
+or an engine panic is 0. The learning rate falls linearly from `--lr` to `--lr-end` over the
+run.
 
 Every `--eval-every` updates it plays `--eval-battles` against a random player and against
 its own snapshot from the previous evaluation (above 50% means it improved since then).
@@ -36,6 +40,7 @@ from .arena import SIDES, Arena, PolicyPlayer, RandomPlayer
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import play_match
 from .features import check_engine
+from .league import League, Snapshot
 from .samples import SampleWriter
 
 
@@ -44,7 +49,10 @@ class Config:
     run: str = ""  # name of the run directory (default: a timestamp)
     seed: int = 1
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    opponent: str = "self"  # "self" or "random"
+    opponent: str = "self"  # "self", "league" or "random"
+    league_frac: float = 0.5  # with --opponent league: the share of battles against a snapshot
+    league_every: int = 10  # take a snapshot every this many updates
+    league_size: int = 50  # snapshots kept
     updates: int = 300
     envs: int = 128  # concurrent battles
     rounds: int = 64  # decision rounds per update (about 1.9 decisions per battle per round)
@@ -52,6 +60,7 @@ class Config:
     gamma: float = 0.995
     gae_lambda: float = 0.95
     lr: float = 3e-4
+    lr_end: float = 3e-5  # the learning rate at the last update (linear decay from --lr)
     epochs: int = 4
     minibatch: int = 2048
     clip: float = 0.2
@@ -129,10 +138,13 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
                     continue
                 reward = 0.0 if f.winner is None else (1.0 if f.winner == side else -1.0)
                 roll.finish(f.battle, side, reward)
-                if f.players[1 - side] is not learner:  # learner vs someone else: score it
+                other = f.players[1 - side]
+                if other is not learner:  # learner vs someone else: score it
                     wins += reward > 0
                     losses += reward < 0
                     draws += reward == 0
+                if isinstance(other, Snapshot):
+                    other.pool.finish(other, None if f.reason == "panic" else (reward + 1) / 2)
     if roll.open:  # battles still running: bootstrap from their current value
         keys = list(roll.open)
         values = learner.values(np.stack([arena.observe(b, s) for b, s in keys]))
@@ -196,14 +208,29 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
     return out
 
 
+def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None = None):
+    """`pairing(k)` for the Arena: the k-th battle's (p1, p2) players."""
+    if cfg.opponent == "random":
+        opponent = RandomPlayer(rng)
+        return lambda k: (learner, opponent) if k % 2 == 0 else (opponent, learner)
+
+    def pairing(k: int):
+        if league is None or rng.random() >= cfg.league_frac:
+            return learner, learner
+        snap = league.sample(rng)
+        return (learner, snap) if k % 2 == 0 else (snap, learner)
+
+    return pairing
+
+
 def parse_args() -> Config:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     for f in dataclasses.fields(Config):
         ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default)
     cfg = Config(**vars(ap.parse_args()))
-    if cfg.opponent not in ("self", "random"):
-        ap.error("--opponent must be self or random")
+    if cfg.opponent not in ("self", "league", "random"):
+        ap.error("--opponent must be self, league or random")
     cfg.run = cfg.run or time.strftime("ppo-%Y%m%d-%H%M%S")
     return cfg
 
@@ -234,26 +261,34 @@ def main() -> None:
     log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters")
 
     learner = PolicyPlayer(agent, cfg.device)
-    if cfg.opponent == "self":
-        pairing = lambda k: (learner, learner)  # noqa: E731
-    else:
-        opponent = RandomPlayer(rng)
-        pairing = lambda k: (learner, opponent) if k % 2 == 0 else (opponent, learner)  # noqa: E731
-    arena = Arena(cfg.envs, pairing, rng, cfg.max_decisions, samples=SampleWriter(run=cfg.run),
-                  panic_log=run_dir / "panics.jsonl")
+    league = None
+    if cfg.opponent == "league":
+        league = League(cfg.device, cfg.league_size)
+        league.add(agent, "update_0000")
+    arena = Arena(cfg.envs, make_pairing(cfg, learner, rng, league), rng, cfg.max_decisions,
+                  samples=SampleWriter(run=cfg.run), panic_log=run_dir / "panics.jsonl")
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     total_decisions = 0
     t_start = time.perf_counter()
 
     for update in range(1, cfg.updates + 1):
+        lr = cfg.lr + (cfg.lr_end - cfg.lr) * (update - 1) / max(cfg.updates - 1, 1)
+        for group in opt.param_groups:
+            group["lr"] = lr
         t0 = time.perf_counter()
         roll, stats = collect(arena, learner, cfg)
         t1 = time.perf_counter()
         stats |= ppo_update(agent, opt, roll, cfg)
         t2 = time.perf_counter()
         total_decisions += len(roll)
-        stats |= {"update": update, "decisions": len(roll), "total_decisions": total_decisions,
+        stats |= {"update": update, "lr": lr, "decisions": len(roll), "total_decisions": total_decisions,
                   "collect_s": t1 - t0, "train_s": t2 - t1, "elapsed_s": t2 - t_start}
+        if league is not None:
+            if update % cfg.league_every == 0:
+                league.add(agent, f"update_{update:04d}")
+            hardest = min(league.members, key=lambda m: m.win_rate)
+            stats |= {"league_size": len(league.members), "league_hardest": hardest.name,
+                      "league_hardest_win_rate": hardest.win_rate}
 
         if update % cfg.eval_every == 0 or update == cfg.updates:
             eval_rng = random.Random(f"{cfg.seed}-eval-{update}")
@@ -271,6 +306,9 @@ def main() -> None:
                 f"value loss {stats['value_loss']:.3f}  expl var {stats['explained_var']:+.2f}")
         if "train_win_rate" in stats:
             line += f"  train win {stats['train_win_rate']:.1%}"
+        if league is not None:
+            line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
+                     f"{stats['league_hardest_win_rate']:.0%})")
         if "vs_random" in stats:
             line += f"  | vs random {stats['vs_random']:.1%}, vs previous {stats['vs_previous']:.1%}"
         log(line)

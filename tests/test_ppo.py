@@ -7,7 +7,8 @@ import torch
 from ppokemon_rl.agent import Agent, load_agent, save_agent
 from ppokemon_rl.arena import Arena, PolicyPlayer, RandomPlayer
 from ppokemon_rl.evaluate import play_match
-from ppokemon_rl.ppo import Config, Rollout, collect, ppo_update
+from ppokemon_rl.league import League
+from ppokemon_rl.ppo import Config, Rollout, collect, make_pairing, ppo_update
 
 
 def test_gae_follows_each_sides_trajectory():
@@ -36,20 +37,26 @@ def test_gae_follows_each_sides_trajectory():
     np.testing.assert_allclose(ret, adv + np.array([0.1, -0.2, 0.3, 0.0, 0.5, 0.2]), rtol=1e-6)
 
 
-@pytest.mark.parametrize("opponent", ["self", "random"])
+@pytest.mark.parametrize("opponent", ["self", "league", "random"])
 def test_one_update(opponent):
     cfg = Config(device="cpu", envs=8, rounds=40, minibatch=128, opponent=opponent)
     torch.manual_seed(0)
     rng = random.Random(0)
     agent = Agent()
     learner = PolicyPlayer(agent, "cpu")
-    other = learner if opponent == "self" else RandomPlayer(rng)
-    arena = Arena(cfg.envs, lambda k: (learner, other) if k % 2 == 0 else (other, learner), rng)
+    league = None
+    if opponent == "league":
+        league = League("cpu")
+        snap = league.add(Agent(), "past")
+    arena = Arena(cfg.envs, make_pairing(cfg, learner, rng, league), rng)
     roll, stats = collect(arena, learner, cfg)
     assert stats["battles"] > 0 and stats["panics"] == 0
     assert any(roll.done) and sum(r != 0 for r in roll.reward) > 0
-    if opponent == "random":
+    if opponent != "self":
         assert 0 <= stats["train_win_rate"] <= 1
+    if opponent == "league":  # results against the snapshot reach the league
+        assert snap.games > 0
+        assert snap.in_play == sum(snap in players for players in arena.players if players)
     before = [p.detach().clone() for p in agent.parameters()]
     out = ppo_update(agent, torch.optim.Adam(agent.parameters(), lr=1e-3), roll, cfg)
     assert all(np.isfinite(v) for v in out.values())

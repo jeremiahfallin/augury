@@ -1,0 +1,123 @@
+"""A league of frozen past versions of the learner, for it to train against.
+
+Self-play against only the current policy can chase its own tail: it learns to beat what it
+plays now and forgets how to beat what it played before. With `ppk-train --opponent league`,
+about `--league-frac` of training battles are against snapshots of the learner, taken every
+`--league-every` updates. The rest are self-play. A snapshot is picked by prioritized
+fictitious self-play (PFSP): with weight (1 - p)², where p is the learner's recent win rate
+against it, so mostly the ones it still struggles against. mikumiku37 trains this way (see
+docs/DIRECTIONS.md).
+
+All snapshots in a decision round play in one batched forward: `torch.vmap` over their
+stacked weights. A forward's time is mostly kernel launches, not arithmetic, so one vmapped
+forward for twenty snapshots costs about the same as one forward for one snapshot.
+"""
+
+import copy
+import random
+
+import numpy as np
+import torch
+from torch.func import functional_call, stack_module_state
+
+from .agent import Agent, choice_logits, pad_choices
+from .arena import Decision
+from .features import OBS_LEN
+
+DECAY = 0.98  # per later result, so a win rate reflects about the last 50 battles against that snapshot
+
+
+class Snapshot:
+    """One past version of the learner, as a player in the arena. Its `pool` (the league)
+    decides for every snapshot at once; see `Arena.round`."""
+
+    needs_obs = True
+
+    def __init__(self, pool: "League", agent: Agent, name: str):
+        self.pool, self.agent, self.name = pool, agent, name
+        self.wins = self.games = 0.0  # the learner's results against it, decayed (a draw is half a win)
+        self.in_play = 0  # battles running against it
+        self.row = -1  # its row in the league's stacked weights
+
+    @property
+    def win_rate(self) -> float:
+        """The learner's recent win rate against it, with a prior of one draw."""
+        return (self.wins + 0.5) / (self.games + 1)
+
+    def __repr__(self) -> str:
+        return f"Snapshot({self.name}, learner wins {self.win_rate:.0%} of {self.games:.0f})"
+
+
+class League:
+    """Up to `size` snapshots. Past that, adding one drops the snapshot the learner beats
+    most, among those with no battle running (never the newest)."""
+
+    def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0):
+        self.device, self.size, self.power = torch.device(device), size, power
+        self.members: list[Snapshot] = []
+
+    def add(self, agent: Agent, name: str) -> Snapshot:
+        model = copy.deepcopy(agent).cpu().eval().requires_grad_(False)
+        snap = Snapshot(self, model, name)
+        self.members.append(snap)
+        idle = [m for m in self.members[:-1] if m.in_play == 0]
+        if len(self.members) > self.size and idle:
+            self.members.remove(max(idle, key=lambda m: m.win_rate))
+        self._restack()
+        return snap
+
+    def _restack(self) -> None:
+        models = [m.agent for m in self.members]
+        params, _ = stack_module_state(models)
+        self._params = {k: v.to(self.device) for k, v in params.items()}
+        # Buffers are the encoder's index tables, the same in every member.
+        self._buffers = {k: v.to(self.device) for k, v in models[0].named_buffers()}
+        self._base = copy.deepcopy(models[0]).to("meta")
+        for row, m in enumerate(self.members):
+            m.row = row
+
+    def weights(self) -> np.ndarray:
+        w = np.array([(1 - m.win_rate) ** self.power for m in self.members])
+        return w / w.sum()
+
+    def sample(self, rng: random.Random) -> Snapshot:
+        """A snapshot for a new battle, by PFSP weight."""
+        snap = rng.choices(self.members, weights=self.weights())[0]
+        snap.in_play += 1
+        return snap
+
+    def finish(self, snap: Snapshot, learner_score: float | None) -> None:
+        """A battle against `snap` ended with the learner scoring 1, 0.5 or 0 (None: don't
+        count it, e.g. an engine panic)."""
+        snap.in_play -= 1
+        if learner_score is not None:
+            snap.wins = DECAY * snap.wins + learner_score
+            snap.games = DECAY * snap.games + 1
+
+    @torch.no_grad()
+    def forward(self, rows: list[int], obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Member `rows[i]`'s network on `obs[i]` ([S, B, OBS_LEN]) → logits [S, B, N], value [S, B]."""
+        index = torch.tensor(rows, device=self.device)
+        params = {k: v.index_select(0, index) for k, v in self._params.items()}
+
+        def one(p: dict, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return functional_call(self._base, (p, self._buffers), (x,))
+
+        return torch.vmap(one)(params, obs)
+
+    @torch.no_grad()
+    def act_many(self, asked: dict[Snapshot, list[Decision]]) -> dict[Snapshot, tuple[np.ndarray, dict]]:
+        """Each snapshot's sampled choice index per decision, all in one forward."""
+        snaps = list(asked)
+        counts = [len(asked[s]) for s in snaps]
+        obs = np.zeros((len(snaps), max(counts), OBS_LEN), dtype=np.float32)
+        for i, s in enumerate(snaps):
+            obs[i, :counts[i]] = np.stack([d.obs for d in asked[s]])
+        logits, _ = self.forward([s.row for s in snaps], torch.from_numpy(obs).to(self.device))
+        valid = torch.arange(max(counts), device=self.device) < torch.tensor(counts, device=self.device)[:, None]
+        comps, n = pad_choices([d.comps for s in snaps for d in asked[s]])
+        scores = choice_logits(logits[valid], torch.from_numpy(comps).to(self.device),
+                               torch.from_numpy(n).to(self.device))
+        idx = torch.multinomial(torch.softmax(scores, 1), 1).squeeze(1).cpu().numpy()
+        bounds = np.cumsum([0] + counts)
+        return {s: (idx[bounds[i]:bounds[i + 1]], {}) for i, s in enumerate(snaps)}
