@@ -57,7 +57,7 @@ from 50% to about 80% against a random player.
   is scored as a sum of logits from one 119-wide vector, one per active slot (or per picked
   Pokémon at team preview), and the policy is a softmax over exactly the legal choices.
 - `agent.py`: the network. One MLP per row kind, shared across the six team slots, then a
-  trunk with policy and value heads.
+  trunk with policy and value heads (and any auxiliary heads).
 - `arena.py`: many battles at once, each side played by a batched player (the policy, or
   random), with one network forward per decision round.
 - `ppo.py`: the training loop (`ppk-train`). Every 10 updates it plays 400 battles against
@@ -69,6 +69,12 @@ from 50% to about 80% against a random player.
   forward per round (`torch.vmap`), which still costs about 0.85 s per update. Over 300
   updates neither it nor the learning-rate decay beat plain self-play (results in
   `docs/DIRECTIONS.md`), so self-play stays the default.
+- `auxiliary.py`: extra heads on the trunk predict the opponent's choice in the same round,
+  each Pokémon's HP change and whether it faints by the next decision, the turns left, and
+  the next weather and terrain. The targets come from the rollout, and their losses join
+  PPO's at `--aux-coef` (0.1). On by default (`--aux all`; `--aux opp` picks heads, `--aux ""`
+  turns them off): over 300 updates they beat the same run without them 53.6% of the time,
+  for about 10% more training time (results in `docs/DIRECTIONS.md`).
 - `evaluate.py`: `ppk-eval`, a checkpoint against a random player or another checkpoint.
 
 A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `metrics.jsonl`,

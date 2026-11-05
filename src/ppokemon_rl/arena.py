@@ -18,6 +18,7 @@ import torch
 
 from .actions import ChoiceEncoder
 from .agent import Agent, choice_logits, pad_choices
+from .auxiliary import FieldNames
 from .engine import new_battle
 from .samples import SampleWriter
 
@@ -103,6 +104,7 @@ class Arena:
         self.pairing, self.rng, self.max_decisions, self.total = pairing, rng, max_decisions, total
         self.samples, self.panic_log = samples, panic_log
         self.encoder = ChoiceEncoder()
+        self.field = FieldNames()  # weather and terrain names, for the auxiliary targets
         self.envs: list[ppk_py.Env | None] = [None] * n
         self.players: list[tuple[Player, Player] | None] = [None] * n
         self.decisions = [0] * n
@@ -124,7 +126,12 @@ class Arena:
         return any(env is not None for env in self.envs)
 
     def observe(self, battle: int, side: int) -> np.ndarray:
-        return np.frombuffer(self.envs[battle].observation_array(side), dtype=np.float32)
+        return self.observe_env(self.envs[battle], side)
+
+    def observe_env(self, env: ppk_py.Env, side: int) -> np.ndarray:
+        obs = np.frombuffer(env.observation_array(side), dtype=np.float32)
+        self.field.learn(env, side, obs)
+        return obs
 
     def round(self) -> tuple[dict[Player, tuple[list[Decision], np.ndarray, dict]], list[Finished]]:
         """One decision round in every running battle. Returns what each player was asked

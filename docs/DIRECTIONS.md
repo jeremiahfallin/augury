@@ -265,6 +265,40 @@ weight. Jaxcalibur found the opponent-action head made the bot substantially str
 heads should also sharpen the value head (explained variance 0.56 at the end of selfplay-001),
 and search depends on the value head.
 
+**Tried on 2026-11-05: a small gain, now on by default.** `auxiliary.py` adds six heads:
+- `opp`: the opponent's choice in the same round, scored over its legal choices like the
+  policy
+- `hp` and `faint`: each Pokémon's HP change and whether it faints by the side's next
+  decision, matched by team index because switches reorder the slots
+- `turns`: log(1 + turns left), for battles that ended normally
+- `weather` and `terrain`: which one is up at the next decision
+
+The loss weight is 0.1 (`--aux-coef`). Two 300-update runs on the PC were compared with
+decay-001, which is the same run without heads:
+- aux-001: all six heads
+- aux-opp-001: the opponent head only
+
+Each match is 1,000 battles (±3.1%):
+
+| Final checkpoint | vs random | vs selfplay-001 @100 | vs selfplay-001 @200 | vs decay-001 |
+|---|---|---|---|---|
+| selfplay-001 | 90.2% | 63.1% | 55.6% | 49.9% |
+| decay-001 | 91.5% | 63.6% | 55.6% | |
+| aux-opp-001 | 92.2% | 65.2% | 58.3% | 52.7% |
+| aux-001 | 93.1% | 67.8% | 59.4% | 53.6% |
+
+aux-001 also beat aux-opp-001 53.9% of the time, and selfplay-001 52.3%.
+
+- **The gain is small but consistent.** All heads add about 4 points against both old anchors,
+  and 53.6% head to head, just outside the noise. These are single runs with one seed each.
+- **The other heads help the opponent head.** By the end, aux-001 predicted the opponent's
+  exact choice 40% of the time, and aux-opp-001 37%.
+- **The value head didn't improve.** Explained variance over the last 20 updates was 0.55 in
+  all three runs, so the gain comes through the policy's shared representation. Policy
+  entropy ended lower with heads: 1.16 against 1.36.
+- **The cost:** the run took about 10% longer (1,176 s against 1,074 s). Collection and the
+  update each took about 0.1 s more.
+
 ### 4. A pairwise term in the action head (mikumiku)
 
 Our logit for a choice is the sum of its two slots' logits. The joint policy is therefore close

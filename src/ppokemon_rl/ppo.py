@@ -12,7 +12,9 @@ decisions. In self-play the learner plays both sides and learns from both; again
 against a past snapshot instead (league.py), the learner on one side. The reward is +1 for a
 win and -1 for a loss, at the side's last decision; a tie, a battle past `--max-decisions`,
 or an engine panic is 0. The learning rate falls linearly from `--lr` to `--lr-end` over the
-run.
+run. The network also predicts the opponent's choice, HP changes, faints, turns left,
+weather and terrain (auxiliary.py; `--aux` picks the heads, `--aux ""` turns them off), and
+those losses join PPO's at `--aux-coef`.
 
 Every `--eval-every` updates it plays `--eval-battles` against a random player and against
 its own snapshot from the previous evaluation (above 50% means it improved since then).
@@ -35,6 +37,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from . import auxiliary
 from .agent import Agent, AgentConfig, choice_logits, masked_entropy, pad_choices, save_agent
 from .arena import SIDES, Arena, PolicyPlayer, RandomPlayer
 from .engine import PROJECT_DIR, engine_commit
@@ -53,6 +56,8 @@ class Config:
     league_frac: float = 0.5  # with --opponent league: the share of battles against a snapshot
     league_every: int = 10  # take a snapshot every this many updates
     league_size: int = 50  # snapshots kept
+    aux: str = "all"  # auxiliary heads: "all", "" (none), or a comma-separated list of auxiliary.HEADS
+    aux_coef: float = 0.1  # the auxiliary losses' weight
     updates: int = 300
     envs: int = 128  # concurrent battles
     rounds: int = 64  # decision rounds per update (about 1.9 decisions per battle per round)
@@ -83,25 +88,38 @@ class Rollout:
         self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
         self.reward, self.done, self.next, self.bootstrap = [], [], [], []
         self.open: dict[tuple[int, int], int] = {}  # (battle, side) → its latest decision
+        # For the auxiliary targets (auxiliary.targets): the opponent's encoded choices and pick
+        # in the same round (or None); a trajectory's last decision → the battle's observation
+        # after it, and → the battle's final turn if it ended normally.
+        self.opp: list[tuple[np.ndarray, int] | None] = []
+        self.last_obs: dict[int, np.ndarray] = {}
+        self.end_turn: dict[int, int] = {}
+        self.targets: auxiliary.Targets | None = None
 
     def __len__(self) -> int:
         return len(self.obs)
 
-    def add(self, battle: int, side: int, obs, comps, action, logp, value) -> None:
+    def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None) -> None:
         t = len(self.obs)
         for lst, v in ((self.obs, obs), (self.comps, comps), (self.action, action), (self.logp, logp),
                        (self.value, value), (self.reward, 0.0), (self.done, False), (self.next, -1),
-                       (self.bootstrap, 0.0)):
+                       (self.bootstrap, 0.0), (self.opp, opp)):
             lst.append(v)
         prev = self.open.get((battle, side))
         if prev is not None:
             self.next[prev] = t
         self.open[(battle, side)] = t
 
-    def finish(self, battle: int, side: int, reward: float) -> None:
+    def finish(self, battle: int, side: int, reward: float, last_obs: np.ndarray | None = None,
+               end_turn: int | None = None) -> None:
         t = self.open.pop((battle, side), None)
-        if t is not None:
-            self.reward[t], self.done[t] = reward, True
+        if t is None:
+            return
+        self.reward[t], self.done[t] = reward, True
+        if last_obs is not None:
+            self.last_obs[t] = last_obs
+        if end_turn is not None:
+            self.end_turn[t] = end_turn
 
     def advantages(self, gamma: float, lam: float) -> tuple[np.ndarray, np.ndarray]:
         """GAE over each trajectory; a trajectory cut off by the end of the rollout
@@ -125,9 +143,12 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
     for _ in range(cfg.rounds):
         acted, finished = arena.round()
         if learner in acted:
+            chosen = {(d.battle, d.side): (d.comps, int(k)) for decisions, idx, _ in acted.values()
+                      for d, k in zip(decisions, idx) if d.comps is not None}
             ds, idx, extra = acted[learner]
             for d, a, logp, value in zip(ds, idx, extra["logp"], extra["value"]):
-                roll.add(d.battle, d.side, d.obs, d.comps, int(a), float(logp), float(value))
+                roll.add(d.battle, d.side, d.obs, d.comps, int(a), float(logp), float(value),
+                         opp=chosen.get((d.battle, 1 - d.side)))
         for f in finished:
             battles += 1
             turns += f.env.turn if f.reason != "panic" else 0
@@ -137,7 +158,8 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
                 if f.players[side] is not learner:
                     continue
                 reward = 0.0 if f.winner is None else (1.0 if f.winner == side else -1.0)
-                roll.finish(f.battle, side, reward)
+                last = None if f.reason == "panic" else arena.observe_env(f.env, side)
+                roll.finish(f.battle, side, reward, last, f.env.turn if f.reason == "end" else None)
                 other = f.players[1 - side]
                 if other is not learner:  # learner vs someone else: score it
                     wins += reward > 0
@@ -147,9 +169,13 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
                     other.pool.finish(other, None if f.reason == "panic" else (reward + 1) / 2)
     if roll.open:  # battles still running: bootstrap from their current value
         keys = list(roll.open)
-        values = learner.values(np.stack([arena.observe(b, s) for b, s in keys]))
-        for key, v in zip(keys, values):
-            roll.bootstrap[roll.open[key]] = float(v)
+        last = [arena.observe(b, s) for b, s in keys]
+        values = learner.values(np.stack(last))
+        for key, o, v in zip(keys, last, values):
+            t = roll.open[key]
+            roll.bootstrap[t], roll.last_obs[t] = float(v), o
+    if learner.agent.aux and len(roll):
+        roll.targets = auxiliary.targets(roll, arena.field)
     stats = {"battles": battles, "mean_turns": turns / max(battles - panics, 1), "decision_limit": limits,
              "panics": panics}
     if wins + losses + draws:
@@ -166,6 +192,7 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
     action = torch.tensor(roll.action, device=dev)
     old_logp = torch.tensor(roll.logp, device=dev)
     adv, ret = torch.from_numpy(adv_np).to(dev), torch.from_numpy(ret_np).to(dev)
+    targets = roll.targets.to(dev) if roll.targets is not None else None
 
     stats: dict[str, list[float]] = {"policy_loss": [], "value_loss": [], "entropy": [], "approx_kl": [],
                                      "clip_frac": []}
@@ -174,7 +201,10 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
         kls = []
         for mb in torch.randperm(n, device=dev).split(cfg.minibatch):
             width = int(n_legal[mb].max())
-            logits, value = agent(obs[mb])
+            if targets is None:
+                logits, value = agent(obs[mb])
+            else:
+                logits, value, aux_out = agent(obs[mb], aux=True)
             logp_all = torch.log_softmax(choice_logits(logits, comps[mb, :width], n_legal[mb]), 1)
             logp = logp_all.gather(1, action[mb].unsqueeze(1)).squeeze(1)
             entropy = masked_entropy(logp_all).mean()
@@ -185,6 +215,11 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
             policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a).mean()
             value_loss = 0.5 * (value - ret[mb]).pow(2).mean()
             loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy
+            if targets is not None:
+                aux = auxiliary.losses(aux_out, {k: v[mb] for k, v in targets.items()})
+                loss = loss + cfg.aux_coef * auxiliary.total(aux)
+                for k, v in aux.items():
+                    stats.setdefault(f"aux_{k}", []).append(v.item())
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -231,6 +266,10 @@ def parse_args() -> Config:
     cfg = Config(**vars(ap.parse_args()))
     if cfg.opponent not in ("self", "league", "random"):
         ap.error("--opponent must be self, league or random")
+    try:
+        auxiliary.parse_heads(cfg.aux)
+    except ValueError as e:
+        ap.error(f"--aux: {e}")
     cfg.run = cfg.run or time.strftime("ppo-%Y%m%d-%H%M%S")
     return cfg
 
@@ -256,7 +295,8 @@ def main() -> None:
 
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
-    agent = Agent(AgentConfig(cfg.emb_dim, cfg.pokemon_dim, cfg.hidden)).to(cfg.device)
+    agent = Agent(AgentConfig(cfg.emb_dim, cfg.pokemon_dim, cfg.hidden, auxiliary.parse_heads(cfg.aux)))
+    agent = agent.to(cfg.device)
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
     log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters")
 
@@ -306,6 +346,8 @@ def main() -> None:
                 f"value loss {stats['value_loss']:.3f}  expl var {stats['explained_var']:+.2f}")
         if "train_win_rate" in stats:
             line += f"  train win {stats['train_win_rate']:.1%}"
+        if "aux_opp_acc" in stats:
+            line += f"  opp acc {stats['aux_opp_acc']:.0%}"
         if league is not None:
             line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
                      f"{stats['league_hardest_win_rate']:.0%})")
