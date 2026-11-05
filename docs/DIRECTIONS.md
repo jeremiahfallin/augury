@@ -320,9 +320,11 @@ Reg M-C uses open team sheets, so the sets are public.
   - **Items and stat points:** ordinary set fields. Stat points are the legal stand-in for
     Nessie's base-stat noise.
   - **Base stats and typing:** set dicts have no field for them, since the species fixes both.
-    Mutating them would need per-battle dex overrides, which is an engine task. Try the
-    mutations set dicts can express first, and ask for it only if they help on held-out real
-    teams.
+    Requested on 2026-11-05 as engine task R05, queued behind R04 and P09:
+    `Env(..., species_overrides=...)` gives a battle its own base stats and types, like a
+    Showdown mod. It also adds an observation block after offset 1486 with own base stats
+    and foe types and base stats; existing offsets don't move. `record()` refuses an
+    overridden battle, so `SampleWriter` has to skip those battles.
 - Keep some `random_team` battles in the mix, and evaluate on held-out real teams.
 
 ### 3. Auxiliary heads (Nessie, Jaxcalibur)
