@@ -17,6 +17,7 @@ dependencies = [
 ppk-example = "ppokemon_rl.example:main"
 ppk-train = "ppokemon_rl.ppo:main"
 ppk-eval = "ppokemon_rl.evaluate:main"
+ppk-showdown = "ppokemon_rl.showdown_bench:main"  # needs `uv run --group showdown`
 
 [tool.uv.sources]
 # The engine's Python bindings, built from the sibling checkout. Move that checkout with
@@ -31,6 +32,9 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+]
+showdown = [
+    "poke-env==0.16.1",
 ]
 
 [[tool.uv.index]]

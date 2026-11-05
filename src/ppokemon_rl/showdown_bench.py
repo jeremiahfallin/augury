@@ -1,0 +1,362 @@
+"""Benchmark an agent against Showdown bots on a local server (see `showdown.py`).
+
+    uv run --group showdown ppk-showdown runs/<run>/latest.pt --opponent heuristic --battles 200
+    uv run --group showdown ppk-showdown random --opponent maxbp --battles 20    # the bridge alone
+
+Our agent plays as a poke-env player named `ppk...`, deciding from the engine battle the
+server's `|ppkmirror|` messages keep in step. The opponent is a poke-env baseline that plays
+doubles: `random` (RandomPlayer), `maxbp` (MaxBasePowerPlayer) or `heuristic`
+(SimpleHeuristicsPlayer). Both sides get new random legal teams (`ppk_py.random_team`, what
+training uses) every battle. The server is `server/showdown.sh` on tower.
+
+Before every decision the server's request is checked against the engine's. A battle the
+mirror can't follow (an engine bug: a refused choice, a panic, a different request) is
+forfeited, written to `<out>/desync-*.json` with its input log, and left out of the win
+rate. Results go to `<out>/battles.jsonl`.
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import math
+import random
+import secrets
+import time
+import traceback
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import ppk_py
+import torch
+from poke_env import AccountConfiguration, ServerConfiguration
+from poke_env.player import MaxBasePowerPlayer, Player, RandomPlayer, SimpleHeuristicsPlayer
+from poke_env.player.battle_order import BattleOrder, ForfeitBattleOrder
+from poke_env.teambuilder import Teambuilder
+
+from .actions import ChoiceEncoder
+from .agent import load_agent
+from .arena import Decision, PolicyPlayer
+from .engine import engine_commit, random_seed
+from .showdown import Mirror, MirrorError, canonical_request, pack_team, parse_mirror_line, validator_refuses
+
+FORMAT = "gen9championsvgc2026regmc"
+DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
+OPPONENTS = {"random": RandomPlayer, "maxbp": MaxBasePowerPlayer, "heuristic": SimpleHeuristicsPlayer}
+
+Decide = Callable[[ppk_py.Env, int, list[str]], str]
+
+
+class RandomTeams(Teambuilder):
+    """A new random legal team (`ppk_py.random_team`) for every battle."""
+
+    def __init__(self, rng: random.Random):
+        self.rng = rng
+
+    def yield_team(self) -> str:
+        while validator_refuses(team := ppk_py.random_team(random_seed(self.rng))):
+            pass
+        return pack_team(team)
+
+
+class ChoiceOrder(BattleOrder):
+    """A choice string exactly as the engine lists it (Showdown's canonical form)."""
+
+    def __init__(self, choice: str):
+        self.choice = choice
+
+    @property
+    def message(self) -> str:
+        return f"/choose {self.choice}"
+
+
+class TolerantParsing:
+    """poke-env's battle tracking raises on some Champions protocol lines (e.g. `KeyError:
+    'round'`). It parses a websocket message's lines in one go, so one bad line drops the rest
+    of the message, possibly `|win|`, which would leave the battle open for good. This hands it
+    one line at a time and skips a line it can't parse; `parse_errors` counts them."""
+
+    parse_errors = 0
+
+    async def _handle_battle_message(self, split_messages: list[list[str]]):
+        room = split_messages[0]
+        for parts in split_messages[1:]:
+            try:
+                await super()._handle_battle_message([room, parts])
+            except Exception as e:
+                self.parse_errors += 1
+                self.logger.debug("poke-env couldn't parse %s: %r", "|".join(parts), e)
+
+
+class MirrorPlayer(TolerantParsing, Player):
+    """Plays with `decide(env, side, legal_choices)`, on the engine battle mirroring the server's."""
+
+    DEFAULT_CHOICE_CHANCE = 0.0  # never let poke-env send "default" in our name
+
+    def __init__(self, decide: Decide, out: Path, **kwargs):
+        super().__init__(**kwargs)
+        self.decide, self.out = decide, out
+        self.mirrors: dict[str, Mirror] = {}
+        self.failures: dict[str, str] = {}
+        self.sent: dict[str, str] = {}  # the last choice we sent, per battle
+        self.results: list[dict] = []
+
+    def fail(self, tag: str, why: str, request: dict | None = None, mirror: Mirror | None = None) -> None:
+        if tag in self.failures:
+            return
+        self.failures[tag] = why
+        mirror = mirror or self.mirrors.get(tag)
+        record = None
+        if mirror is not None:
+            try:
+                record = mirror.record()
+            except Exception as e:  # pragma: no cover - a broken env
+                record = f"record() failed: {e}"
+        path = self.out / f"desync-{tag}.json"
+        path.write_text(json.dumps({"battle": tag, "error": why, "our_last_choice": self.sent.get(tag),
+                                    "request": request, "start": mirror.start if mirror else None,
+                                    "record": record}, indent=1))
+        self.logger.warning("%s: mirror failed, forfeiting (%s): %s", tag, path, why)
+
+    async def _handle_battle_message(self, split_messages: list[list[str]]):
+        # Our private |ppkmirror| lines never reach poke-env's battle parser. This runs before
+        # any await, so mirror updates happen in the order the server sent them.
+        tag = split_messages[0][0].lstrip(">")
+        rest = [split_messages[0]]
+        for parts in split_messages[1:]:
+            msg = parse_mirror_line(parts) if parts else None
+            if msg is None:
+                if len(parts) > 2 and parts[1] == "error" and parts[2].startswith("[Invalid choice]"):
+                    self.fail(tag, f"Showdown refused the engine's legal choice: {'|'.join(parts[2:])}")
+                rest.append(parts)
+                continue
+            kind, data = msg
+            try:
+                if kind == "start":
+                    self.mirrors[tag] = Mirror(data)
+                elif kind == "choices" and tag in self.mirrors and tag not in self.failures:
+                    self.mirrors[tag].commit(data)
+            except Exception as e:  # MirrorError, or a panic building the Env
+                self.fail(tag, f"{type(e).__name__}: {e}")
+        if len(rest) > 1:
+            await super()._handle_battle_message(rest)
+
+    def _order(self, battle) -> BattleOrder:
+        tag = battle.battle_tag
+        mirror = self.mirrors.get(tag)
+        if mirror is None and tag not in self.failures:
+            self.fail(tag, "no |ppkmirror|start message: is the server built with showdown/ppk-mirror.patch, "
+                           "and does our name start with 'ppk'?")
+        if tag in self.failures:
+            return ForfeitBattleOrder()
+        side = 0 if battle.player_role == "p1" else 1
+        try:
+            mirror.check(side, battle.last_request)
+            choice = self.decide(mirror.env, side, mirror.env.legal_choices(side))
+            self.sent[tag] = choice
+            return ChoiceOrder(choice)
+        except MirrorError as e:
+            self.fail(tag, str(e), battle.last_request)
+        except Exception:  # never leave a battle hanging without a choice
+            self.fail(tag, f"deciding failed:\n{traceback.format_exc()}", battle.last_request)
+        return ForfeitBattleOrder()
+
+    def choose_move(self, battle) -> BattleOrder:
+        return self._order(battle)
+
+    def teampreview(self, battle) -> str:
+        return self._order(battle).message
+
+    def _battle_finished_callback(self, battle) -> None:
+        tag = battle.battle_tag
+        mirror = self.mirrors.pop(tag, None)
+        result = {"battle": tag, "won": battle.won, "turns": battle.turn, "failure": self.failures.get(tag),
+                  "commits": mirror.commits if mirror else 0, "checks": mirror.checks if mirror else 0,
+                  "raw_commits": mirror.raw_commits if mirror else 0}
+        if mirror is not None and result["failure"] is None:
+            # The engine must have reached the same end, with the same winner.
+            side = 0 if battle.player_role == "p1" else 1
+            winner = mirror.env.winner
+            ours = None if winner in (None, "") else (winner == f"p{side + 1}")
+            if not mirror.env.done or ours != battle.won:
+                result["failure"] = (f"end differs: server says won={battle.won}, engine done={mirror.env.done} "
+                                     f"winner={winner!r}")
+                self.fail(tag, result["failure"], mirror=mirror)
+        self.sent.pop(tag, None)
+        self.results.append(result)
+        with open(self.out / "battles.jsonl", "a") as f:
+            f.write(json.dumps(result) + "\n")
+
+
+def without_default(base: type[Player]) -> type[Player]:
+    """`base` (a poke-env baseline), except that it never sends Showdown's `default` choice.
+
+    poke-env sends `default` when it finds no valid order (e.g. next to a Pokémon locked into
+    Outrage). Showdown then fills the choice in itself, and the input log records it in a form
+    that can't be replayed (a single-target move with no target): the engine can't follow it,
+    and neither can Showdown replaying its own log. So instead, the baseline plays a random
+    legal choice, from the engine battle our player mirrors (waiting for it to catch up with the
+    server's request first). The same goes for a choice Showdown refused: poke-env would send
+    it again (its data says Outrage takes no target; in Champions it does), and only escape
+    with `default`. `substitutions` counts both.
+    """
+
+    class NoDefault(TolerantParsing, base):
+        DEFAULT_CHOICE_CHANCE = 0.0
+
+        def __init__(self, mirror_of: Callable[[str], Mirror | None], rng: random.Random, **kwargs):
+            super().__init__(**kwargs)
+            self.mirror_of, self.rng = mirror_of, rng
+            self.substitutions = 0
+
+        def choose_move(self, battle):
+            order = super().choose_move(battle)
+            if "default" not in order.message:
+                return order
+            return self._substitute(battle, order)
+
+        async def _handle_battle_request(self, battle, maybe_default_order: bool = False):
+            # maybe_default_order: Showdown refused the last choice for this request.
+            if maybe_default_order and not battle._wait and not battle.teampreview:
+                order = await self._substitute(battle, None)
+                if order is not None:
+                    await self.ps_client.send_message(order.message, battle.battle_tag)
+                    return
+            await super()._handle_battle_request(battle, maybe_default_order)
+
+        async def _substitute(self, battle, order):
+            side = 0 if battle.player_role == "p1" else 1
+            want = canonical_request(battle.last_request)
+            for _ in range(250):  # up to ~5 s for our player to apply the server's last commit
+                mirror = self.mirror_of(battle.battle_tag)
+                if mirror is not None and mirror.env.observation(side)["request"] == want:
+                    self.substitutions += 1
+                    return ChoiceOrder(self.rng.choice(mirror.env.legal_choices(side)))
+                await asyncio.sleep(0.02)
+            self.logger.warning("%s: no mirror to replace a default choice; sending it", battle.battle_tag)
+            return order
+
+    NoDefault.__name__ = f"{base.__name__}NoDefault"
+    return NoDefault
+
+
+def policy_decider(checkpoint: str, device: str, greedy: bool) -> tuple[Decide, dict]:
+    agent, info = load_agent(checkpoint, device)
+    player = PolicyPlayer(agent, device, greedy)
+    encoder = ChoiceEncoder()
+
+    def decide(env: ppk_py.Env, side: int, choices: list[str]) -> str:
+        obs = np.frombuffer(env.observation_array(side), dtype=np.float32)
+        d = Decision(0, side, choices, obs=obs, comps=encoder.encode(env, side, obs, choices))
+        idx, _ = player.act([d])
+        return choices[int(idx[0])]
+
+    return decide, info
+
+
+def random_decider(rng: random.Random) -> Decide:
+    return lambda env, side, choices: rng.choice(choices)
+
+
+def dump_stall(ours: MirrorPlayer, them: Player, out: Path) -> Path:
+    """The unfinished battles, from both players' side, when the bench stops making progress."""
+    open_battles = []
+    for tag, battle in ours.battles.items():
+        if battle.finished:
+            continue
+        theirs = them.battles.get(tag)
+        open_battles.append({"battle": tag, "turn": battle.turn, "failure": ours.failures.get(tag),
+                             "mirrored": tag in ours.mirrors, "our_request": battle.last_request,
+                             "their_request": theirs.last_request if theirs else None,
+                             "engine_requests": [ours.mirrors[tag].env.observation(s)["request"] for s in (0, 1)]
+                             if tag in ours.mirrors else None})
+    path = out / f"stall-{time.strftime('%H%M%S')}.json"
+    path.write_text(json.dumps(open_battles, indent=1))
+    return path
+
+
+async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
+               rng: random.Random, log_level: int, stall_seconds: float = 120) -> tuple[MirrorPlayer, Player]:
+    config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
+    tag = secrets.token_hex(3)
+    common = {"battle_format": FORMAT, "server_configuration": config, "max_concurrent_battles": concurrent,
+              "log_level": log_level}
+    ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(f"ppkagent{tag}", None),
+                        team=RandomTeams(random.Random(rng.random())), **common)
+    them = without_default(OPPONENTS[opponent])(
+        ours.mirrors.get, random.Random(rng.random()),
+        account_configuration=AccountConfiguration(f"{opponent[:6]}{tag}", None),
+        team=RandomTeams(random.Random(rng.random())), **common)
+    task = asyncio.ensure_future(ours.battle_against(them, n_battles=battles))
+    done, idle = -1, 0.0
+    while not task.done():
+        await asyncio.sleep(1)
+        if len(ours.results) != done:
+            done, idle = len(ours.results), 0.0
+            continue
+        idle += 1
+        if idle >= stall_seconds:
+            path = dump_stall(ours, them, out)
+            print(f"No battle finished in {stall_seconds:.0f} s: stopping; open battles in {path}")
+            task.cancel()
+            break
+    return ours, them
+
+
+def summarize(results: list[dict]) -> dict:
+    clean = [r for r in results if r["failure"] is None]
+    wins = sum(r["won"] is True for r in clean)
+    losses = sum(r["won"] is False for r in clean)
+    ties = len(clean) - wins - losses
+    n = len(clean)
+    p = (wins + 0.5 * ties) / n if n else float("nan")
+    ci = 1.96 * math.sqrt(p * (1 - p) / n) if n else float("nan")
+    return {"battles": len(results), "counted": n, "wins": wins, "losses": losses, "ties": ties,
+            "desyncs": len(results) - n, "win_rate": p, "ci95": ci}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("checkpoint", help="a checkpoint, or 'random' for a random legal choice")
+    ap.add_argument("--opponent", choices=sorted(OPPONENTS), default="heuristic")
+    ap.add_argument("--battles", type=int, default=100)
+    ap.add_argument("--concurrent", type=int, default=8, help="battles at once")
+    ap.add_argument("--server", default=DEFAULT_SERVER)
+    ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--out", help="results folder (default runs/showdown-<checkpoint run>-<opponent>-<time>)")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--verbose", action="store_true", help="log the protocol")
+    args = ap.parse_args()
+    rng = random.Random(args.seed)
+
+    if args.checkpoint == "random":
+        decide, info, name = random_decider(rng), {}, "random"
+    else:
+        decide, info = policy_decider(args.checkpoint, args.device, args.greedy)
+        name = Path(args.checkpoint).parent.name
+    out = Path(args.out or f"runs/showdown-{name}-{args.opponent}-{time.strftime('%Y%m%d-%H%M%S')}")
+    out.mkdir(parents=True, exist_ok=True)
+    config = {"checkpoint": args.checkpoint, "opponent": args.opponent, "battles": args.battles,
+              "greedy": args.greedy, "seed": args.seed, "server": args.server, "engine_commit": engine_commit(),
+              "trained_on": info.get("engine_commit")}
+    (out / "config.json").write_text(json.dumps(config, indent=1))
+    print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}")
+
+    t0 = time.time()
+    player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, args.concurrent, out,
+                                        rng, logging.INFO if args.verbose else logging.WARNING))
+    s = summarize(player.results)
+    s["seconds"] = round(time.time() - t0, 1)
+    s["opponent_defaults_replaced"] = opponent.substitutions
+    s["poke_env_parse_errors"] = {"ours": player.parse_errors, "opponent": opponent.parse_errors}
+    (out / "summary.json").write_text(json.dumps(s, indent=1))
+    print(f"{args.checkpoint} vs {args.opponent}: {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
+          f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}; "
+          f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
+          f"{s['opponent_defaults_replaced']} opponent 'default' choices replaced; {s['seconds']} s")
+
+
+if __name__ == "__main__":
+    main()

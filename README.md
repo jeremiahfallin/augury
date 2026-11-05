@@ -76,19 +76,65 @@ from 50% to about 80% against a random player.
   turns them off): over 300 updates they beat the same run without them 53.6% of the time,
   for about 10% more training time (results in `docs/DIRECTIONS.md`).
 - `evaluate.py`: `ppk-eval`, a checkpoint against a random player or another checkpoint.
+- `showdown.py`, `showdown_bench.py`: `ppk-showdown`, a checkpoint against Showdown bots on
+  a local server (next section).
 
 A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `metrics.jsonl`,
 checkpoints (`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if the engine panicked (a
 battle record plus the choices that panicked it, for an engine bug report). Battles go to
 the fuzz campaign through `SampleWriter` when `$PPK_SAMPLES_DIR` is set.
 
-Where to take it next: a stronger fixed opponent than random to measure
-against (a simple damage heuristic), a policy head that scores a move by its embedding
+Where to take it next: measuring against the Showdown baselines above rather than only a
+random player, a policy head that scores a move by its embedding
 rather than its slot (so what it learns about a move carries over between Pokémon), and
 rollout throughput (one Python process plays about 7,500 decisions/s in self-play, mostly
 spent reading choice strings and stepping; worker processes would multiply it).
 `docs/DIRECTIONS.md` compares this agent with two bots that topped the Reg M-C ladder
 (mikumiku37 and Nessie123) and ranks what to take from them.
+
+## Benchmarks against Showdown bots
+
+`ppk-showdown` plays a checkpoint on a local Pokémon Showdown server against poke-env's
+baselines, which play doubles: `random`, `maxbp` (strongest move by base power) and
+`heuristic` (`SimpleHeuristicsPlayer`). Both sides get new `random_team` teams every battle.
+
+```
+ssh root@tower /mnt/nvme/appdata/ppokemon-rl/ppokemon-rl/server/showdown.sh start   # once; stays up
+uv run --group showdown ppk-showdown runs/<run>/latest.pt --opponent heuristic --battles 500
+uv run --group showdown ppk-showdown random --opponent maxbp --battles 50          # the bridge alone
+```
+
+How the agent sees the battle: the engine matches Showdown exactly, so a `ppk_py.Env` given a
+battle's seed, both teams and every committed choice is in the server battle's exact state.
+The server is Showdown at the engine's pin plus `showdown/ppk-mirror.patch`, which sends
+exactly that, privately, to players whose name starts with `ppk`. The agent then decides from
+the same observations as in training. Before each decision the server's request is checked
+against the engine's (the fuzz harness's canonical form), and at the end the winner. A battle
+that fails a check is an engine bug: it's forfeited, left out of the win rate, and written to
+`<out>/desync-*.json` with its input log (`node harness/replay.mjs` in the engine replays it).
+Results go to `runs/showdown-<run>-<opponent>-<time>/` (`battles.jsonl`, `summary.json`).
+
+First results (2026-11-05, 500 battles each, sampling from the policy; ±95% intervals):
+
+| checkpoint | vs random | vs maxbp | vs heuristic |
+|---|---|---|---|
+| `selfplay-001` | 95.4% ± 1.8% | 55.6% ± 4.4% | 42.6% ± 4.3% |
+| `aux-001` | 94.4% ± 2.0% | 62.2% ± 4.3% | 46.4% ± 4.4% |
+
+No battle in those 3,000 lost the mirror. 500 battles take about a minute (8 at a time).
+
+- poke-env's baselines don't quite fit Champions: their data says Outrage takes no target
+  (here it does), and when they find no valid order (next to a locked move) they send
+  Showdown's `default`, which the engine doesn't take and Showdown's own input log can't
+  replay. In both cases the bench has the baseline play a random legal choice instead;
+  `summary.json` counts these (`opponent_defaults_replaced`).
+- Teams with Battle Bond Greninja are drawn again: the engine's generator makes them, but
+  Showdown's validator refuses them (it turns them into Greninja-Bond), which would stall a run.
+- The server runs with `--no-security` (any name, no passwords) on port 8018: LAN only.
+- It must be at the same Showdown commit as the training engine (`../ppokemon-engine/SHOWDOWN_PIN`);
+  `server/showdown.sh rebuild` warns when they differ.
+- The public ladder can't be mirrored this way (its seed and the opponent's choices are
+  hidden); that needs an engine `Env` built from a position.
 
 ## On the server
 

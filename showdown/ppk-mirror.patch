@@ -1,0 +1,68 @@
+diff --git a/sim/battle.ts b/sim/battle.ts
+index 6dc37c321..f95d48914 100644
+--- a/sim/battle.ts
++++ b/sim/battle.ts
+@@ -357,6 +357,24 @@ export class Battle {
+ 		return this.prng.sample(items);
+ 	}
+ 
++	/**
++	 * ppokemon-rl's local benchmark server only (not upstream Showdown): sends players whose
++	 * name starts with "ppk" what the ppokemon engine needs to mirror the battle exactly --
++	 * the seed and both teams at the start, then every committed choice, canonical (as the
++	 * input log records it) and raw (as the side sent it) -- as private `|ppkmirror|` lines.
++	 * Nothing is sent to other players.
++	 */
++	ppkMirror(kind: string, data: AnyObject) {
++		for (const side of this.sides) {
++			if (side && toID(side.name).startsWith('ppk')) {
++				this.send('sideupdate', `${side.id}\n|ppkmirror|${kind}|${JSON.stringify(data)}`);
++			}
++		}
++	}
++
++	/** ppokemon-rl: each side's raw input since the last commit (see ppkMirror). */
++	ppkRaw: AnyObject = {};
++
+ 	/** Note that passing `undefined` resets to the starting seed, but `null` will roll a new seed */
+ 	resetRNG(seed: PRNGSeed | null = this.prngSeed) {
+ 		this.prng = new PRNG(seed);
+@@ -3033,6 +3051,7 @@ export class Battle {
+ 			side.emitChoiceError(`Incomplete choice: ${input} - missing other pokemon`);
+ 			return false;
+ 		}
++		this.ppkRaw[sideid] = input;
+ 		if (this.allChoicesDone()) this.commitChoices();
+ 		return true;
+ 	}
+@@ -3064,10 +3083,15 @@ export class Battle {
+ 		this.queue.clear();
+ 		if (!this.allChoicesDone()) throw new Error("Not all choices done");
+ 
++		const ppkChoices: AnyObject = {};
+ 		for (const side of this.sides) {
+ 			const choice = side.getChoice();
+ 			if (choice) this.inputLog.push(`>${side.id} ${choice}`);
++			ppkChoices[side.id] = choice || null;
+ 		}
++		ppkChoices.raw = this.ppkRaw;
++		this.ppkRaw = {};
++		this.ppkMirror('choices', ppkChoices);
+ 		for (const side of this.sides) {
+ 			side.commitChoices();
+ 		}
+@@ -3313,7 +3337,13 @@ export class Battle {
+ 		this.add('player', side.id, side.name, side.avatar, options.rating || '');
+ 
+ 		// Start the battle if it's ready to start
+-		if (this.sides.every(playerSide => !!playerSide) && !this.started) this.start();
++		if (this.sides.every(playerSide => !!playerSide) && !this.started) {
++			this.ppkMirror('start', {
++				formatid: this.format.id, seed: this.prngSeed,
++				p1: { team: this.sides[0].team }, p2: { team: this.sides[1].team },
++			});
++			this.start();
++		}
+ 	}
+ 
+ 	/** @deprecated */
