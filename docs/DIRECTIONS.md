@@ -6,9 +6,11 @@ each bot is built, based on what its author has posted, and what each idea would
 
 **About the sources.** Neither bot has published code, weights or a full technical writeup,
 though both authors say a writeup is coming. Everything below comes from the authors' own posts
-in their Smogon threads [1, 2]. For mikumiku37 it also draws on the Jaxcalibur writeup [3],
-whose design mikumiku's author says it adapts. Ladder results are self-reported and aren't
-controlled comparisons. Sources were read on 2026-11-04.
+in their Smogon threads [1, 2], plus remarks nessie_dev made on Discord [6]. The Discord remarks
+reached us second-hand and aren't public. For mikumiku37 it also draws on the Jaxcalibur
+writeup [3], whose design mikumiku's author says it adapts. Ladder results are self-reported and
+aren't controlled comparisons. Sources were read on 2026-11-04; the Nessie thread was reread and
+the Discord remarks added on 2026-11-05.
 
 ## At a glance
 
@@ -16,20 +18,22 @@ controlled comparisons. Sources were read on 2026-11-04.
 |---|---|---|---|
 | Author | | Shao | nessie_dev |
 | Result | 93.5% vs random | #1 Reg M-C Bo1, 1857 Elo (Oct 1) | #1 Reg M-C Bo3 open sheets, briefly (Sep 28) |
-| Network | MLP over per-Pokémon rows, 2.1M parameters | transformer, about 8.7M parameters | not described; about 1.5M parameters |
-| Action head | a choice's logit is the sum of each slot's logit | slot 1 first, then slot 2 conditioned on it through a pairwise term | not described |
-| Training | PPO self-play, reward only at the end | PPO against a league, reward only at the end | self-play with moves chosen by search; algorithm not stated |
+| Network | MLP over per-Pokémon rows, 2.1M parameters | transformer, about 8.7M parameters | not described; about 1.5M parameters, with policy, value and auxiliary heads |
+| Action head | a choice's logit is the sum of each slot's logit | slot 1 first, then slot 2 conditioned on it through a pairwise term | not described; it proposes search's candidates |
+| Training | PPO self-play, reward only at the end | PPO against a league, reward only at the end | self-play with moves chosen by search; the value head learns from search values, results and later evaluations |
 | Opponents | the current policy | half the current policy, half past snapshots weighted toward hard ones | not stated |
-| Teams | `random_team` (the fuzzer's generator) | about 1,260 public tournament teams | about 300 tournament teams on the ladder; half of training games use mutated teams |
+| Teams | `random_team` (the fuzzer's generator) | about 1,260 public tournament teams | about 300 tournament teams on the ladder; half of training games mutate base stats, types, abilities, moves and items |
 | Auxiliary heads | none | none mentioned | many, all predicting what happens next |
 | Games trained | 138,203 | about 330 million | about 375,000 |
 | Compute | 15.5 minutes, RTX 4060 Ti | 48.3 hours, one RTX 5090 | about 20 hours on an M4 Mac Mini, plus about $120 of cloud compute |
-| Search in play | none | one-turn 8×8 payoff matrix per sampled world | double oracle with chance branching and selective deepening |
+| Search in play | none | one-turn 8×8 payoff matrix per sampled world | lazy double oracle with chance branching and selective deepening, about 10,000 network calls a second on one core |
 | Simulator | ppokemon engine (Rust), driven from Python | its own Rust engine, about 650x faster than Showdown | not named |
 
 The two bots sit near opposite ends of the same design. mikumiku runs cheap search on a policy
 trained by massive model-free self-play. Nessie runs heavy search, and the moves it picks become
-the training data for a tiny evaluator: 880 times fewer games, on a Mac Mini.
+the training data for a tiny evaluator: 880 times fewer games, on a Mac Mini. nessie_dev sees it
+the same way: basically the same approach, with big data and RL on one side and small data and
+auxiliary targets on the other [6].
 
 ## mikumiku37
 
@@ -125,37 +129,97 @@ nessie_dev announced it on 2026-10-03 [2, post 1]. It accepts Bo3 challenges wit
 sheets and draws from a pool of about 300 teams. These are the Baltimore Regional's open team
 sheets for teams that went 6-2 or better, some with imputed stat points.
 
-**Network.** An evaluator of about 1.5M parameters for search leaves, with many auxiliary heads.
-Each head predicts something about the future:
-- future weather and terrain
-- which Pokémon will deal how much damage to which
-- each player's next moves
-- how long each Pokémon will survive
-- how long the game will last
-- how much uncertainty (entropy) the next turn will resolve
+It can play any team, including Pokémon that don't exist; the author's example is a Grass-type
+Sneasler. It's trained for open team sheets, and Bo1 or Bo3 makes little difference to it [6].
 
-The post says the list goes on. The architecture, inputs and training targets aren't described;
-the author put off those questions until a later writeup [2].
+The Smogon thread is light on detail, and the author held the rest back for a later writeup
+[2, post 9]. Most of what follows on mutations, value targets and search comes from the
+Discord remarks [6].
 
-**Training** [2, post 1]:
+**Network.** An evaluator of about 1.5M parameters, with a policy head, a value head and many
+auxiliary heads [2, post 1; 6]:
+- The policy head proposes the candidate moves that search starts from.
+- The value head learns from three targets: the search's value of the position, the final
+  result, and an exponentially weighted mean of the static evaluation over later turns.
+- Each auxiliary head predicts something about the future:
+  - future weather and terrain
+  - which Pokémon will deal how much damage to which
+  - each player's next moves
+  - how long each Pokémon will survive
+  - how long the game will last
+  - how much uncertainty (entropy) the next turn will resolve
+
+  The post says the list goes on.
+
+A position is packed into about 750 bytes, with flags stored as bits [6]. The architecture,
+its inputs and the policy head's training target haven't been described.
+
+**Training** [2, post 1; 6]:
 - About 375,000 self-play games, with moves chosen by search, so the labels are high quality.
-- Half of training games use teams with mutated stats, abilities, typing, moves or items.
+- Half of self-play games mutate the teams [6]:
+  - each base stat is multiplied by a draw from N(1, 0.05)
+  - a small fraction of types, abilities, moves and held items are changed at random
+
+  So these games include Pokémon that don't exist. The aim is a smoother sampling of the space
+  the author cares about, so the network generalizes instead of memorizing. In the thread this
+  is a single sentence [2, post 1]. A reader asked how 50% was chosen and whether artificial
+  sets hurt play on real teams, and got no answer there [2, post 8].
 - Games use a near-perfect-information variant: stat points are revealed to the opponent once
   leads and reserves are picked.
 - Compute: about 20 hours on an M4 Mac Mini plus about $120 of cloud compute.
-- The author credits search-guided data, auxiliary heads and mutations for the sample
-  efficiency, without ablations.
+- The author credits "three choices" for the sample efficiency without naming them in that
+  sentence. From context they're probably search-guided data, auxiliary heads and mutations.
+  None was ablated.
+- The author describes Nessie as going from value to policy. By our reading, that means its
+  moves come from search over the value net, not from a policy trained directly. The author
+  calls the route viable but a huge tradeoff, without saying what the tradeoff is [6].
 
-**Search** [2, post 1]:
-1. A double oracle, seeded with the network's guess of each side's most likely move. Each
-   side's candidate set grows by adding best responses to the other's strategy.
-2. For each joint action, it branches on the chance events that matter (KO rolls, crits,
-   secondary effects) and enumerates the outcomes with their probabilities.
-3. It evaluates the leaves and sums them weighted by probability to get the cell values.
-4. It solves the matrix game for both sides' equilibrium strategies.
-5. It deepens the root's leaves in order of roughly (chance of reaching the leaf)² × (entropy
-   of the leaf's static evaluation).
-6. It plays by sampling from the equilibrium, with no attempt to exploit the opponent.
+**Search** [2, post 1; 6]:
+1. **A lazy double oracle.** Each side starts with a few candidates from the policy head, and
+   the small matrix is solved. Its support is often smaller than the matrix. Each new candidate
+   is then scored only against the other side's moves in the support, not against every
+   candidate.
+2. **Pruned candidates.** Until the endgame (2v2), it doesn't consider every legal choice.
+   Moves aimed at the ally are skipped except where they can pay off: abilities that benefit
+   from the hit, healing moves, draining moves, and pivot moves (so a pivot can't fail).
+3. **Chance branching.** For each joint action it branches on the chance events that matter,
+   each with its probability:
+   - secondary effects (does Shadow Ball's stat drop happen?) and misses
+   - any attack that can KO: a KO branch, and a non-KO branch using the median non-KO roll
+   - critical hits, when a crit changes the damage by more than 30% of the target's HP
+
+   Every other damage roll is the median, rounded up (often the 9th of the 16 rolls). So a cell
+   needs no random seeds.
+4. It evaluates the leaves and sums them weighted by probability to get the cell values.
+5. It solves the matrix game for both sides' equilibrium strategies.
+6. **Selective deepening.** It deepens the root's leaves in order of roughly (chance of
+   reaching the leaf)² × (entropy of the leaf's static evaluation). On turn 1 the leaves
+   average a depth of about 1.6; at 3v3 or 2v2 they often reach 3 to 5.
+7. It plays by sampling from the equilibrium, with no attempt to exploit the opponent.
+
+**Speed** [6]:
+- About 10,000 network calls a second on one CPU core.
+- From the opening down to about 3v3, about 90% of search time goes to feature encoding and
+  network inference, and about 9% to mechanics and game-tree bookkeeping.
+- On the ladder it takes about 30 s on early turns and less later. Courtesy rules make it
+  answer faster when it rates its win chance above 92% or below 8%, or when the best move is
+  pure and more than 5% better than the second best.
+
+**An example.** A screenshot of Nessie's search viewer, which the author shared [6]:
+
+![One turn of Nessie's search: a 12×12 payoff matrix with a 4×3 equilibrium support, and one cell broken into its chance outcomes](images/nessie-search-example.png)
+
+- **Top:** one turn's payoff matrix, as side A's win estimate, for 12 candidates a side. The
+  equilibrium support (boxed) is A1-A4 against B1-B3. Beside each off-support candidate is
+  how much worse it does against the other side's equilibrium mix: from −0.93 to −14.22 points.
+- **Dashes** are cells never scored: most late candidates were scored only against the support.
+  95 of the 144 cells were scored. A6, B5 and B9 have fuller rows and columns, probably because
+  they were in the support for a while (our reading).
+- **Bottom:** one cell (A1 against B2, 51%) broken into its six chance outcomes. Area is
+  probability and colour is A's win estimate. The largest outcome (47%) was searched about two
+  turns deeper; the others are static evaluations. The selected outcome, at 6.3%, is the one in
+  which Garchomp's Rock Slide misses Tsareena. The panel labels the node "Sampled chance",
+  which isn't explained.
 
 **Results.**
 - In endgames of 2v2 or fewer, the search reaches terminal positions almost everywhere. It
@@ -174,7 +238,8 @@ are enough.
 - **Root search is a matrix game.** At the root, both solve a one-turn simultaneous-move
   matrix game for a mixed strategy, using the policy to propose candidates. Neither plays the
   network's raw policy on the ladder.
-- **Real teams.** Both train or play on real tournament teams, not random ones.
+- **Real teams.** Both train or play on real tournament teams, not random ones. Nessie also
+  mutates half of its training teams, so it plays Pokémon that don't exist.
 - **Reward only at the end** of a battle (stated for mikumiku and Jaxcalibur).
 - **Small networks** of 1.5M to 8.7M parameters. The strength comes from either the scale of
   self-play or search.
@@ -245,9 +310,19 @@ learning signal, action head and scale. These are single runs with one seed each
 Reg M-C uses open team sheets, so the sets are public.
 
 - Add a team pool, and sample both sides' teams from it per battle.
-- Follow Nessie and mutate half of training teams (moves, items, abilities, stat points) so
-  the policy doesn't overfit to the pool.
-- Typing can't be mutated through set dicts, since the species fixes it.
+- Follow Nessie and mutate half of training teams so the policy doesn't overfit to the pool.
+  Nessie multiplies each base stat by N(1, 0.05) and changes a small fraction of types,
+  abilities, moves and items [6].
+- Set dicts can express part of that:
+  - **Abilities:** the engine accepts one the species can't have. Checked on 2026-11-05: a
+    Tyrantrum with Gluttony played a battle to the end.
+  - **Moves:** ones outside the species' movepool probably work too, but that's untested.
+  - **Items and stat points:** ordinary set fields. Stat points are the legal stand-in for
+    Nessie's base-stat noise.
+  - **Base stats and typing:** set dicts have no field for them, since the species fixes both.
+    Mutating them would need per-battle dex overrides, which is an engine task. Try the
+    mutations set dicts can express first, and ask for it only if they help on held-out real
+    teams.
 - Keep some `random_team` battles in the mix, and evaluate on held-out real teams.
 
 ### 3. Auxiliary heads (Nessie, Jaxcalibur)
@@ -349,6 +424,10 @@ It runs into two engine limits:
   Stepped with the same choices, two clones always reach the same state (checked: 549 of 549
   cases identical). So a cell can't be scored over several seeds. mikumiku found even 4 seeds
   too noisy. This needs an engine feature such as reseeding a clone, which is an engine task.
+  Nessie avoids seeds altogether: it branches on the few chance events that matter and uses
+  the median damage roll for everything else [6]. That would need an engine that can force a
+  chance outcome (a miss, a crit, a given roll). Ours can't do that either, so it's an
+  alternative engine task, one that gives exact cell values instead of noisy ones.
 - **A clone sees hidden information.** It holds the true state, including the opponent's stat
   points and unrevealed reserves. That's acceptable for self-play experiments, since Nessie
   trains in a near-perfect-information variant anyway. Honest play needs worlds consistent
@@ -357,15 +436,21 @@ It runs into two engine limits:
 
 Cost: at mikumiku's settings, 8 × 8 cells × 16 worlds × 16 seeds is about 16,000 engine steps
 and value evaluations per decision. That's fine for evaluation, but too much for training at
-our scale.
+our scale. Two of Nessie's choices cut the count: scoring new candidates only against the
+current support (95 of 144 cells in its example), and pruning ally-targeted moves. Nessie
+spends about 90% of search time on encoding and inference [6]. Expect the same here, so the
+cells of a matrix should share one batched forward pass.
 
 ### 7. Self-play with search choosing the moves (Nessie)
 
 Once search works, train on its output: its equilibrium as the policy target and the outcomes
-as value targets. This is expert iteration, in the style of AlphaZero. Nessie's author hasn't
-said what its targets are, so this reading is ours. It's the sample-efficient route: Nessie
-reached #1 with about 375,000 games, under three times selfplay-001's count, on a Mac Mini.
-It's the biggest of these projects and depends on 6.
+as value targets. This is expert iteration, in the style of AlphaZero. Nessie's value head
+learns from the search's value, the final result and an exponentially weighted mean of later
+static evaluations [6]. Its policy head's target hasn't been stated, so the equilibrium target
+is our reading. The author calls this route viable but a huge tradeoff, without saying what
+the tradeoff is [6]. It's the sample-efficient route: Nessie reached #1 with about 375,000
+games, under three times selfplay-001's count, on a Mac Mini. It's the biggest of these
+projects and depends on 6.
 
 ### 8. A transformer encoder (Jaxcalibur, mikumiku)
 
@@ -386,7 +471,8 @@ training scale and search, not network size, as what limits strength.
 ## Open questions the promised writeups may answer
 
 - **mikumiku:** input encoding and layer sizes, how worlds are sampled, team preview.
-- **Nessie:** network and inputs, training targets and algorithm, when the double oracle stops,
+- **Nessie:** the network and its inputs, the policy head's target, when the double oracle
+  stops adding candidates, what the "huge tradeoff" of training the policy from the value is,
   and whether the mutations and auxiliary heads were ablated.
 
 ## Sources
@@ -394,11 +480,13 @@ training scale and search, not network size, as what limits strength.
 1. Shao, mikumiku37 thread, Smogon PS! Bot Projects. Posts 1 and 3 (2026-10-02) and post 19
    (2026-10-07). <https://www.smogon.com/forums/threads/3789199/>
 2. nessie_dev, "Nessie123: An OTS VGC bot that topped the Reg M-C Bo3 ladder", Smogon. Post 1
-   (2026-10-03) and post 24 (2026-10-04).
+   (2026-10-03), posts 9 and 24 (post 24 on 2026-10-04), and post 8, a reader's question.
    <https://www.smogon.com/forums/threads/nessie123-an-ots-vgc-bot-that-topped-the-reg-m-c-bo3-ladder.3789213/>
 3. Jaxcalibur technical writeup. <https://jaxcalibur.github.io/>
 4. pkmn.ai project list, which shows both as active since 2026 with custom engines.
    <https://pkmn.ai/projects/>
 5. Engine: `../ppokemon-engine/crates/py/src/lib.rs` (`Env`, `clone`, `random_team`) and
    `../ppokemon-engine/docs/PERFORMANCE.md`.
-6. Our run: `runs/selfplay-001/metrics.jsonl` on tower.
+6. nessie_dev on Discord, relayed to us on 2026-11-05; not public. Includes the search-viewer
+   screenshot in `images/nessie-search-example.png`.
+7. Our run: `runs/selfplay-001/metrics.jsonl` on tower.
