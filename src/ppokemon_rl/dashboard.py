@@ -46,6 +46,8 @@ SERIES_KEYS = (
     "vs_maxbp",
     "vs_heuristic",
     "vs_previous",
+    "vs_anchor",
+    "vs_heuristic_random",
     "aux_opp",
     "aux_opp_acc",
     "aux_hp",

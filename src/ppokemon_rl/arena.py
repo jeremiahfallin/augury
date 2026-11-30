@@ -56,8 +56,9 @@ class PolicyPlayer:
 
     needs_obs = True
 
-    def __init__(self, agent: Agent, device: str | torch.device, greedy: bool = False):
+    def __init__(self, agent: Agent, device: str | torch.device, greedy: bool = False, amp: bool = False):
         self.agent, self.device, self.greedy = agent, torch.device(device), greedy
+        self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     @torch.no_grad()
     def act_vec(self, obs: np.ndarray, flat_comps: np.ndarray, offsets: np.ndarray,
@@ -69,7 +70,9 @@ class PolicyPlayer:
         """
         comps, n = pad_flat_choices(flat_comps, offsets, slots)
         obs_t = torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
-        logits, value, pair = self.agent(obs_t)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+            logits, value, pair = self.agent(obs_t)
+        logits, value, pair = logits.float(), value.float(), pair.float()
         scores = choice_logits(
             logits,
             torch.from_numpy(comps).to(self.device),
@@ -91,7 +94,9 @@ class PolicyPlayer:
         obs_t = torch.from_numpy(np.ascontiguousarray(obs[None])).to(self.device)
         comps_t = torch.from_numpy(np.ascontiguousarray(comps[None])).to(self.device)
         n_t = torch.tensor([len(comps)], dtype=torch.long, device=self.device)
-        logits, value, pair = self.agent(obs_t)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+            logits, value, pair = self.agent(obs_t)
+        logits, value, pair = logits.float(), value.float(), pair.float()
         scores = choice_logits(logits, comps_t, n_t, pair, self.agent.pair_emb)
         logp = torch.log_softmax(scores, 1)
         idx = int(scores.argmax(1).item() if self.greedy else torch.multinomial(logp.exp(), 1).item())
@@ -99,7 +104,10 @@ class PolicyPlayer:
 
     @torch.no_grad()
     def values(self, obs: np.ndarray) -> np.ndarray:
-        return self.agent(torch.from_numpy(np.ascontiguousarray(obs)).to(self.device))[1].cpu().numpy()
+        obs_t = torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+            value = self.agent(obs_t)[1]
+        return value.float().cpu().numpy()
 
 
 Player = RandomPlayer | PolicyPlayer

@@ -273,6 +273,8 @@ const CHART_GROUPS = [
     id: "eval", title: "Evaluation Win Rates",
     charts: [
       { key: "vs_heuristic", title: "vs Simple Heuristics", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_anchor", title: "vs Anchor Checkpoint", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_heuristic_random", title: "vs Heuristic (Random Teams)", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_maxbp", title: "vs Max Base Power", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_random", title: "vs Random", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_previous", title: "vs Previous Snapshot", pct: true, ref: 0.5, yRange: [0, 1] },
@@ -472,13 +474,17 @@ function renderSidebar() {
     const col = colorFor(r.name);
     const cfg = r.config || {};
     const lat = r.latest || {};
-    const teams = cfg.teams || "random";
+    const teams = cfg.teams === "mix" && cfg.meta_frac != null
+      ? `mix ${Math.round(cfg.meta_frac * 100)}/${Math.round((1 - cfg.meta_frac) * 100)}`
+      : (cfg.teams || "random");
     const mut = cfg.mutate_frac ? ` ${(cfg.mutate_frac * 100).toFixed(0)}%m` : "";
     const prog = r.target_updates ? Math.min(100, (r.update / r.target_updates) * 100) : 0;
     const stats = [];
     if (lat.vs_heuristic != null) stats.push(`heur ${(lat.vs_heuristic*100).toFixed(1)}%`);
-    if (lat.vs_maxbp != null) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);
-    if (lat.vs_random != null) stats.push(`rnd ${(lat.vs_random*100).toFixed(1)}%`);
+    if (lat.vs_anchor != null) stats.push(`anc ${(lat.vs_anchor*100).toFixed(1)}%`);
+    if (lat.vs_heuristic_random != null) stats.push(`hrnd ${(lat.vs_heuristic_random*100).toFixed(1)}%`);
+    else if (lat.vs_maxbp != null) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);
+    if (lat.vs_random != null && stats.length < 3) stats.push(`rnd ${(lat.vs_random*100).toFixed(1)}%`);
     if (lat.explained_var != null && stats.length < 3) stats.push(`ev ${lat.explained_var.toFixed(2)}`);
     return `
       <div class="run-card ${sel ? "selected" : ""}" data-run="${esc(r.name)}">
@@ -540,10 +546,21 @@ function renderKpis(runs) {
   const kpis = [
     { label: `Focus · ${focus.name}`, val: `${focus.update}/${focus.target_updates ?? "?"}`, sub: focus.eta_s != null ? `ETA ${fmtDuration(focus.eta_s)}` : `${focus.status} · ${fmtCompact(lat.cum_battles)} battles` },
     { label: "vs Heuristic", val: fmtNum(lat.vs_heuristic, { pct: true }), sub: `mbp ${fmtNum(lat.vs_maxbp, { pct: true })} · rnd ${fmtNum(lat.vs_random, { pct: true })}` },
+  ];
+  if (lat.vs_anchor != null || lat.vs_heuristic_random != null) {
+    kpis.push({
+      label: lat.vs_anchor != null ? "vs Anchor" : "vs Heur (Rnd)",
+      val: fmtNum(lat.vs_anchor != null ? lat.vs_anchor : lat.vs_heuristic_random, { pct: true }),
+      sub: lat.vs_anchor != null && lat.vs_heuristic_random != null
+        ? `heur(rnd) ${fmtNum(lat.vs_heuristic_random, { pct: true })}`
+        : (focus.config?.anchor ? `anchor ${focus.config.anchor.split("/").slice(-2).join("/")}` : "random teams"),
+    });
+  }
+  kpis.push(
     { label: "Explained Var", val: lat.explained_var != null ? lat.explained_var.toFixed(3) : "—", sub: `opp acc ${fmtNum(lat.aux_opp_acc, { pct: true })}` },
     { label: "Throughput", val: lat.collect_dps != null ? `${Math.round(lat.collect_dps).toLocaleString()}/s` : "—", sub: `col ${fmtNum(lat.collect_s)}s · trn ${fmtNum(lat.train_s)}s` },
     { label: "Entropy / KL", val: lat.entropy != null ? lat.entropy.toFixed(2) : "—", sub: `kl ${fmtNum(lat.approx_kl, { sci: true })} · panics ${focus.panics}` },
-  ];
+  );
   el.innerHTML = kpis.map(k => `
     <div class="kpi">
       <div class="kpi-label">${k.label}</div>
@@ -785,6 +802,8 @@ function renderCompare() {
     { key: "vs_random", label: "vs Random" },
     { key: "vs_maxbp", label: "vs MaxBP" },
     { key: "vs_heuristic", label: "vs Heuristic" },
+    { key: "vs_anchor", label: "vs Anchor" },
+    { key: "vs_heuristic_random", label: "vs Heur(Rnd)" },
     { key: "explained_var", label: "Expl Var" },
     { key: "aux_opp_acc", label: "Opp Acc" },
     { key: "collect_dps", label: "Dec/s" },
@@ -816,7 +835,10 @@ function renderCompare() {
     <thead><tr>${cols.map(c => `<th data-col="${c.key}">${c.label}${state.sortCol === c.key ? (state.sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(r => {
       const l = r.latest || {}, c = r.config || {};
-      const teams = (c.teams || "random") + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}% mut)` : "");
+      const teamBase = c.teams === "mix" && c.meta_frac != null
+        ? `mix ${Math.round(c.meta_frac*100)}/${Math.round((1-c.meta_frac)*100)}`
+        : (c.teams || "random");
+      const teams = teamBase + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}% mut)` : "");
       return `<tr>
         <td><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span>${r.name}</td>
         <td><span class="badge ${r.status}">${r.status}</span></td>
@@ -827,6 +849,8 @@ function renderCompare() {
         <td>${fmtNum(l.vs_random, { pct: true })}</td>
         <td>${fmtNum(l.vs_maxbp, { pct: true })}</td>
         <td>${fmtNum(l.vs_heuristic, { pct: true })}</td>
+        <td>${fmtNum(l.vs_anchor, { pct: true })}</td>
+        <td>${fmtNum(l.vs_heuristic_random, { pct: true })}</td>
         <td>${l.explained_var != null ? l.explained_var.toFixed(3) : "—"}</td>
         <td>${fmtNum(l.aux_opp_acc, { pct: true })}</td>
         <td>${fmtNum(l.collect_dps, { int: true })}</td>

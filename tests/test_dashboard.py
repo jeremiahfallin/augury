@@ -50,7 +50,8 @@ def test_store_parses_runs_showdown_nan_and_partial_lines(tmp_path):
             {"update": 1, "decisions": 30000, "total_decisions": 30000, "battles": 1000,
              "collect_s": 2.0, "train_s": 2.0, "elapsed_s": 4.0, "explained_var": float("nan")},
             {"update": 2, "decisions": 30000, "total_decisions": 60000, "battles": 1100,
-             "collect_s": 1.5, "train_s": 2.0, "elapsed_s": 7.5, "vs_heuristic": 0.35, "panics": 0},
+             "collect_s": 1.5, "train_s": 2.0, "elapsed_s": 7.5, "vs_heuristic": 0.35,
+             "vs_anchor": 0.52, "vs_heuristic_random": 0.41, "panics": 0},
         ],
         extra_raw_line='{"update": 3, "truncated": ',  # simulate mid-write trailing line
     )
@@ -84,6 +85,10 @@ def test_store_parses_runs_showdown_nan_and_partial_lines(tmp_path):
     assert detail["series"]["cum_battles"] == [1000, 2100]
     assert detail["series"]["explained_var"] == [None, None]  # NaN sanitized to None
     assert detail["series"]["collect_dps"] == [15000.0, 20000.0]
+    assert detail["series"]["vs_anchor"] == [None, 0.52]
+    assert detail["series"]["vs_heuristic_random"] == [None, 0.41]
+    assert detail["latest"]["vs_anchor"] == 0.52
+    assert detail["latest"]["vs_heuristic_random"] == 0.41
     assert detail["tail_log"] == ["line 1", "line 2", "line 3"]
     # Path traversal rejected
     assert store.get_run("../escape") is None

@@ -51,8 +51,9 @@ class League:
     """Up to `size` snapshots. Past that, adding one drops the snapshot the learner beats
     most, among those with no battle running (never the newest)."""
 
-    def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0):
+    def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0, amp: bool = False):
         self.device, self.size, self.power = torch.device(device), size, power
+        self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.members: list[Snapshot] = []
 
     def add(self, agent: Agent, name: str) -> Snapshot:
@@ -88,10 +89,15 @@ class League:
     def finish(self, snap: Snapshot, learner_score: float | None) -> None:
         """A battle against `snap` ended with the learner scoring 1, 0.5 or 0 (None: don't
         count it, e.g. an engine panic)."""
-        snap.in_play -= 1
+        snap.in_play = max(0, snap.in_play - 1)
         if learner_score is not None:
             snap.wins = DECAY * snap.wins + learner_score
             snap.games = DECAY * snap.games + 1
+
+    def reset_in_play(self) -> None:
+        """Clear `in_play` counters before replacing an Arena (e.g. on periodic mutation refresh)."""
+        for m in self.members:
+            m.in_play = 0
 
     @torch.no_grad()
     def forward(self, rows: list[int], obs: torch.Tensor
@@ -104,7 +110,9 @@ class League:
         def one(p: dict, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             return functional_call(self._base, (p, self._buffers), (x,))
 
-        return torch.vmap(one)(params, obs)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+            logits, value, pair = torch.vmap(one)(params, obs)
+        return logits.float(), value.float(), pair.float()
 
     @torch.no_grad()
     def act_vec(self, obs_all: np.ndarray, flat_comps: np.ndarray, offsets: np.ndarray,

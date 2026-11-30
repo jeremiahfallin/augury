@@ -4,12 +4,14 @@ import numpy as np
 import pytest
 import torch
 
-from ppokemon_rl.agent import Agent, load_agent, save_agent
+from ppokemon_rl.agent import Agent, AgentConfig, load_agent, save_agent
 from ppokemon_rl.arena import PolicyPlayer, RandomPlayer
 from ppokemon_rl.evaluate import play_match
 from ppokemon_rl.features import OBS_LEN
 from ppokemon_rl.league import League
-from ppokemon_rl.ppo import Config, Rollout, collect, make_arena, ppo_update
+from ppokemon_rl.ppo import (Config, Rollout, build_training_arena, collect, load_resume,
+                             make_arena, ppo_update)
+from ppokemon_rl.samples import SampleWriter
 
 
 def test_gae_follows_each_sides_trajectory():
@@ -95,3 +97,73 @@ def test_match_and_checkpoint(tmp_path):
     # Python-side opponent (checkpoint vs checkpoint / RandomPlayer)
     r_py = play_match(player, RandomPlayer(rng), 12, rng, envs=5, threads=2)
     assert r_py["wins"] + r_py["losses"] + r_py["draws"] == 12
+
+
+def test_resume_loads_weights_and_optimizer(tmp_path):
+    cfg = Config(device="cpu", envs=4, rounds=16, minibatch=64, threads=2)
+    torch.manual_seed(0)
+    rng = random.Random(0)
+    agent = Agent()
+    opt = torch.optim.Adam(agent.parameters(), lr=1e-3, eps=1e-5)
+    learner = PolicyPlayer(agent, "cpu")
+    roll, _ = collect(make_arena(cfg, learner, rng), learner, cfg)
+    ppo_update(agent, opt, roll, cfg)
+
+    ckpt = tmp_path / "latest.pt"
+    save_agent(ckpt, agent, optimizer=opt.state_dict(), update=7, run="prev")
+
+    fresh = Agent()
+    fresh_opt = torch.optim.Adam(fresh.parameters(), lr=1e-3, eps=1e-5)
+    info = load_resume(ckpt, fresh, fresh_opt, "cpu")
+    assert info == {"update": 7, "run": "prev", "optimizer": True}
+    for p1, p2 in zip(agent.parameters(), fresh.parameters()):
+        assert torch.equal(p1, p2)
+    assert len(fresh_opt.state) == len(opt.state) and len(fresh_opt.state) > 0
+
+    wrong = Agent(AgentConfig(hidden=64))
+    with pytest.raises(SystemExit):
+        load_resume(ckpt, wrong, torch.optim.Adam(wrong.parameters()), "cpu")
+
+
+def test_refresh_arena_resets_league_in_play(tmp_path):
+    cfg = Config(device="cpu", envs=6, rounds=12, threads=2, opponent="league",
+                 league_frac=1.0, teams="mix", meta_frac=0.7, mutate_frac=0.5, pool_size=32)
+    rng = random.Random(1)
+    agent = Agent()
+    learner = PolicyPlayer(agent, "cpu")
+    league = League("cpu")
+    league.add(agent, "u0")
+    league.add(agent, "u1")
+    samples = SampleWriter(folder=None)
+
+    arena1 = build_training_arena(cfg, learner, rng, league, samples, tmp_path / "panics.jsonl")
+    collect(arena1, learner, cfg)
+    field = arena1.field
+    del arena1
+    arena2 = build_training_arena(cfg, learner, rng, league, samples, tmp_path / "panics.jsonl", prev_field=field)
+    assert arena2.field is field
+    for snap in league.members:
+        expected = sum(snap in players for players in arena2.players if players)
+        assert snap.in_play == expected
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()),
+    reason="CUDA BF16 required",
+)
+def test_cuda_bf16_amp_league_and_update():
+    cfg = Config(device="cuda", amp=True, envs=8, rounds=20, minibatch=64, opponent="league",
+                 league_frac=0.75, threads=2)
+    torch.manual_seed(0)
+    rng = random.Random(0)
+    agent = Agent().to("cuda")
+    learner = PolicyPlayer(agent, "cuda", amp=True)
+    league = League("cuda", amp=True)
+    league.add(agent, "u0")
+    league.add(Agent().to("cuda"), "u1")
+    arena = make_arena(cfg, learner, rng, league)
+    roll, stats = collect(arena, learner, cfg)
+    assert len(roll) > 0 and stats["panics"] == 0
+    out = ppo_update(agent, torch.optim.Adam(agent.parameters(), lr=1e-3), roll, cfg)
+    assert all(np.isfinite(v) for v in out.values())
+    assert all(torch.isfinite(p).all() for p in agent.parameters())

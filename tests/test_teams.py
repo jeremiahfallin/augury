@@ -21,6 +21,10 @@ def test_meta_pool_loads_and_builds_teampool():
     assert pool is not None and len(pool) == 40
     assert len(species) >= 15
 
+    mix_pool, mix_species = build_team_pool("mix", random.Random(0), mutate_frac=0.0, pool_size=100, meta_frac=0.7)
+    assert mix_pool is not None and len(mix_pool) == 100
+    assert len(mix_species) > len(species)
+
 
 @pytest.mark.parametrize("spec", ["meta", "mix", "random"])
 def test_mutated_pool_and_overrides_play_in_arena(spec):

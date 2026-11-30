@@ -39,7 +39,7 @@ import numpy as np
 import torch
 
 from . import auxiliary
-from .agent import Agent, AgentConfig, choice_logits, masked_entropy, pad_choices, save_agent
+from .agent import Agent, AgentConfig, choice_logits, load_agent, masked_entropy, pad_choices, save_agent
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import play_match
@@ -54,12 +54,19 @@ class Config:
     run: str = ""  # name of the run directory (default: a timestamp)
     seed: int = 1
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    amp: bool = True  # BF16 mixed precision on CUDA when supported (--no-amp disables)
     opponent: str = "self"  # "self", "league", "random", "max_base_power"/"maxbp", "simple_heuristics"/"heuristic"
     teams: str = "random"  # "random", "meta", "mix", or a JSON team pool path
+    meta_frac: float = 0.7  # with --teams mix: fraction of Reg M-C meta teams (rest are random)
+    pool_size: int = 2048  # materialized TeamPool size for meta/mix/mutated pools
     mutate_frac: float = 0.0  # fraction of training teams/slots with Nessie-style set & R05 species mutations
+    refresh_every: int = 200  # regenerate mutated TeamPool & R05 species overrides every N updates (0 disables)
+    eval_teams: str = ""  # primary eval team spec (default: "meta" when --teams mix, else --teams)
     league_frac: float = 0.5  # with --opponent league: the share of battles against a snapshot
     league_every: int = 10  # take a snapshot every this many updates
     league_size: int = 50  # snapshots kept
+    anchor: str = ""  # optional fixed checkpoint path evaluated head-to-head as vs_anchor
+    resume: str = ""  # optional checkpoint path to load weights (and optimizer state if present) from
     aux: str = "all"  # auxiliary heads: "all", "" (none), or a comma-separated list of auxiliary.HEADS
     aux_coef: float = 0.1  # the auxiliary losses' weight
     updates: int = 300
@@ -86,6 +93,11 @@ class Config:
     pokemon_dim: int = AgentConfig.pokemon_dim
     hidden: int = AgentConfig.hidden
     pair_dim: int = AgentConfig.pair_dim
+
+
+def resolve_amp(device: str | torch.device, amp: bool) -> bool:
+    dev = torch.device(device)
+    return bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
 
 
 class Rollout:
@@ -205,6 +217,7 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
 
 def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Config) -> dict:
     dev = cfg.device
+    use_amp = resolve_amp(dev, cfg.amp)
     adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda)
     comps_np, n_np = pad_choices(roll.comps)
     obs = torch.from_numpy(np.stack(roll.obs)).to(dev)
@@ -223,10 +236,14 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
         kls = []
         for mb in torch.randperm(n, device=dev).tensor_split(chunks):
             width = int(n_legal[mb].max())
-            if targets is None:
-                logits, value, pair = agent(obs[mb])
-            else:
-                logits, value, pair, aux_out = agent(obs[mb], aux=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                if targets is None:
+                    logits, value, pair = agent(obs[mb])
+                else:
+                    logits, value, pair, aux_out = agent(obs[mb], aux=True)
+            logits, value, pair = logits.float(), value.float(), pair.float()
+            if targets is not None:
+                aux_out = {k: v.float() for k, v in aux_out.items()}
             scores = choice_logits(logits, comps[mb, :width], n_legal[mb], pair, agent.pair_emb)
             logp_all = torch.log_softmax(scores, 1)
             logp = logp_all.gather(1, action[mb].unsqueeze(1)).squeeze(1)
@@ -298,6 +315,44 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
     )
 
 
+def build_training_arena(
+    cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None,
+    samples: SampleWriter, panic_log: Path, prev_field=None,
+) -> Arena:
+    """Build (or rebuild) the training `Arena` with fresh team pool and R05 species overrides."""
+    if league is not None:
+        league.reset_in_play()
+    train_pool, pool_species = build_team_pool(
+        cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
+    )
+    overrides = build_species_overrides_list(cfg.envs, pool_species, cfg.mutate_frac, rng)
+    arena = make_arena(cfg, learner, rng, league, samples=samples,
+                       panic_log=panic_log, team_pool=train_pool, species_overrides=overrides)
+    if prev_field is not None:
+        arena.field = prev_field
+    return arena
+
+
+def load_resume(path: str | Path, agent: Agent, opt: torch.optim.Optimizer, device: str | torch.device) -> dict:
+    """Load model weights (and optimizer state if present) from a checkpoint into `agent` and `opt`."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt_cfg = ckpt.get("agent_config")
+    if ckpt_cfg is not None:
+        ckpt_cfg = dict(ckpt_cfg)
+        ckpt_cfg.setdefault("pair_dim", 0)
+        if ckpt_cfg != dataclasses.asdict(agent.config):
+            raise SystemExit(
+                f"--resume checkpoint config {ckpt_cfg} does not match current agent config "
+                f"{dataclasses.asdict(agent.config)}"
+            )
+    agent.load_state_dict(ckpt["model"])
+    resumed_opt = False
+    if "optimizer" in ckpt:
+        opt.load_state_dict(ckpt["optimizer"])
+        resumed_opt = True
+    return {"update": ckpt.get("update"), "run": ckpt.get("run"), "optimizer": resumed_opt}
+
+
 def parse_args() -> Config:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -313,6 +368,16 @@ def parse_args() -> Config:
         ap.error(f"--opponent must be one of {', '.join(valid_opps)}")
     if not (0.0 <= cfg.mutate_frac <= 1.0):
         ap.error("--mutate-frac must be in [0, 1]")
+    if not (0.0 <= cfg.meta_frac <= 1.0):
+        ap.error("--meta-frac must be in [0, 1]")
+    if cfg.pool_size < 1:
+        ap.error("--pool-size must be >= 1")
+    if cfg.refresh_every < 0:
+        ap.error("--refresh-every must be >= 0")
+    if cfg.anchor and not Path(cfg.anchor).is_file():
+        ap.error(f"--anchor not found: {cfg.anchor}")
+    if cfg.resume and not Path(cfg.resume).is_file():
+        ap.error(f"--resume not found: {cfg.resume}")
     try:
         auxiliary.parse_heads(cfg.aux)
     except ValueError as e:
@@ -334,11 +399,21 @@ def main() -> None:
         with open(run_dir / "train.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
+    if torch.device(cfg.device).type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    use_amp = resolve_amp(cfg.device, cfg.amp)
+    eval_teams_name = cfg.eval_teams or ("meta" if cfg.teams == "mix" else cfg.teams)
+
     commit = engine_commit()
-    log(f"Run {cfg.run} on engine {commit}, device {cfg.device}, teams {cfg.teams} "
-        f"(mutate {cfg.mutate_frac:.0%}), opponent {cfg.opponent}")
+    team_desc = f"{cfg.teams} ("
+    if cfg.teams == "mix":
+        team_desc += f"meta {cfg.meta_frac:.0%}, "
+    team_desc += f"mutate {cfg.mutate_frac:.0%}, pool {cfg.pool_size}, refresh {cfg.refresh_every})"
+    log(f"Run {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'}), "
+        f"teams {team_desc}, eval_teams {eval_teams_name}, opponent {cfg.opponent}")
     (run_dir / "config.json").write_text(json.dumps({
         "config": dataclasses.asdict(cfg), "engine_commit": commit, "torch": torch.__version__,
+        "amp_active": use_amp, "eval_teams_resolved": eval_teams_name,
         "host": platform.node(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
 
     rng = random.Random(cfg.seed)
@@ -350,19 +425,30 @@ def main() -> None:
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
     log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (pair_dim={cfg.pair_dim})")
 
-    train_pool, pool_species = build_team_pool(cfg.teams, rng, mutate_frac=cfg.mutate_frac)
-    eval_pool, _ = build_team_pool(cfg.teams, random.Random(cfg.seed + 99991), mutate_frac=0.0)
-    overrides = build_species_overrides_list(cfg.envs, pool_species, cfg.mutate_frac, rng)
+    if cfg.resume:
+        info = load_resume(cfg.resume, agent, opt, cfg.device)
+        log(f"Resumed from {cfg.resume} (run={info['run']}, update={info['update']}, "
+            f"optimizer={'yes' if info['optimizer'] else 'no'})")
 
-    learner = PolicyPlayer(agent, cfg.device)
+    anchor_player = None
+    if cfg.anchor:
+        anchor_agent, anchor_meta = load_agent(cfg.anchor, cfg.device)
+        anchor_player = PolicyPlayer(anchor_agent, cfg.device, amp=use_amp)
+        log(f"Anchor: {cfg.anchor} (run={anchor_meta.get('run', '?')}, update={anchor_meta.get('update', '?')})")
+
+    eval_pool, _ = build_team_pool(
+        eval_teams_name, random.Random(cfg.seed + 99991),
+        mutate_frac=0.0, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
+    )
+
+    learner = PolicyPlayer(agent, cfg.device, amp=use_amp)
     league = None
     if cfg.opponent == "league":
-        league = League(cfg.device, cfg.league_size)
+        league = League(cfg.device, cfg.league_size, amp=use_amp)
         league.add(agent, "update_0000")
     samples = SampleWriter(run=cfg.run)
-    arena = make_arena(cfg, learner, rng, league, samples=samples,
-                       panic_log=run_dir / "panics.jsonl",
-                       team_pool=train_pool, species_overrides=overrides)
+    arena = build_training_arena(cfg, learner, rng, league, samples, run_dir / "panics.jsonl")
+    can_refresh = cfg.refresh_every > 0 and (cfg.mutate_frac > 0 or cfg.teams == "mix")
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     total_decisions = 0
     t_start = time.perf_counter()
@@ -386,10 +472,11 @@ def main() -> None:
             stats |= {"league_size": len(league.members), "league_hardest": hardest.name,
                       "league_hardest_win_rate": hardest.win_rate}
 
-        if update % cfg.eval_every == 0 or update == cfg.updates:
+        is_eval = update % cfg.eval_every == 0 or update == cfg.updates
+        if is_eval:
             t_eval = time.perf_counter()
             eval_rng = random.Random(f"{cfg.seed}-eval-{update}")
-            player = PolicyPlayer(agent, cfg.device)
+            player = PolicyPlayer(agent, cfg.device, amp=use_amp)
             # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
             eval_fast_rng = samples.folder is None
             eval_kw = dict(envs=cfg.envs, max_decisions=cfg.max_decisions, team_pool=eval_pool,
@@ -397,8 +484,16 @@ def main() -> None:
             stats["vs_random"] = play_match(player, "random", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_maxbp"] = play_match(player, "max_base_power", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_heuristic"] = play_match(player, "simple_heuristics", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
-            stats["vs_previous"] = play_match(player, PolicyPlayer(previous, cfg.device), cfg.eval_battles,
+            stats["vs_previous"] = play_match(player, PolicyPlayer(previous, cfg.device, amp=use_amp), cfg.eval_battles,
                                               eval_rng, **eval_kw)["win_rate"]
+            if anchor_player is not None:
+                stats["vs_anchor"] = play_match(player, anchor_player, cfg.eval_battles,
+                                                eval_rng, **eval_kw)["win_rate"]
+            if eval_teams_name != "random":
+                rnd_kw = {**eval_kw, "team_pool": None}
+                stats["vs_heuristic_random"] = play_match(
+                    player, "simple_heuristics", cfg.eval_battles, eval_rng, **rnd_kw
+                )["win_rate"]
             stats["eval_s"] = time.perf_counter() - t_eval
             previous = copy.deepcopy(agent)
 
@@ -417,12 +512,27 @@ def main() -> None:
         if "vs_random" in stats:
             line += (f"  | rnd {stats['vs_random']:.1%}  mbp {stats['vs_maxbp']:.1%}  "
                      f"heur {stats['vs_heuristic']:.1%}  prev {stats['vs_previous']:.1%}")
+            if "vs_anchor" in stats:
+                line += f"  anc {stats['vs_anchor']:.1%}"
+            if "vs_heuristic_random" in stats:
+                line += f"  hrnd {stats['vs_heuristic_random']:.1%}"
         log(line)
 
-        if update % cfg.save_every == 0 or update == cfg.updates:
+        is_save = update % cfg.save_every == 0 or update == cfg.updates
+        if is_save or is_eval:
             extra = {"update": update, "engine_commit": commit, "run": cfg.run}
-            save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
+            if is_save:
+                save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
             save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **extra)
+
+        if can_refresh and update % cfg.refresh_every == 0 and update < cfg.updates:
+            t_ref = time.perf_counter()
+            field = arena.field
+            del arena
+            arena = build_training_arena(
+                cfg, learner, rng, league, samples, run_dir / "panics.jsonl", prev_field=field
+            )
+            log(f"Refreshed training team pool & mutations after update {update} ({time.perf_counter() - t_ref:.2f}s)")
     log(f"Done: {total_decisions:,} decisions in {time.perf_counter() - t_start:,.0f} s; checkpoints in {run_dir}")
 
 

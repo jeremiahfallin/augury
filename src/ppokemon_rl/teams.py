@@ -117,6 +117,18 @@ def mutate_team(team: list[dict], rng: random.Random, items: list[str], abilitie
     return out
 
 
+_SPECIES_CACHE: dict[str, dict | None] = {}
+
+
+def _get_species(name: str) -> dict | None:
+    if name not in _SPECIES_CACHE:
+        try:
+            _SPECIES_CACHE[name] = ppk_py.species_data(name)
+        except ValueError:
+            _SPECIES_CACHE[name] = None
+    return _SPECIES_CACHE[name]
+
+
 def sample_species_overrides(species_names: set[str], rng: random.Random, stat_sigma: float = 0.05,
                              type_prob: float = 0.05) -> dict[str, dict]:
     """Sample a battle-scoped `species_overrides` dict (R05) for every species in
@@ -124,16 +136,17 @@ def sample_species_overrides(species_names: set[str], rng: random.Random, stat_s
     plus occasional single-type mutations."""
     all_names: set[str] = set()
     for name in sorted(species_names):
-        try:
-            sp = ppk_py.species_data(name)
-        except ValueError:
+        sp = _get_species(name)
+        if sp is None:
             continue
         all_names.add(sp["name"])
         all_names.update(sp["otherFormes"])
 
     overrides: dict[str, dict] = {}
     for name in sorted(all_names):
-        sp = ppk_py.species_data(name)
+        sp = _get_species(name)
+        if sp is None:
+            continue
         base = sp["baseStats"]
         new_stats = {
             s: max(1, min(255, int(round(base[s] * rng.gauss(1.0, stat_sigma)))))
@@ -152,11 +165,13 @@ def sample_species_overrides(species_names: set[str], rng: random.Random, stat_s
 
 
 def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
-                    pool_size: int = 512) -> tuple[ppk_py.TeamPool | None, set[str]]:
+                    pool_size: int = 2048, meta_frac: float = 0.7) -> tuple[ppk_py.TeamPool | None, set[str]]:
     """Build a `TeamPool` (or `None` for pure engine `"random"`) and the set of species
     names in it (for R05 `species_overrides`).
 
-    When `mutate_frac > 0`, that fraction of pool entries are Nessie-style set mutations.
+    When `spec == "mix"`, combines `meta_frac` Reg M-C tournament teams (weighted by tournament
+    share) with `1 - meta_frac` fresh `random_team` sets. When `mutate_frac > 0`, that fraction
+    of pool entries are Nessie-style set mutations.
     """
     if spec == "random":
         if mutate_frac <= 0:
@@ -168,8 +183,9 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         base, weights = load_teams_json(META_POOL_PATH)
     elif spec == "mix":
         meta, meta_w = load_teams_json(META_POOL_PATH)
-        half = max(1, pool_size // 2)
-        meta_expanded = expand_weighted(meta, meta_w, half, rng) if half >= len(meta) else rng.choices(meta, weights=meta_w, k=half)
+        n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
+        meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
+                         else rng.choices(meta, weights=meta_w, k=n_meta))
         rand_teams = [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(pool_size - len(meta_expanded))]
         base = meta_expanded + rand_teams
         weights = [1.0] * len(base)

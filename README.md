@@ -66,10 +66,13 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `teams.py`: loads team pools (`--teams random|meta|mix|<path.json>`, with `meta` reading the
   engine's `pools/teams_meta.json` Reg M-C Regional Championships OTS pool) and applies
   Nessie-style set mutations plus R05 battle-scoped `species_overrides` (`--mutate-frac`).
-- `ppo.py`: the training loop (`ppk-train`). Every `--eval-every` updates it benchmarks against
-  the built-in Rust `random`, `max_base_power`, and `simple_heuristics` baselines plus its
-  previous evaluation snapshot. The learning rate falls linearly from `--lr` to `--lr-end`
-  (3e-4 to 3e-5).
+- `ppo.py`: the training loop (`ppk-train`). Uses BF16 mixed precision + TF32 on CUDA (`--amp`),
+  supports periodic mutation/pool refresh (`--refresh-every`, `--meta-frac`, `--pool-size`),
+  checkpoint resume (`--resume`), and fixed anchor evaluation (`--anchor`). Every `--eval-every`
+  updates it benchmarks against the built-in Rust `random`, `max_base_power`, and
+  `simple_heuristics` baselines plus its previous evaluation snapshot (and random-team
+  generalization `vs_heuristic_random` when training on meta/mix pools). The learning rate falls
+  linearly from `--lr` to `--lr-end` (3e-4 to 3e-5).
 - `league.py`: with `--opponent league`, half the training battles are against frozen
   snapshots of the learner (one every 10 updates), picked by PFSP (`(1 - p)²`) and evaluated
   in one `torch.vmap` pass (including per-snapshot pairwise embeddings).
