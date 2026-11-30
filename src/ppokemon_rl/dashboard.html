@@ -1,0 +1,981 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ppokemon-rl · Training Dashboard</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #1c222b;
+    --border: #30363d;
+    --border-soft: #21262d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; height: 100%; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Header */
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+    flex-shrink: 0; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; letter-spacing: -0.01em; }
+  .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .gpu-bar {
+    display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 11.5px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px;
+    color: var(--muted);
+  }
+  .gpu-bar strong { color: var(--text); font-weight: 600; }
+  .vram-track { width: 80px; height: 7px; background: var(--surface-2); border-radius: 4px; overflow: hidden; border: 1px solid var(--border-soft); }
+  .vram-fill { height: 100%; background: var(--green); transition: width 0.3s; }
+  .vram-fill.warn { background: var(--amber); }
+  .vram-fill.crit { background: var(--red); }
+  .header-right { display: flex; align-items: center; gap: 8px; }
+  button, select, input[type="text"] {
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; font-family: inherit;
+  }
+  button { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+  button:hover { border-color: var(--accent); background: #222933; }
+  button.active { border-color: var(--accent); color: var(--accent); background: rgba(88,166,255,0.12); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11.5px;
+    padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg);
+  }
+  .dot-live { width: 7px; height: 7px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; }
+  .dot-paused { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  /* Layout */
+  .layout { display: flex; flex: 1; min-height: 0; }
+  aside {
+    width: 300px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .sidebar-top { padding: 10px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 8px; }
+  .sidebar-top input { width: 100%; }
+  .sidebar-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .sidebar-actions button { padding: 3px 8px; font-size: 11px; flex: 1; }
+  .run-list { overflow-y: auto; flex: 1; padding: 6px; display: flex; flex-direction: column; gap: 5px; }
+
+  .run-card {
+    border: 1px solid var(--border-soft); border-radius: 7px; padding: 8px 9px;
+    background: var(--bg); cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .run-card:hover { border-color: var(--border); background: #11161d; }
+  .run-card.selected { border-color: var(--accent); background: rgba(88,166,255,0.06); }
+  .run-head { display: flex; align-items: center; gap: 7px; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  .run-name { font-weight: 600; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .badge {
+    font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 999px;
+    text-transform: uppercase; letter-spacing: 0.03em; flex-shrink: 0;
+  }
+  .badge.running { background: rgba(63,185,80,0.18); color: var(--green); border: 1px solid rgba(63,185,80,0.45); }
+  .badge.done { background: rgba(88,166,255,0.15); color: var(--accent); border: 1px solid rgba(88,166,255,0.35); }
+  .badge.stopped { background: rgba(139,148,158,0.12); color: var(--muted); border: 1px solid var(--border); }
+  .run-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .run-stats { margin-top: 5px; font-size: 11px; font-family: var(--mono); color: #c9d1d9; display: flex; gap: 8px; flex-wrap: wrap; }
+  .progress-track { height: 4px; background: var(--surface-2); border-radius: 2px; margin-top: 5px; overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--green); }
+
+  /* Main content */
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .tabs, .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ctrl-label { color: var(--muted); font-size: 11.5px; display: inline-flex; align-items: center; gap: 6px; }
+  input[type="range"] { width: 90px; accent-color: var(--accent); }
+  .content { flex: 1; overflow-y: auto; padding: 16px; }
+
+  /* KPI Strip */
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-val { font-size: 20px; font-weight: 600; font-family: var(--mono); margin-top: 3px; }
+  .kpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+
+  /* Charts */
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between; margin: 18px 0 10px;
+    padding-bottom: 5px; border-bottom: 1px solid var(--border-soft);
+  }
+  .section-head:first-of-type { margin-top: 0; }
+  .section-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1080px) { .chart-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 760px) { .layout { flex-direction: column; } aside { width: 100%; max-height: 220px; } }
+  .chart-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    display: flex; flex-direction: column;
+  }
+  .chart-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; gap: 8px; }
+  .chart-title { font-weight: 600; font-size: 12.5px; }
+  .chart-latest { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .canvas-wrap { position: relative; width: 100%; height: 205px; }
+  canvas { width: 100%; height: 100%; display: block; }
+
+  /* Tooltip */
+  #tooltip {
+    position: fixed; pointer-events: none; z-index: 50; display: none;
+    background: rgba(22, 27, 34, 0.96); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px 10px; font-family: var(--mono); font-size: 11.5px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    min-width: 170px;
+  }
+  .tt-x { color: var(--muted); border-bottom: 1px solid var(--border-soft); padding-bottom: 4px; margin-bottom: 5px; }
+  .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 2px 0; }
+  .tt-name { display: inline-flex; align-items: center; gap: 6px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
+  th { background: var(--surface-2); color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  tr.diff-row td { background: rgba(210,153,34,0.10); }
+  tr.diff-row td:first-child { color: var(--amber); font-weight: 600; }
+
+  /* Log viewer */
+  .log-box {
+    background: #090c10; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre; overflow: auto;
+    max-height: calc(100vh - 200px); color: #c9d1d9;
+  }
+  .empty { color: var(--muted); text-align: center; padding: 48px 16px; font-size: 13px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-dot"></span>
+    <span>ppokemon-rl</span>
+    <span id="runCount" style="color:var(--muted);font-weight:400;font-size:12px"></span>
+  </div>
+  <div id="gpuBar" class="gpu-bar hidden"></div>
+  <div class="header-right">
+    <button id="btnAuto" class="pill" title="Toggle 5-second auto-refresh">
+      <span id="liveDot" class="dot-live"></span><span id="liveText">Live · 5s</span>
+    </button>
+    <button id="btnRefresh">Refresh</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside>
+    <div class="sidebar-top">
+      <input type="text" id="filterInput" placeholder="Filter runs..." />
+      <div class="sidebar-actions">
+        <button id="btnHideSmoke" class="active">Hide smoke</button>
+        <button id="btnSelectAll">All</button>
+        <button id="btnSelectNone">None</button>
+      </div>
+    </div>
+    <div id="runList" class="run-list"></div>
+  </aside>
+
+  <main>
+    <div class="toolbar">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="charts">Charts</button>
+        <button class="tab-btn" data-tab="compare">Leaderboard &amp; Config Diff</button>
+        <button class="tab-btn" data-tab="showdown">Showdown Bench</button>
+        <button class="tab-btn" data-tab="logs">Live Log</button>
+      </div>
+      <div class="controls" id="chartControls">
+        <label class="ctrl-label">X-Axis
+          <select id="xAxis">
+            <option value="update">Update</option>
+            <option value="total_decisions">Decisions</option>
+            <option value="cum_battles">Battles</option>
+            <option value="elapsed_min">Elapsed (min)</option>
+          </select>
+        </label>
+        <label class="ctrl-label">Smooth
+          <input type="range" id="smoothSlider" min="0" max="0.95" step="0.05" value="0.6" />
+          <span id="smoothVal" style="font-family:var(--mono);width:28px">0.60</span>
+        </label>
+        <label class="ctrl-label">Group
+          <select id="groupFilter">
+            <option value="all">All</option>
+            <option value="eval">Evaluation</option>
+            <option value="ppo">PPO Core</option>
+            <option value="aux">Aux Heads</option>
+            <option value="perf">Throughput</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div class="content">
+      <div id="tab-charts">
+        <div id="kpiStrip" class="kpi-strip"></div>
+        <div id="chartsContainer"></div>
+      </div>
+
+      <div id="tab-compare" class="hidden">
+        <div class="section-head">
+          <span class="section-title">All Training Runs</span>
+        </div>
+        <div class="table-wrap"><table id="leaderTable"></table></div>
+        <div class="section-head">
+          <span class="section-title">Config Diff (Selected Runs)</span>
+          <label class="ctrl-label"><input type="checkbox" id="diffOnly" checked /> Differences only</label>
+        </div>
+        <div class="table-wrap"><table id="diffTable"></table></div>
+      </div>
+
+      <div id="tab-showdown" class="hidden">
+        <div class="section-head">
+          <span class="section-title">Local Pokémon Showdown Benchmarks (poke-env)</span>
+        </div>
+        <div class="table-wrap"><table id="showdownTable"></table></div>
+      </div>
+
+      <div id="tab-logs" class="hidden">
+        <div class="section-head">
+          <span class="section-title">train.log (latest 40 lines)</span>
+          <select id="logRunSelect"></select>
+        </div>
+        <div id="logBox" class="log-box">Select a run to inspect its log.</div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="tooltip"></div>
+
+<script>
+const PALETTE = [
+  "#58a6ff", "#3fb950", "#f0883e", "#bc8cff", "#ff7b72", "#39c5cf",
+  "#e3b341", "#f778ba", "#79c0ff", "#56d364", "#ffa657", "#d2a8ff"
+];
+
+const CHART_GROUPS = [
+  {
+    id: "eval", title: "Evaluation Win Rates",
+    charts: [
+      { key: "vs_heuristic", title: "vs Simple Heuristics", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_maxbp", title: "vs Max Base Power", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_random", title: "vs Random", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_previous", title: "vs Previous Snapshot", pct: true, ref: 0.5, yRange: [0, 1] },
+    ]
+  },
+  {
+    id: "ppo", title: "PPO Diagnostics",
+    charts: [
+      { key: "explained_var", title: "Explained Variance", ref: 0 },
+      { key: "entropy", title: "Policy Entropy" },
+      { key: "approx_kl", title: "Approx KL", sci: true },
+      { key: "value_loss", title: "Value Loss" },
+      { key: "clip_frac", title: "Clip Fraction", pct: true },
+      { key: "policy_loss", title: "Policy Loss" },
+    ]
+  },
+  {
+    id: "aux", title: "Auxiliary Heads",
+    charts: [
+      { key: "aux_opp_acc", title: "Opponent Exact-Choice Accuracy", pct: true, yRange: [0, 1] },
+      { key: "aux_opp", title: "Opponent Choice Loss" },
+      { key: "aux_hp", title: "HP Delta MSE" },
+      { key: "aux_faint", title: "Faint BCE Loss" },
+      { key: "aux_turns", title: "Turns Left Loss" },
+      { key: "aux_weather", title: "Weather Loss" },
+    ]
+  },
+  {
+    id: "perf", title: "Throughput & Battle Shape",
+    charts: [
+      { key: "collect_dps", title: "Collection Speed (decisions/s)", int: true },
+      { key: "collect_s", title: "Collect Time (s / update)" },
+      { key: "train_s", title: "PPO Train Time (s / update)" },
+      { key: "mean_turns", title: "Mean Battle Length (turns)" },
+      { key: "lr", title: "Learning Rate", sci: true },
+      { key: "train_win_rate", title: "In-Training Win Rate (non-selfplay)", pct: true, ref: 0.5, yRange: [0, 1] },
+    ]
+  }
+];
+
+const state = {
+  runs: [],
+  showdown: [],
+  details: new Map(),      // name -> full run JSON
+  selected: new Set(),
+  colorOf: new Map(),
+  initialized: false,
+  autoRefresh: true,
+  hideSmoke: true,
+  filter: "",
+  xAxis: localStorage.getItem("ppk_xaxis") || "update",
+  smooth: parseFloat(localStorage.getItem("ppk_smooth") ?? "0.6"),
+  group: "all",
+  tab: "charts",
+  sortCol: "mtime",
+  sortDir: -1,
+  logRun: null,
+  hoverX: null,
+  chartMeta: new Map(),    // canvas -> {spec, xMin, xMax, yMin, yMax, pad, seriesList}
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function colorFor(name) {
+  if (!state.colorOf.has(name)) {
+    state.colorOf.set(name, PALETTE[state.colorOf.size % PALETTE.length]);
+  }
+  return state.colorOf.get(name);
+}
+
+function fmtNum(v, opts = {}) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  if (opts.pct) return (v * 100).toFixed(1) + "%";
+  if (opts.sci) return Math.abs(v) < 0.01 && v !== 0 ? v.toExponential(2) : v.toFixed(4);
+  if (opts.int) return Math.round(v).toLocaleString();
+  if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(2) + "M";
+  if (Math.abs(v) >= 1e4) return (v / 1e3).toFixed(1) + "k";
+  if (Math.abs(v) >= 100) return v.toFixed(1);
+  if (Math.abs(v) >= 1) return v.toFixed(3);
+  return v.toFixed(4);
+}
+
+function fmtCompact(v) {
+  if (v === null || v === undefined) return "—";
+  if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(1) + "M";
+  if (Math.abs(v) >= 1e3) return (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + "k";
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+}
+
+function fmtDuration(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return "—";
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function emaSmooth(ys, alpha) {
+  if (alpha <= 0 || ys.length <= 3) return ys.slice();
+  const out = new Array(ys.length);
+  let acc = ys[0];
+  let weight = 1;
+  out[0] = acc;
+  for (let i = 1; i < ys.length; i++) {
+    acc = alpha * acc + (1 - alpha) * ys[i];
+    weight = alpha * weight + (1 - alpha);
+    out[i] = acc / weight;
+  }
+  return out;
+}
+
+async function fetchAll() {
+  try {
+    const [runsRes, sysRes] = await Promise.all([
+      fetch("/api/runs"),
+      fetch("/api/system"),
+    ]);
+    const runsData = await runsRes.json();
+    const sysData = await sysRes.json();
+    state.runs = runsData.runs || [];
+    state.showdown = runsData.showdown || [];
+
+    // Assign stable colors in chronological/newest order
+    for (const r of state.runs) colorFor(r.name);
+
+    if (!state.initialized) {
+      state.initialized = true;
+      const saved = JSON.parse(localStorage.getItem("ppk_selected") || "null");
+      const names = new Set(state.runs.map(r => r.name));
+      if (Array.isArray(saved) && saved.some(n => names.has(n))) {
+        saved.filter(n => names.has(n)).forEach(n => state.selected.add(n));
+      } else {
+        const preferred = state.runs.filter(r => r.status === "running" || !r.name.startsWith("smoke"));
+        const picks = (preferred.length ? preferred : state.runs).slice(0, 5);
+        picks.forEach(r => state.selected.add(r.name));
+      }
+      if (!state.logRun && state.runs.length) state.logRun = state.runs[0].name;
+    }
+
+    // Fetch full series for selected runs + active log run
+    const toFetch = new Set(state.selected);
+    if (state.logRun && state.runs.some(r => r.name === state.logRun)) toFetch.add(state.logRun);
+    await Promise.all([...toFetch].map(async name => {
+      const r = await fetch(`/api/run/${encodeURIComponent(name)}`);
+      if (r.ok) state.details.set(name, await r.json());
+    }));
+
+    renderGpu(sysData.gpu);
+    renderSidebar();
+    renderCurrentTab();
+  } catch (err) {
+    console.error("Dashboard refresh failed:", err);
+  }
+}
+
+function renderGpu(gpu) {
+  const el = document.getElementById("gpuBar");
+  if (!gpu) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  const pct = gpu.mem_total_mib ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0;
+  const cls = pct > 90 ? "crit" : pct > 75 ? "warn" : "";
+  const procs = (gpu.processes || []).map(p => `${esc(p.name)} ${(p.mem_mib/1024).toFixed(1)}G`).join(" · ");
+  el.innerHTML = `
+    <strong>${esc(gpu.name.replace("NVIDIA GeForce ", ""))}</strong>
+    <span>${gpu.util_pct ?? "—"}%</span>
+    <span class="vram-track"><span class="vram-fill ${cls}" style="width:${Math.min(100, pct).toFixed(1)}%"></span></span>
+    <span>${(gpu.mem_used_mib/1024).toFixed(1)}/${(gpu.mem_total_mib/1024).toFixed(0)}G</span>
+    ${gpu.temp_c != null ? `<span>${gpu.temp_c}°C</span>` : ""}
+    ${procs ? `<span style="color:#6e7681" title="Active GPU processes">(${procs})</span>` : ""}
+  `;
+}
+
+function visibleRuns() {
+  const q = state.filter.toLowerCase();
+  return state.runs.filter(r => {
+    if (state.hideSmoke && r.name.startsWith("smoke")) return false;
+    if (q && !r.name.toLowerCase().includes(q) && !(r.config.teams || "").toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function renderSidebar() {
+  document.getElementById("runCount").textContent = `${state.runs.length} runs`;
+  const list = document.getElementById("runList");
+  const shown = visibleRuns();
+  if (!shown.length) {
+    list.innerHTML = `<div class="empty">No matching runs</div>`;
+    return;
+  }
+  list.innerHTML = shown.map(r => {
+    const sel = state.selected.has(r.name);
+    const col = colorFor(r.name);
+    const cfg = r.config || {};
+    const lat = r.latest || {};
+    const teams = cfg.teams || "random";
+    const mut = cfg.mutate_frac ? ` ${(cfg.mutate_frac * 100).toFixed(0)}%m` : "";
+    const prog = r.target_updates ? Math.min(100, (r.update / r.target_updates) * 100) : 0;
+    const stats = [];
+    if (lat.vs_heuristic != null) stats.push(`heur ${(lat.vs_heuristic*100).toFixed(1)}%`);
+    if (lat.vs_maxbp != null) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);
+    if (lat.vs_random != null) stats.push(`rnd ${(lat.vs_random*100).toFixed(1)}%`);
+    if (lat.explained_var != null && stats.length < 3) stats.push(`ev ${lat.explained_var.toFixed(2)}`);
+    return `
+      <div class="run-card ${sel ? "selected" : ""}" data-run="${esc(r.name)}">
+        <div class="run-head">
+          <span class="swatch" style="background:${col};opacity:${sel ? 1 : 0.3}"></span>
+          <span class="run-name" title="${esc(r.name)}">${esc(r.name)}</span>
+          <span class="badge ${esc(r.status)}">${esc(r.status)}</span>
+        </div>
+        <div class="run-meta">
+          <span>${r.update}/${r.target_updates ?? "?"}</span>
+          <span>${esc(teams)}${esc(mut)}</span>
+          ${r.engine_commit ? `<span>${esc(r.engine_commit.slice(0,7))}</span>` : ""}
+          ${r.eta_s != null ? `<span style="color:var(--green)">ETA ${fmtDuration(r.eta_s)}</span>` : ""}
+        </div>
+        ${stats.length ? `<div class="run-stats">${stats.map(s => `<span>${s}</span>`).join("")}</div>` : ""}
+        ${r.status === "running" && r.target_updates ? `<div class="progress-track"><div class="progress-fill" style="width:${prog.toFixed(1)}%"></div></div>` : ""}
+      </div>
+    `;
+  }).join("");
+
+  list.querySelectorAll(".run-card").forEach(card => {
+    card.addEventListener("click", async () => {
+      const name = card.dataset.run;
+      if (state.selected.has(name)) state.selected.delete(name);
+      else state.selected.add(name);
+      localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+      if (state.selected.has(name) && !state.details.has(name)) {
+        const res = await fetch(`/api/run/${encodeURIComponent(name)}`);
+        if (res.ok) state.details.set(name, await res.json());
+      }
+      renderSidebar();
+      renderCurrentTab();
+    });
+  });
+}
+
+function renderCurrentTab() {
+  document.getElementById("chartControls").classList.toggle("hidden", state.tab !== "charts");
+  ["charts", "compare", "showdown", "logs"].forEach(t => {
+    document.getElementById(`tab-${t}`).classList.toggle("hidden", state.tab !== t);
+  });
+  if (state.tab === "charts") renderCharts();
+  else if (state.tab === "compare") renderCompare();
+  else if (state.tab === "showdown") renderShowdown();
+  else if (state.tab === "logs") renderLogs();
+}
+
+function selectedDetails() {
+  return state.runs.filter(r => state.selected.has(r.name) && state.details.has(r.name))
+    .map(r => state.details.get(r.name));
+}
+
+function renderKpis(runs) {
+  const el = document.getElementById("kpiStrip");
+  if (!runs.length) { el.innerHTML = ""; return; }
+  // Highlight the primary active run (running first, else newest selected)
+  const focus = runs.find(r => r.status === "running") || runs[0];
+  const lat = focus.latest || {};
+  const kpis = [
+    { label: `Focus · ${focus.name}`, val: `${focus.update}/${focus.target_updates ?? "?"}`, sub: focus.eta_s != null ? `ETA ${fmtDuration(focus.eta_s)}` : `${focus.status} · ${fmtCompact(lat.cum_battles)} battles` },
+    { label: "vs Heuristic", val: fmtNum(lat.vs_heuristic, { pct: true }), sub: `mbp ${fmtNum(lat.vs_maxbp, { pct: true })} · rnd ${fmtNum(lat.vs_random, { pct: true })}` },
+    { label: "Explained Var", val: lat.explained_var != null ? lat.explained_var.toFixed(3) : "—", sub: `opp acc ${fmtNum(lat.aux_opp_acc, { pct: true })}` },
+    { label: "Throughput", val: lat.collect_dps != null ? `${Math.round(lat.collect_dps).toLocaleString()}/s` : "—", sub: `col ${fmtNum(lat.collect_s)}s · trn ${fmtNum(lat.train_s)}s` },
+    { label: "Entropy / KL", val: lat.entropy != null ? lat.entropy.toFixed(2) : "—", sub: `kl ${fmtNum(lat.approx_kl, { sci: true })} · panics ${focus.panics}` },
+  ];
+  el.innerHTML = kpis.map(k => `
+    <div class="kpi">
+      <div class="kpi-label">${k.label}</div>
+      <div class="kpi-val">${k.val}</div>
+      <div class="kpi-sub">${k.sub}</div>
+    </div>
+  `).join("");
+}
+
+function renderCharts() {
+  const runs = selectedDetails();
+  renderKpis(runs);
+  const container = document.getElementById("chartsContainer");
+  if (!runs.length) {
+    container.innerHTML = `<div class="empty">Select one or more runs from the sidebar to plot metrics.</div>`;
+    return;
+  }
+
+  state.chartMeta.clear();
+  const groups = CHART_GROUPS.filter(g => state.group === "all" || state.group === g.id);
+  let html = "";
+  for (const g of groups) {
+    const activeCharts = g.charts.filter(spec =>
+      runs.some(r => (r.series[spec.key] || []).some(v => v !== null))
+    );
+    if (!activeCharts.length) continue;
+    html += `<div class="section-head"><span class="section-title">${g.title}</span></div><div class="chart-grid">`;
+    for (const spec of activeCharts) {
+      const latestText = runs.map(r => {
+        const v = r.latest[spec.key];
+        return v != null ? `<span style="color:${colorFor(r.name)}">${fmtNum(v, spec)}</span>` : null;
+      }).filter(Boolean).join(" · ");
+      html += `
+        <div class="chart-card">
+          <div class="chart-head">
+            <span class="chart-title">${spec.title}</span>
+            <span class="chart-latest">${latestText}</span>
+          </div>
+          <div class="canvas-wrap"><canvas data-key="${spec.key}"></canvas></div>
+        </div>`;
+    }
+    html += `</div>`;
+  }
+  container.innerHTML = html || `<div class="empty">No metric series recorded yet for the selected runs.</div>`;
+
+  const specByKey = new Map();
+  for (const g of CHART_GROUPS) for (const c of g.charts) specByKey.set(c.key, c);
+
+  container.querySelectorAll("canvas").forEach(canvas => {
+    const spec = specByKey.get(canvas.dataset.key);
+    drawChart(canvas, spec, runs);
+    canvas.addEventListener("mousemove", e => onChartHover(canvas, e));
+    canvas.addEventListener("mouseleave", () => {
+      document.getElementById("tooltip").style.display = "none";
+    });
+  });
+}
+
+function drawChart(canvas, spec, runs) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const W = Math.max(100, Math.floor(rect.width));
+  const H = Math.max(100, Math.floor(rect.height));
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const pad = { l: 48, r: 12, t: 10, b: 24 };
+  const pw = W - pad.l - pad.r;
+  const ph = H - pad.t - pad.b;
+
+  const seriesList = [];
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+
+  for (const r of runs) {
+    const xsRaw = r.series[state.xAxis] || r.series.update || [];
+    const ysRaw = r.series[spec.key] || [];
+    const xs = [], ys = [];
+    for (let i = 0; i < ysRaw.length; i++) {
+      const xv = xsRaw[i], yv = ysRaw[i];
+      if (xv !== null && xv !== undefined && yv !== null && yv !== undefined) {
+        xs.push(xv); ys.push(yv);
+      }
+    }
+    if (!xs.length) continue;
+    const smoothYs = emaSmooth(ys, state.smooth);
+    for (let i = 0; i < xs.length; i++) {
+      if (xs[i] < xMin) xMin = xs[i];
+      if (xs[i] > xMax) xMax = xs[i];
+      if (ys[i] < yMin) yMin = ys[i];
+      if (ys[i] > yMax) yMax = ys[i];
+      if (smoothYs[i] < yMin) yMin = smoothYs[i];
+      if (smoothYs[i] > yMax) yMax = smoothYs[i];
+    }
+    seriesList.push({ name: r.name, color: colorFor(r.name), xs, ys, smoothYs });
+  }
+
+  if (!seriesList.length) return;
+  if (spec.yRange) { yMin = Math.min(yMin, spec.yRange[0]); yMax = Math.max(yMax, spec.yRange[1]); }
+  if (spec.ref !== undefined && spec.ref >= yMin - 0.1 && spec.ref <= yMax + 0.1) {
+    yMin = Math.min(yMin, spec.ref); yMax = Math.max(yMax, spec.ref);
+  }
+  if (xMax === xMin) { xMin -= 1; xMax += 1; }
+  if (yMax === yMin) { yMin -= 0.1; yMax += 0.1; }
+  const yPad = (yMax - yMin) * 0.06;
+  if (!spec.yRange) { yMin -= yPad; yMax += yPad; }
+
+  const toX = x => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
+  const toY = y => pad.t + (1 - (y - yMin) / (yMax - yMin)) * ph;
+
+  // Grid & axes
+  ctx.strokeStyle = "#21262d";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+
+  const yTicks = 4;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= yTicks; i++) {
+    const val = yMin + (yMax - yMin) * (i / yTicks);
+    const y = toY(val);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    let lbl = spec.pct ? Math.round(val * 100) + "%" : (spec.sci ? val.toExponential(1) : fmtCompact(val));
+    ctx.fillText(lbl, pad.l - 6, y);
+  }
+
+  const xTicks = 4;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (let i = 0; i <= xTicks; i++) {
+    const val = xMin + (xMax - xMin) * (i / xTicks);
+    const x = toX(val);
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, H - pad.b); ctx.stroke();
+    ctx.fillText(fmtCompact(val), x, H - pad.b + 5);
+  }
+
+  // Reference line
+  if (spec.ref !== undefined && spec.ref >= yMin && spec.ref <= yMax) {
+    const ry = toY(spec.ref);
+    ctx.save();
+    ctx.strokeStyle = "rgba(139,148,158,0.45)";
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(pad.l, ry); ctx.lineTo(W - pad.r, ry); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Series
+  ctx.save();
+  ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
+  for (const s of seriesList) {
+    const showRaw = state.smooth > 0 && s.xs.length > 5;
+    if (showRaw) {
+      ctx.strokeStyle = s.color;
+      ctx.globalAlpha = 0.22;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 0; i < s.xs.length; i++) {
+        const px = toX(s.xs[i]), py = toY(s.ys[i]);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    const plotY = showRaw ? s.smoothYs : s.ys;
+    for (let i = 0; i < s.xs.length; i++) {
+      const px = toX(s.xs[i]), py = toY(plotY[i]);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Draw markers for sparse eval series (<= 60 points)
+    if (s.xs.length <= 60) {
+      ctx.fillStyle = s.color;
+      for (let i = 0; i < s.xs.length; i++) {
+        ctx.beginPath();
+        ctx.arc(toX(s.xs[i]), toY(plotY[i]), 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+
+  state.chartMeta.set(canvas, { spec, xMin, xMax, yMin, yMax, pad, W, H, seriesList });
+}
+
+function onChartHover(canvas, ev) {
+  const meta = state.chartMeta.get(canvas);
+  const tt = document.getElementById("tooltip");
+  if (!meta) { tt.style.display = "none"; return; }
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left;
+  const { spec, xMin, xMax, pad, W, seriesList } = meta;
+  if (mx < pad.l || mx > W - pad.r) { tt.style.display = "none"; return; }
+  const xTarget = xMin + ((mx - pad.l) / (W - pad.l - pad.r)) * (xMax - xMin);
+
+  const rows = [];
+  for (const s of seriesList) {
+    let best = 0, bestDist = Infinity;
+    for (let i = 0; i < s.xs.length; i++) {
+      const d = Math.abs(s.xs[i] - xTarget);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    rows.push({
+      name: s.name, color: s.color, x: s.xs[best],
+      raw: s.ys[best], smooth: s.smoothYs[best], hasSmooth: state.smooth > 0 && s.xs.length > 5
+    });
+  }
+  rows.sort((a, b) => b.raw - a.raw);
+  const xLabel = document.getElementById("xAxis").selectedOptions[0].text;
+  tt.innerHTML = `
+    <div class="tt-x">${xLabel}: ${fmtCompact(rows[0]?.x)}</div>
+    ${rows.map(r => `
+      <div class="tt-row">
+        <span class="tt-name"><span class="swatch" style="background:${r.color}"></span>${r.name}</span>
+        <span>${fmtNum(r.hasSmooth ? r.smooth : r.raw, spec)}${r.hasSmooth ? ` <span style="color:var(--muted)">(${fmtNum(r.raw, spec)})</span>` : ""}</span>
+      </div>
+    `).join("")}
+  `;
+  tt.style.display = "block";
+  const tx = Math.min(window.innerWidth - tt.offsetWidth - 12, ev.clientX + 14);
+  const ty = Math.min(window.innerHeight - tt.offsetHeight - 12, ev.clientY + 14);
+  tt.style.left = Math.max(8, tx) + "px";
+  tt.style.top = Math.max(8, ty) + "px";
+}
+
+function renderCompare() {
+  const cols = [
+    { key: "name", label: "Run" },
+    { key: "status", label: "Status" },
+    { key: "update", label: "Progress" },
+    { key: "teams", label: "Teams" },
+    { key: "engine", label: "Engine" },
+    { key: "battles", label: "Battles" },
+    { key: "vs_random", label: "vs Random" },
+    { key: "vs_maxbp", label: "vs MaxBP" },
+    { key: "vs_heuristic", label: "vs Heuristic" },
+    { key: "explained_var", label: "Expl Var" },
+    { key: "aux_opp_acc", label: "Opp Acc" },
+    { key: "collect_dps", label: "Dec/s" },
+    { key: "panics", label: "Panics" },
+  ];
+
+  const valOf = (r, k) => {
+    const l = r.latest || {}, c = r.config || {};
+    if (k === "name") return r.name;
+    if (k === "status") return r.status;
+    if (k === "update") return r.update || 0;
+    if (k === "teams") return (c.teams || "random") + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}%)` : "");
+    if (k === "engine") return (r.engine_commit || "").slice(0, 7);
+    if (k === "battles") return l.cum_battles ?? -1;
+    if (k === "panics") return r.panics ?? 0;
+    if (k === "mtime") return r.mtime ?? 0;
+    return l[k] ?? -Infinity;
+  };
+
+  const rows = visibleRuns().slice().sort((a, b) => {
+    const va = valOf(a, state.sortCol), vb = valOf(b, state.sortCol);
+    if (va < vb) return -state.sortDir;
+    if (va > vb) return state.sortDir;
+    return 0;
+  });
+
+  const lt = document.getElementById("leaderTable");
+  lt.innerHTML = `
+    <thead><tr>${cols.map(c => `<th data-col="${c.key}">${c.label}${state.sortCol === c.key ? (state.sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map(r => {
+      const l = r.latest || {}, c = r.config || {};
+      const teams = (c.teams || "random") + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}% mut)` : "");
+      return `<tr>
+        <td><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span>${r.name}</td>
+        <td><span class="badge ${r.status}">${r.status}</span></td>
+        <td>${r.update}/${r.target_updates ?? "?"}</td>
+        <td>${teams}</td>
+        <td>${(r.engine_commit || "—").slice(0, 7)}</td>
+        <td>${fmtCompact(l.cum_battles)}</td>
+        <td>${fmtNum(l.vs_random, { pct: true })}</td>
+        <td>${fmtNum(l.vs_maxbp, { pct: true })}</td>
+        <td>${fmtNum(l.vs_heuristic, { pct: true })}</td>
+        <td>${l.explained_var != null ? l.explained_var.toFixed(3) : "—"}</td>
+        <td>${fmtNum(l.aux_opp_acc, { pct: true })}</td>
+        <td>${fmtNum(l.collect_dps, { int: true })}</td>
+        <td style="color:${r.panics ? "var(--red)" : "var(--muted)"}">${r.panics}</td>
+      </tr>`;
+    }).join("")}</tbody>`;
+  lt.querySelectorAll("th").forEach(th => {
+    th.addEventListener("click", () => {
+      const c = th.dataset.col;
+      if (state.sortCol === c) state.sortDir *= -1;
+      else { state.sortCol = c; state.sortDir = -1; }
+      renderCompare();
+    });
+  });
+
+  // Config Diff table for selected runs
+  const sel = state.runs.filter(r => state.selected.has(r.name));
+  const dt = document.getElementById("diffTable");
+  if (!sel.length) {
+    dt.innerHTML = `<tbody><tr><td class="empty">Select runs in the sidebar to compare their configs.</td></tr></tbody>`;
+    return;
+  }
+  const metaKeys = ["engine_commit", "host", "started"];
+  const cfgKeys = [...new Set(sel.flatMap(r => Object.keys(r.config || {})))].sort();
+  const allKeys = [...metaKeys, ...cfgKeys.filter(k => k !== "run")];
+  const diffOnly = document.getElementById("diffOnly").checked;
+  const rowsHtml = [];
+  for (const k of allKeys) {
+    const vals = sel.map(r => {
+      const v = metaKeys.includes(k) ? r[k] : (r.config || {})[k];
+      if (k === "engine_commit" && typeof v === "string") return v.slice(0, 10);
+      return v === undefined ? "—" : JSON.stringify(v);
+    });
+    const differs = new Set(vals).size > 1;
+    if (diffOnly && !differs && sel.length > 1) continue;
+    rowsHtml.push(`<tr class="${differs ? "diff-row" : ""}"><td>${esc(k)}</td>${vals.map(v => `<td>${esc(v)}</td>`).join("")}</tr>`);
+  }
+  dt.innerHTML = `
+    <thead><tr><th>Field</th>${sel.map(r => `<th><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span>${esc(r.name)}</th>`).join("")}</tr></thead>
+    <tbody>${rowsHtml.length ? rowsHtml.join("") : `<tr><td colspan="${sel.length + 1}" style="color:var(--muted);text-align:center;padding:16px">All config fields match across selected runs.</td></tr>`}</tbody>`;
+}
+
+function renderShowdown() {
+  const tb = document.getElementById("showdownTable");
+  if (!state.showdown.length) {
+    tb.innerHTML = `<tbody><tr><td class="empty">No ppk-showdown benchmarks found in runs/.</td></tr></tbody>`;
+    return;
+  }
+  tb.innerHTML = `
+    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
+    <tbody>${state.showdown.map(b => {
+      const s = b.summary || {}, c = b.config || {};
+      const wr = s.win_rate != null ? `${(s.win_rate*100).toFixed(1)}% ± ${((s.ci95||0)*100).toFixed(1)}%` : "—";
+      return `<tr>
+        <td>${b.name}</td>
+        <td>${c.checkpoint || "—"}</td>
+        <td>${c.opponent || "—"}</td>
+        <td style="font-weight:600">${wr}</td>
+        <td>${s.wins ?? 0}-${s.losses ?? 0}-${s.ties ?? 0}</td>
+        <td style="color:${s.desyncs ? "var(--red)" : "var(--green)"}">${s.desyncs ?? 0}</td>
+        <td>${s.seconds != null ? s.seconds + "s" : "—"}</td>
+        <td>${(c.engine_commit || "—").slice(0, 7)}</td>
+      </tr>`;
+    }).join("")}</tbody>`;
+}
+
+function renderLogs() {
+  const sel = document.getElementById("logRunSelect");
+  if (!state.runs.length) return;
+  if (!state.logRun || !state.runs.some(r => r.name === state.logRun)) state.logRun = state.runs[0].name;
+  sel.innerHTML = state.runs.map(r => `<option value="${r.name}" ${r.name === state.logRun ? "selected" : ""}>${r.name} (${r.status})</option>`).join("");
+  const detail = state.details.get(state.logRun);
+  const box = document.getElementById("logBox");
+  if (!detail) { box.textContent = "Loading log..."; return; }
+  box.textContent = (detail.tail_log && detail.tail_log.length) ? detail.tail_log.join("\n") : "(train.log is empty)";
+  box.scrollTop = box.scrollHeight;
+}
+
+// Event wiring
+document.getElementById("xAxis").value = state.xAxis;
+document.getElementById("smoothSlider").value = String(state.smooth);
+document.getElementById("smoothVal").textContent = state.smooth.toFixed(2);
+
+document.getElementById("xAxis").addEventListener("change", e => {
+  state.xAxis = e.target.value;
+  localStorage.setItem("ppk_xaxis", state.xAxis);
+  renderCharts();
+});
+document.getElementById("smoothSlider").addEventListener("input", e => {
+  state.smooth = parseFloat(e.target.value);
+  document.getElementById("smoothVal").textContent = state.smooth.toFixed(2);
+  localStorage.setItem("ppk_smooth", String(state.smooth));
+  renderCharts();
+});
+document.getElementById("groupFilter").addEventListener("change", e => {
+  state.group = e.target.value;
+  renderCharts();
+});
+document.getElementById("filterInput").addEventListener("input", e => {
+  state.filter = e.target.value;
+  renderSidebar();
+  if (state.tab === "compare") renderCompare();
+});
+document.getElementById("btnHideSmoke").addEventListener("click", e => {
+  state.hideSmoke = !state.hideSmoke;
+  e.currentTarget.classList.toggle("active", state.hideSmoke);
+  renderSidebar();
+  if (state.tab === "compare") renderCompare();
+});
+document.getElementById("btnSelectAll").addEventListener("click", async () => {
+  visibleRuns().forEach(r => state.selected.add(r.name));
+  localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+  await fetchAll();
+});
+document.getElementById("btnSelectNone").addEventListener("click", () => {
+  state.selected.clear();
+  localStorage.setItem("ppk_selected", "[]");
+  renderSidebar();
+  renderCurrentTab();
+});
+document.getElementById("diffOnly").addEventListener("change", renderCompare);
+document.getElementById("logRunSelect").addEventListener("change", async e => {
+  state.logRun = e.target.value;
+  const res = await fetch(`/api/run/${encodeURIComponent(state.logRun)}`);
+  if (res.ok) state.details.set(state.logRun, await res.json());
+  renderLogs();
+});
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    state.tab = btn.dataset.tab;
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+    if (state.tab === "logs" && state.logRun && !state.details.has(state.logRun)) {
+      const res = await fetch(`/api/run/${encodeURIComponent(state.logRun)}`);
+      if (res.ok) state.details.set(state.logRun, await res.json());
+    }
+    renderCurrentTab();
+  });
+});
+document.getElementById("btnRefresh").addEventListener("click", fetchAll);
+document.getElementById("btnAuto").addEventListener("click", () => {
+  state.autoRefresh = !state.autoRefresh;
+  document.getElementById("liveDot").className = state.autoRefresh ? "dot-live" : "dot-paused";
+  document.getElementById("liveText").textContent = state.autoRefresh ? "Live · 5s" : "Paused";
+});
+
+window.addEventListener("resize", () => { if (state.tab === "charts") renderCharts(); });
+
+fetchAll();
+setInterval(() => { if (state.autoRefresh) fetchAll(); }, 5000);
+</script>
+</body>
+</html>

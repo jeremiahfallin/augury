@@ -23,6 +23,7 @@ uv run ppk-example                          # a short tour of the engine API (sr
 uv run ppk-train                            # train the PPO agent by self-play on VecEnv (see below)
 uv run ppk-train --teams meta --mutate-frac 0.5   # Reg M-C tournament pool + Nessie mutations
 uv run ppk-eval runs/<run>/latest.pt        # evaluate against Rust random, maxbp and heuristic bots
+uv run ppk-dash                             # live read-only training dashboard (http://127.0.0.1:8019)
 uv run pytest                               # tests, including the observation v2 & action parity checks
 uv run --no-project upgrade_engine.py       # move to the newest stable engine and rebuild
 uv run --no-project upgrade_engine.py --status
@@ -78,6 +79,9 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `evaluate.py`: `ppk-eval`, benchmarks a checkpoint against `all` (or one of `random`,
   `maxbp`/`max_base_power`, `heuristic`/`simple_heuristics`) or another checkpoint, on
   `--teams random|meta|mix|<path>`.
+- `dashboard.py`, `dashboard.html`: `ppk-dash`, a zero-dependency read-only web dashboard
+  (`runs/*/metrics.jsonl`, `config.json`, `train.log`, Showdown benchmarks, and `nvidia-smi`
+  GPU telemetry). On `tower`, `sh server/dashboard.sh start` serves it at `http://192.168.1.49:8019`.
 - `showdown.py`, `showdown_bench.py`: `ppk-showdown`, a checkpoint against poke-env Showdown
   bots on a local server (next section; supports `--teams`).
 
