@@ -1,0 +1,54 @@
+"""Tournament team pools (`pools/teams_meta.json`) and Nessie-style set + R05 species mutations."""
+
+import random
+
+import ppk_py
+import pytest
+
+from ppokemon_rl.agent import Agent
+from ppokemon_rl.arena import PolicyPlayer
+from ppokemon_rl.ppo import Config, collect, make_arena
+from ppokemon_rl.samples import SampleWriter
+from ppokemon_rl.teams import (META_POOL_PATH, build_species_overrides_list, build_team_pool,
+                               load_teams_json, sample_species_overrides)
+
+
+def test_meta_pool_loads_and_builds_teampool():
+    teams, weights = load_teams_json(META_POOL_PATH)
+    assert len(teams) == 20
+    assert len(weights) == 20 and all(w > 0 for w in weights)
+    pool, species = build_team_pool("meta", random.Random(0), mutate_frac=0.0, pool_size=40)
+    assert pool is not None and len(pool) == 40
+    assert len(species) >= 15
+
+
+@pytest.mark.parametrize("spec", ["meta", "mix", "random"])
+def test_mutated_pool_and_overrides_play_in_arena(spec):
+    rng = random.Random(3)
+    pool, species = build_team_pool(spec, rng, mutate_frac=0.5, pool_size=32)
+    assert pool is not None and len(pool) == 32
+    overrides = build_species_overrides_list(6, species, 0.5, rng)
+    assert overrides is not None
+    assert sum(o is not None for o in overrides) == 3
+    assert sum(o is None for o in overrides) == 3
+
+    cfg = Config(device="cpu", envs=6, rounds=25, threads=2, teams=spec, mutate_frac=0.5)
+    learner = PolicyPlayer(Agent(), "cpu")
+    arena = make_arena(cfg, learner, rng, team_pool=pool, species_overrides=overrides)
+    roll, stats = collect(arena, learner, cfg)
+    assert len(roll) > 0 and stats["panics"] == 0
+
+
+def test_sample_writer_skips_unrecordable_mutated_env(tmp_path):
+    rng = random.Random(5)
+    t1 = ppk_py.random_team("sodium,01")
+    t2 = ppk_py.random_team("sodium,02")
+    ovr = sample_species_overrides({m["species"] for m in t1 + t2}, rng)
+    mutated = ppk_py.Env("sodium,03", t1, t2, species_overrides=ovr)
+    plain = ppk_py.Env("sodium,03", t1, t2)
+    writer = SampleWriter(folder=tmp_path, rate=1.0, rng=rng)
+    assert writer.maybe_save(mutated) is None
+    assert writer.skipped == 1 and writer.saved == 0
+    saved_path = writer.maybe_save(plain)
+    assert saved_path is not None and saved_path.exists()
+    assert writer.saved == 1

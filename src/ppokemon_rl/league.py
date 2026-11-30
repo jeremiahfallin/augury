@@ -20,8 +20,7 @@ import numpy as np
 import torch
 from torch.func import functional_call, stack_module_state
 
-from .agent import Agent, choice_logits, pad_choices
-from .arena import Decision
+from .agent import Agent, choice_logits, pad_flat_choices
 from .features import OBS_LEN
 
 DECAY = 0.98  # per later result, so a win rate reflects about the last 50 battles against that snapshot
@@ -95,29 +94,50 @@ class League:
             snap.games = DECAY * snap.games + 1
 
     @torch.no_grad()
-    def forward(self, rows: list[int], obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Member `rows[i]`'s network on `obs[i]` ([S, B, OBS_LEN]) → logits [S, B, N], value [S, B]."""
+    def forward(self, rows: list[int], obs: torch.Tensor
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Member `rows[i]`'s network on `obs[i]` ([S, B, OBS_LEN]) →
+        (logits [S, B, N], value [S, B], pair_gate [S, B, D])."""
         index = torch.tensor(rows, device=self.device)
         params = {k: v.index_select(0, index) for k, v in self._params.items()}
 
-        def one(p: dict, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def one(p: dict, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             return functional_call(self._base, (p, self._buffers), (x,))
 
         return torch.vmap(one)(params, obs)
 
     @torch.no_grad()
-    def act_many(self, asked: dict[Snapshot, list[Decision]]) -> dict[Snapshot, tuple[np.ndarray, dict]]:
-        """Each snapshot's sampled choice index per decision, all in one forward."""
+    def act_vec(self, obs_all: np.ndarray, flat_comps: np.ndarray, offsets: np.ndarray,
+                asked: dict[Snapshot, np.ndarray]) -> dict[Snapshot, np.ndarray]:
+        """Each snapshot's sampled choice index per slot in `asked[snap]`, all in one forward."""
         snaps = list(asked)
-        counts = [len(asked[s]) for s in snaps]
-        obs = np.zeros((len(snaps), max(counts), OBS_LEN), dtype=np.float32)
-        for i, s in enumerate(snaps):
-            obs[i, :counts[i]] = np.stack([d.obs for d in asked[s]])
-        logits, _ = self.forward([s.row for s in snaps], torch.from_numpy(obs).to(self.device))
-        valid = torch.arange(max(counts), device=self.device) < torch.tensor(counts, device=self.device)[:, None]
-        comps, n = pad_choices([d.comps for s in snaps for d in asked[s]])
-        scores = choice_logits(logits[valid], torch.from_numpy(comps).to(self.device),
-                               torch.from_numpy(n).to(self.device))
+        slot_lists = [asked[s] for s in snaps]
+        counts = [len(sl) for sl in slot_lists]
+        max_c = max(counts)
+        obs = np.zeros((len(snaps), max_c, OBS_LEN), dtype=np.float32)
+        for i, sl in enumerate(slot_lists):
+            obs[i, :counts[i]] = obs_all[sl]
+        rows = [s.row for s in snaps]
+        logits, _, pair = self.forward(rows, torch.from_numpy(obs).to(self.device))
+        valid = torch.arange(max_c, device=self.device) < torch.tensor(counts, device=self.device)[:, None]
+        all_slots = np.concatenate(slot_lists)
+        comps, n = pad_flat_choices(flat_comps, offsets, all_slots)
+        pair_embs = None
+        snap_idx = None
+        if pair.shape[-1] > 0 and "pair_emb.weight" in self._params:
+            pair_embs = self._params["pair_emb.weight"].index_select(0, torch.tensor(rows, device=self.device))
+            snap_idx = torch.repeat_interleave(
+                torch.arange(len(snaps), device=self.device),
+                torch.tensor(counts, device=self.device),
+            )
+        scores = choice_logits(
+            logits[valid],
+            torch.from_numpy(comps).to(self.device),
+            torch.from_numpy(n).to(self.device),
+            pair[valid],
+            pair_embs,
+            snap_idx,
+        )
         idx = torch.multinomial(torch.softmax(scores, 1), 1).squeeze(1).cpu().numpy()
         bounds = np.cumsum([0] + counts)
-        return {s: (idx[bounds[i]:bounds[i + 1]], {}) for i, s in enumerate(snaps)}
+        return {s: idx[bounds[i]:bounds[i + 1]] for i, s in enumerate(snaps)}

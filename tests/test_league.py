@@ -13,6 +13,8 @@ def agents(n: int) -> list[Agent]:
     out = [Agent() for _ in range(n)]
     for a in out:  # a trained-looking policy, not the near-uniform initial one
         torch.nn.init.normal_(a.policy.weight, std=0.5)
+        if a.pair_gate is not None:
+            torch.nn.init.normal_(a.pair_gate.weight, std=0.5)
     return out
 
 
@@ -23,12 +25,12 @@ def test_batched_forward_matches_each_snapshot(states):
         league.add(a, f"s{i}")
     obs = torch.from_numpy(np.stack([o for _, _, o in states[200:216]])).view(4, 4, -1)
     rows = [2, 0, 1, 2]
-    batch = obs
-    logits, value = league.forward(rows, batch)
+    logits, value, pair = league.forward(rows, obs)
     for i, row in enumerate(rows):
-        ref_logits, ref_value = members[row](batch[i])
+        ref_logits, ref_value, ref_pair = members[row](obs[i])
         torch.testing.assert_close(logits[i], ref_logits, rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(value[i], ref_value, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(pair[i], ref_pair, rtol=1e-4, atol=1e-5)
 
 
 def test_snapshots_play_in_the_arena():
@@ -36,14 +38,15 @@ def test_snapshots_play_in_the_arena():
     league = League("cpu")
     snaps = [league.add(a, f"s{i}") for i, a in enumerate(members)]
     learner = PolicyPlayer(members[0], "cpu")
-    arena = Arena(6, lambda k: (learner, snaps[k % 2]) if k % 3 else (snaps[k % 2], learner), random.Random(0))
+    arena = Arena(6, lambda k: (learner, snaps[k % 2]) if k % 3 else (snaps[k % 2], learner),
+                  random.Random(0), threads=2)
     seen = set()
     for _ in range(30):
         acted, _ = arena.round()
-        for player, (decisions, idx, _) in acted.items():
+        for player, rd in acted.items():
             seen.add(player)
-            assert len(idx) == len(decisions)
-            assert all(0 <= k < len(d.choices) for d, k in zip(decisions, idx))
+            assert len(rd.actions) == len(rd.slots) == len(rd.comps)
+            assert all(0 <= int(k) < len(c) for c, k in zip(rd.comps, rd.actions))
     assert seen == {learner, *snaps}
 
 

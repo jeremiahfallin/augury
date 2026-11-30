@@ -1,27 +1,28 @@
-"""PPO self-play: the starter agent.
+"""PPO self-play on `ppk_py.VecEnv`.
 
-    uv run ppk-train                                  # self-play
-    uv run ppk-train --opponent league                # self-play plus a league of past snapshots
-    uv run ppk-train --opponent random --updates 30   # a quick check that it learns
+    uv run ppk-train                                     # self-play on random teams
+    uv run ppk-train --teams meta --mutate-frac 0.5      # Reg M-C tournament pool + Nessie mutations
+    uv run ppk-train --opponent league                   # self-play plus a PFSP checkpoint league
+    uv run ppk-train --opponent simple_heuristics        # train directly against the Rust heuristic bot
     uv run ppk-train --help
 
-Each update plays `--envs` battles at once for `--rounds` decision rounds (a finished battle
-is replaced by a new one between new random teams), then runs PPO on the learner's
-decisions. In self-play the learner plays both sides and learns from both; against
-`random` it plays one side, p1 and p2 in turn. With `league`, `--league-frac` of battles are
-against a past snapshot instead (league.py), the learner on one side. The reward is +1 for a
-win and -1 for a loss, at the side's last decision; a tie, a battle past `--max-decisions`,
-or an engine panic is 0. The learning rate falls linearly from `--lr` to `--lr-end` over the
-run. The network also predicts the opponent's choice, HP changes, faints, turns left,
-weather and terrain (auxiliary.py; `--aux` picks the heads, `--aux ""` turns them off), and
-those losses join PPO's at `--aux-coef`.
+Each update plays `--envs` battles in parallel on Rust worker threads (`VecEnv.step_bound`
+with fused `same_step` autoresets) for `--rounds` decision rounds, then runs PPO on the
+learner's decisions. In self-play the learner plays both sides and learns from both; with
+`league`, `--league-frac` of battles are against frozen past snapshots (league.py); with a
+built-in Rust opponent (`random`, `max_base_power`, `simple_heuristics`), Rust plays the
+opponent side with randomized seats.
 
-Every `--eval-every` updates it plays `--eval-battles` against a random player and against
-its own snapshot from the previous evaluation (above 50% means it improved since then).
+The reward is +1 for a win and -1 for a loss, at the side's last decision; a tie, a battle
+past `--max-decisions`, or an engine panic is 0. The learning rate decays linearly from
+`--lr` to `--lr-end`. The policy head adds a state-conditioned pairwise action interaction
+(`--pair-dim`, Direction 4), and auxiliary heads predict the opponent's choice, HP changes,
+faints, turns left, weather and terrain (auxiliary.py; `--aux`).
 
-Output in runs/<run>/: config.json (with the engine commit), train.log, metrics.jsonl, checkpoints
-(latest.pt, update_NNNN.pt; `uv run ppk-eval` plays them), and panics.jsonl if the engine
-panicked. Battles go to the fuzz campaign through `SampleWriter` ($PPK_SAMPLES_DIR).
+Every `--eval-every` updates it benchmarks against the built-in Rust `random`,
+`max_base_power`, and `simple_heuristics` bots plus its previous evaluation snapshot.
+Output goes to `runs/<run>/`: `config.json`, `train.log`, `metrics.jsonl`, checkpoints
+(`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if any slot panicked.
 """
 
 import argparse
@@ -39,12 +40,13 @@ import torch
 
 from . import auxiliary
 from .agent import Agent, AgentConfig, choice_logits, masked_entropy, pad_choices, save_agent
-from .arena import SIDES, Arena, PolicyPlayer, RandomPlayer
+from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import play_match
 from .features import check_engine
 from .league import League, Snapshot
 from .samples import SampleWriter
+from .teams import build_species_overrides_list, build_team_pool
 
 
 @dataclass
@@ -52,15 +54,19 @@ class Config:
     run: str = ""  # name of the run directory (default: a timestamp)
     seed: int = 1
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    opponent: str = "self"  # "self", "league" or "random"
+    opponent: str = "self"  # "self", "league", "random", "max_base_power"/"maxbp", "simple_heuristics"/"heuristic"
+    teams: str = "random"  # "random", "meta", "mix", or a JSON team pool path
+    mutate_frac: float = 0.0  # fraction of training teams/slots with Nessie-style set & R05 species mutations
     league_frac: float = 0.5  # with --opponent league: the share of battles against a snapshot
     league_every: int = 10  # take a snapshot every this many updates
     league_size: int = 50  # snapshots kept
     aux: str = "all"  # auxiliary heads: "all", "" (none), or a comma-separated list of auxiliary.HEADS
     aux_coef: float = 0.1  # the auxiliary losses' weight
     updates: int = 300
-    envs: int = 128  # concurrent battles
-    rounds: int = 64  # decision rounds per update (about 1.9 decisions per battle per round)
+    envs: int = 256  # concurrent VecEnv battles
+    rounds: int = 64  # decision rounds per update
+    threads: int = 0  # Rust VecEnv threads (0 = auto)
+    fast_rng: bool = True  # use R12 xoshiro256++ PRNG for training rollouts
     max_decisions: int = 400  # a battle that hasn't ended after this many rounds is a draw
     gamma: float = 0.995
     gae_lambda: float = 0.95
@@ -79,6 +85,7 @@ class Config:
     emb_dim: int = AgentConfig.emb_dim
     pokemon_dim: int = AgentConfig.pokemon_dim
     hidden: int = AgentConfig.hidden
+    pair_dim: int = AgentConfig.pair_dim
 
 
 class Rollout:
@@ -101,10 +108,16 @@ class Rollout:
 
     def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None) -> None:
         t = len(self.obs)
-        for lst, v in ((self.obs, obs), (self.comps, comps), (self.action, action), (self.logp, logp),
-                       (self.value, value), (self.reward, 0.0), (self.done, False), (self.next, -1),
-                       (self.bootstrap, 0.0), (self.opp, opp)):
-            lst.append(v)
+        self.obs.append(obs)
+        self.comps.append(comps)
+        self.action.append(action)
+        self.logp.append(logp)
+        self.value.append(value)
+        self.reward.append(0.0)
+        self.done.append(False)
+        self.next.append(-1)
+        self.bootstrap.append(0.0)
+        self.opp.append(opp)
         prev = self.open.get((battle, side))
         if prev is not None:
             self.next[prev] = t
@@ -143,23 +156,30 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
     for _ in range(cfg.rounds):
         acted, finished = arena.round()
         if learner in acted:
-            chosen = {(d.battle, d.side): (d.comps, int(k)) for decisions, idx, _ in acted.values()
-                      for d, k in zip(decisions, idx) if d.comps is not None}
-            ds, idx, extra = acted[learner]
-            for d, a, logp, value in zip(ds, idx, extra["logp"], extra["value"]):
-                roll.add(d.battle, d.side, d.obs, d.comps, int(a), float(logp), float(value),
-                         opp=chosen.get((d.battle, 1 - d.side)))
+            chosen = {
+                int(slot): (c, int(k))
+                for rd in acted.values()
+                for slot, c, k in zip(rd.slots, rd.comps, rd.actions)
+            }
+            rd = acted[learner]
+            for slot, o, c, a, logp, value in zip(
+                rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
+            ):
+                s_int = int(slot)
+                battle, side = s_int >> 1, s_int & 1
+                roll.add(battle, side, o, c, int(a), float(logp), float(value),
+                         opp=chosen.get(s_int ^ 1))
         for f in finished:
             battles += 1
-            turns += f.env.turn if f.reason != "panic" else 0
+            turns += f.turn if f.reason != "panic" else 0
             limits += f.reason == "limit"
             panics += f.reason == "panic"
             for side in SIDES:
                 if f.players[side] is not learner:
                     continue
                 reward = 0.0 if f.winner is None else (1.0 if f.winner == side else -1.0)
-                last = None if f.reason == "panic" else arena.observe_env(f.env, side)
-                roll.finish(f.battle, side, reward, last, f.env.turn if f.reason == "end" else None)
+                roll.finish(f.battle, side, reward, f.last_obs[side],
+                            f.turn if f.reason == "end" else None)
                 other = f.players[1 - side]
                 if other is not learner:  # learner vs someone else: score it
                     wins += reward > 0
@@ -204,10 +224,11 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
         for mb in torch.randperm(n, device=dev).tensor_split(chunks):
             width = int(n_legal[mb].max())
             if targets is None:
-                logits, value = agent(obs[mb])
+                logits, value, pair = agent(obs[mb])
             else:
-                logits, value, aux_out = agent(obs[mb], aux=True)
-            logp_all = torch.log_softmax(choice_logits(logits, comps[mb, :width], n_legal[mb]), 1)
+                logits, value, pair, aux_out = agent(obs[mb], aux=True)
+            scores = choice_logits(logits, comps[mb, :width], n_legal[mb], pair, agent.pair_emb)
+            logp_all = torch.log_softmax(scores, 1)
             logp = logp_all.gather(1, action[mb].unsqueeze(1)).squeeze(1)
             entropy = masked_entropy(logp_all).mean()
             log_ratio = logp - old_logp[mb]
@@ -246,11 +267,7 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
 
 
 def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None = None):
-    """`pairing(k)` for the Arena: the k-th battle's (p1, p2) players."""
-    if cfg.opponent == "random":
-        opponent = RandomPlayer(rng)
-        return lambda k: (learner, opponent) if k % 2 == 0 else (opponent, learner)
-
+    """`pairing(k)` for external-mode `Arena`: the k-th battle's `(p1, p2)` players."""
     def pairing(k: int):
         if league is None or rng.random() >= cfg.league_frac:
             return learner, learner
@@ -260,14 +277,42 @@ def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league:
     return pairing
 
 
+def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None = None,
+               samples: SampleWriter | None = None, panic_log: Path | None = None,
+               team_pool=None, species_overrides=None) -> Arena:
+    """Build the training `Arena` for `cfg.opponent` (external or built-in Rust policy)."""
+    builtin = normalize_builtin_opponent(cfg.opponent)
+    return Arena(
+        cfg.envs,
+        None if builtin is not None else make_pairing(cfg, learner, rng, league),
+        rng,
+        cfg.max_decisions,
+        samples=samples,
+        panic_log=panic_log,
+        team_pool=team_pool,
+        species_overrides=species_overrides,
+        builtin_opponent=builtin,
+        learner=learner,
+        threads=cfg.threads,
+        fast_rng=cfg.fast_rng,
+    )
+
+
 def parse_args() -> Config:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     for f in dataclasses.fields(Config):
-        ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default)
+        flag = "--" + f.name.replace("_", "-")
+        if f.type is bool:
+            ap.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default)
+        else:
+            ap.add_argument(flag, type=type(f.default), default=f.default)
     cfg = Config(**vars(ap.parse_args()))
-    if cfg.opponent not in ("self", "league", "random"):
-        ap.error("--opponent must be self, league or random")
+    valid_opps = ("self", "league", "random", "maxbp", "max_base_power", "heuristic", "simple_heuristics")
+    if cfg.opponent not in valid_opps:
+        ap.error(f"--opponent must be one of {', '.join(valid_opps)}")
+    if not (0.0 <= cfg.mutate_frac <= 1.0):
+        ap.error("--mutate-frac must be in [0, 1]")
     try:
         auxiliary.parse_heads(cfg.aux)
     except ValueError as e:
@@ -290,25 +335,34 @@ def main() -> None:
             f.write(line + "\n")
 
     commit = engine_commit()
-    log(f"Run {cfg.run} on engine {commit}, device {cfg.device}")
+    log(f"Run {cfg.run} on engine {commit}, device {cfg.device}, teams {cfg.teams} "
+        f"(mutate {cfg.mutate_frac:.0%}), opponent {cfg.opponent}")
     (run_dir / "config.json").write_text(json.dumps({
         "config": dataclasses.asdict(cfg), "engine_commit": commit, "torch": torch.__version__,
         "host": platform.node(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
 
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
-    agent = Agent(AgentConfig(cfg.emb_dim, cfg.pokemon_dim, cfg.hidden, auxiliary.parse_heads(cfg.aux)))
+    agent = Agent(AgentConfig(
+        cfg.emb_dim, cfg.pokemon_dim, cfg.hidden, cfg.pair_dim, auxiliary.parse_heads(cfg.aux)
+    ))
     agent = agent.to(cfg.device)
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
-    log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters")
+    log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (pair_dim={cfg.pair_dim})")
+
+    train_pool, pool_species = build_team_pool(cfg.teams, rng, mutate_frac=cfg.mutate_frac)
+    eval_pool, _ = build_team_pool(cfg.teams, random.Random(cfg.seed + 99991), mutate_frac=0.0)
+    overrides = build_species_overrides_list(cfg.envs, pool_species, cfg.mutate_frac, rng)
 
     learner = PolicyPlayer(agent, cfg.device)
     league = None
     if cfg.opponent == "league":
         league = League(cfg.device, cfg.league_size)
         league.add(agent, "update_0000")
-    arena = Arena(cfg.envs, make_pairing(cfg, learner, rng, league), rng, cfg.max_decisions,
-                  samples=SampleWriter(run=cfg.run), panic_log=run_dir / "panics.jsonl")
+    samples = SampleWriter(run=cfg.run)
+    arena = make_arena(cfg, learner, rng, league, samples=samples,
+                       panic_log=run_dir / "panics.jsonl",
+                       team_pool=train_pool, species_overrides=overrides)
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     total_decisions = 0
     t_start = time.perf_counter()
@@ -333,28 +387,36 @@ def main() -> None:
                       "league_hardest_win_rate": hardest.win_rate}
 
         if update % cfg.eval_every == 0 or update == cfg.updates:
+            t_eval = time.perf_counter()
             eval_rng = random.Random(f"{cfg.seed}-eval-{update}")
             player = PolicyPlayer(agent, cfg.device)
-            stats["vs_random"] = play_match(player, RandomPlayer(eval_rng), cfg.eval_battles, eval_rng,
-                                            cfg.envs, cfg.max_decisions)["win_rate"]
+            # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
+            eval_fast_rng = samples.folder is None
+            eval_kw = dict(envs=cfg.envs, max_decisions=cfg.max_decisions, team_pool=eval_pool,
+                           threads=cfg.threads, fast_rng=eval_fast_rng, samples=samples)
+            stats["vs_random"] = play_match(player, "random", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
+            stats["vs_maxbp"] = play_match(player, "max_base_power", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
+            stats["vs_heuristic"] = play_match(player, "simple_heuristics", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_previous"] = play_match(player, PolicyPlayer(previous, cfg.device), cfg.eval_battles,
-                                              eval_rng, cfg.envs, cfg.max_decisions)["win_rate"]
+                                              eval_rng, **eval_kw)["win_rate"]
+            stats["eval_s"] = time.perf_counter() - t_eval
             previous = copy.deepcopy(agent)
 
         with open(run_dir / "metrics.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(stats) + "\n")
-        line = (f"update {update:4d}  {len(roll):6,d} decisions ({len(roll) / (t1 - t0):5,.0f}/s)  "
+        line = (f"update {update:4d}  {len(roll):6,d} decisions ({len(roll) / (t1 - t0):6,.0f}/s)  "
                 f"battles {stats['battles']:4d}  entropy {stats['entropy']:.2f}  kl {stats['approx_kl']:.4f}  "
-                f"value loss {stats['value_loss']:.3f}  expl var {stats['explained_var']:+.2f}")
+                f"vloss {stats['value_loss']:.3f}  evar {stats['explained_var']:+.2f}")
         if "train_win_rate" in stats:
-            line += f"  train win {stats['train_win_rate']:.1%}"
+            line += f"  train {stats['train_win_rate']:.1%}"
         if "aux_opp_acc" in stats:
-            line += f"  opp acc {stats['aux_opp_acc']:.0%}"
+            line += f"  opp {stats['aux_opp_acc']:.0%}"
         if league is not None:
             line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
                      f"{stats['league_hardest_win_rate']:.0%})")
         if "vs_random" in stats:
-            line += f"  | vs random {stats['vs_random']:.1%}, vs previous {stats['vs_previous']:.1%}"
+            line += (f"  | rnd {stats['vs_random']:.1%}  mbp {stats['vs_maxbp']:.1%}  "
+                     f"heur {stats['vs_heuristic']:.1%}  prev {stats['vs_previous']:.1%}")
         log(line)
 
         if update % cfg.save_every == 0 or update == cfg.updates:

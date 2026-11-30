@@ -1,16 +1,16 @@
-"""Legal choices as sums of logits from one flat vector, which is what the policy outputs.
+"""Legal choices as sums of logits from one flat vector (plus optional pairwise interactions).
 
-The engine's legal choices are Showdown choice strings, such as
-`"move rockslide -1 mega, switch 3"` or, at team preview, `"team 3, 5, 1, 2"`. The policy
-outputs `N_LOGITS` logits, and a choice's logit is the sum of its components, up to
-`COMPONENTS` indices into them:
+The engine exposes legal choices directly as int16 part codes (`Env.legal_actions`,
+`VecEnv.legal_actions_into` / `step_round`), matching Showdown choice strings such as
+`"move rockslide -1 mega, switch 3"` or, at team preview, `"team 3, 5, 1, 2"`.
 
-- move or switch request: one per active slot, from that slot's `SLOT_ACTIONS` actions
-  (move 1-4 of its request x target none/-2/-1/+1/+2 x mega or not, switch 1-6, pass);
+Each choice becomes up to `COMPONENTS` (4) indices into `N_LOGITS` (119) component slots:
+- move or switch request: one per active slot, from that slot's `SLOT_ACTIONS` (47) actions
+  (move 0-3 of its request x target none/-2/-1/+1/+2 x mega or not, switch 1-6, pass);
 - team preview: one per picked Pokémon and the position it's picked for (6 x 4).
 
-Unused components point at `NULL`, whose logit is always 0. The policy is a softmax over
-exactly the legal choices, so it never picks an illegal one.
+Unused components point at `NULL` (118), whose logit and pairwise embedding are fixed at 0.
+The policy is a softmax over exactly the legal choices, so it never picks an illegal one.
 """
 
 import numpy as np
@@ -31,20 +31,72 @@ COMPONENTS = 4
 
 TEAM_PREVIEW, SWITCH_REQUEST, MOVE_REQUEST = 1, 2, 3
 
+_SLOT_OFFSETS = np.array([0, SLOT_ACTIONS, 0, 0], dtype=np.int16)
+_PREVIEW_POS = np.arange(PICKS, dtype=np.int16)
+
+
+def encode_action_rows(rows: np.ndarray, is_preview: bool) -> np.ndarray:
+    """Convert engine R06 int16 action rows `[L, 4]` into policy component indices `[L, 4]`.
+
+    Matches `ChoiceEncoder.encode` exactly, without strings or dict observations:
+    - move/switch: part code c in 0..46 at slot s -> s * SLOT_ACTIONS + c, -1 -> NULL
+    - team preview: pick p in 1..6 at pos q -> PREVIEW + (p - 1) * PICKS + q, -1 -> NULL
+    """
+    rows = np.asarray(rows, dtype=np.int16).reshape(-1, COMPONENTS)
+    if len(rows) == 0:
+        return np.empty((0, COMPONENTS), dtype=np.int16)
+    valid = rows >= 0
+    if is_preview:
+        encoded = PREVIEW + (rows - 1) * PICKS + _PREVIEW_POS
+    else:
+        encoded = rows + _SLOT_OFFSETS
+    return np.where(valid, encoded, NULL).astype(np.int16, copy=False)
+
+
+def encode_vec_rows(rows: np.ndarray, offsets: np.ndarray, is_preview: np.ndarray) -> np.ndarray:
+    """Vectorized conversion of a whole `VecEnv` round's flat action rows `[R, 4]` (`int16`).
+
+    `offsets` has length `2n + 1` (row offsets into `rows`), `is_preview` has length `2n`
+    (bool per `(env, side)` pair). Returns `[R, 4]` int16 component indices in one pass.
+    """
+    total = int(offsets[-1])
+    if total == 0:
+        return np.empty((0, COMPONENTS), dtype=np.int16)
+    r = rows[:total]
+    counts = offsets[1:] - offsets[:-1]
+    row_preview = np.repeat(is_preview, counts)
+    valid = r >= 0
+    normal = r + _SLOT_OFFSETS
+    preview = PREVIEW + (r - 1) * PICKS + _PREVIEW_POS
+    return np.where(valid, np.where(row_preview[:, None], preview, normal), NULL).astype(np.int16, copy=False)
+
+
+def encode_env_actions(env: ppk_py.Env, side: int, obs: np.ndarray) -> np.ndarray:
+    """Encode a single `Env`'s legal actions for `side` directly from `env.legal_actions(side)`."""
+    raw = env.legal_actions(side)
+    rows = np.frombuffer(raw, dtype=np.int16).reshape(-1, COMPONENTS)
+    return encode_action_rows(rows, int(obs[REQUEST_STATE]) == TEAM_PREVIEW)
+
 
 def slot_action(part: str, moves: list[str]) -> int:
-    """One active slot's part of a choice, e.g. `"move rockslide -1 mega"`; `moves` is that
-    slot's request's moves in order."""
+    """One active slot's part of a choice string, e.g. `"move rockslide -1 mega"`; `moves` is
+    that slot's request's moves in order."""
     words = part.split()
     if words == ["pass"]:
         return PASS
     if words[0] == "switch" and len(words) == 2:
         return SWITCH + int(words[1]) - 1
     if words[0] == "move" and len(words) >= 2:
-        try:
-            move = moves.index(words[1])
-        except ValueError:
-            raise ValueError(f"choice {part!r}: {words[1]!r} isn't in the request's moves {moves}") from None
+        if words[1].isdigit() and words[1] not in moves:
+            # Index form of a locked move ("move 1"): no target.
+            move = int(words[1]) - 1
+            if not (0 <= move < len(moves)):
+                raise ValueError(f"choice {part!r}: move index {words[1]} out of range for {moves}")
+        else:
+            try:
+                move = moves.index(words[1])
+            except ValueError:
+                raise ValueError(f"choice {part!r}: {words[1]!r} isn't in the request's moves {moves}") from None
         rest = words[2:]
         mega = 1 if rest and rest[-1] == "mega" else 0
         rest = rest[:len(rest) - mega]
@@ -64,13 +116,7 @@ def _preview_components(choice: str) -> tuple[int, ...]:
 
 
 class ChoiceEncoder:
-    """Encodes a decision's legal choices as an int16 array [len(choices), COMPONENTS].
-
-    Move choices name moves ("move rockslide"), while the observation vector holds the
-    request's moves as engine ids, in request order. The encoder learns which name each id
-    is from the dict observation the first time it meets the id (that call is ~50x slower
-    than `observation_array`), and after that only reads the vector.
-    """
+    """String-based choice encoder (kept for parity tests with Showdown choice strings)."""
 
     def __init__(self) -> None:
         self.move_names: dict[int, str] = {}
@@ -97,7 +143,6 @@ class ChoiceEncoder:
                 out[row] = comps
             return out
         moves = self.request_moves(env, side, obs) if state == MOVE_REQUEST else [[], []]
-        # The choices are every legal combination of a few options per slot: read each option once.
         seen: list[dict[str, int]] = [{}, {}]
         rows = []
         for choice in choices:

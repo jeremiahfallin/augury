@@ -1,9 +1,12 @@
-"""Send a sample of training battles to the server's fuzz campaign.
+"""Send a sample of training/evaluation battles to the server's fuzz campaign.
 
 The campaign replays every battle dropped into the samples folder against Pokémon
 Showdown; one where the engine and Showdown disagree becomes a fix task for the engine.
 This tests the engine on the situations your policies actually reach, which random
 fuzzing can miss. See docs/RL_TRAINING.md in the engine repository.
+
+Battles that cannot be replayed by Showdown (species_overrides, fast PRNG, reseeded,
+or non-recording VecEnv slots) raise ValueError on `env.record()` and are skipped.
 """
 
 import json
@@ -39,6 +42,7 @@ class SampleWriter:
         self.prefix = f"{socket.gethostname()}-{run or time.strftime('%Y%m%d-%H%M%S')}"
         self.rng = rng or random.Random()
         self.saved = 0
+        self.skipped = 0
         self._hour = None
         self._this_hour = 0
 
@@ -51,11 +55,17 @@ class SampleWriter:
             self._hour, self._this_hour = hour, 0
         if self._this_hour >= self.max_per_hour:
             return None
+        try:
+            record = env.record()
+        except ValueError:
+            # Non-replayable battle (species_overrides, fast PRNG, reseeded, or record=False).
+            self.skipped += 1
+            return None
         self._this_hour += 1
         self.saved += 1
         path = self.folder / f"{self.prefix}-{self.saved:06d}.json"
         # The campaign may pick a file up at any moment: write it whole under another name first.
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(env.record()))
+        tmp.write_text(json.dumps(record))
         os.replace(tmp, path)
         return path

@@ -35,11 +35,13 @@ from poke_env.player import MaxBasePowerPlayer, Player, RandomPlayer, SimpleHeur
 from poke_env.player.battle_order import BattleOrder, ForfeitBattleOrder
 from poke_env.teambuilder import Teambuilder
 
-from .actions import ChoiceEncoder
+from .actions import encode_env_actions
 from .agent import load_agent
-from .arena import Decision, PolicyPlayer
+from .arena import PolicyPlayer
 from .engine import engine_commit, random_seed
+from .features import check_engine
 from .showdown import Mirror, MirrorError, canonical_request, pack_team, parse_mirror_line, validator_refuses
+from .teams import build_team_pool
 
 FORMAT = "gen9championsvgc2026regmc"
 DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
@@ -48,13 +50,17 @@ OPPONENTS = {"random": RandomPlayer, "maxbp": MaxBasePowerPlayer, "heuristic": S
 Decide = Callable[[ppk_py.Env, int, list[str]], str]
 
 
-class RandomTeams(Teambuilder):
-    """A new random legal team (`ppk_py.random_team`) for every battle."""
+class PoolTeams(Teambuilder):
+    """Teams drawn from a `ppk_py.TeamPool` (e.g. `meta`), or `ppk_py.random_team` when None."""
 
-    def __init__(self, rng: random.Random):
+    def __init__(self, rng: random.Random, team_pool: ppk_py.TeamPool | None = None):
         self.rng = rng
+        self.team_pool = team_pool
 
     def yield_team(self) -> str:
+        if self.team_pool is not None:
+            team = self.team_pool.team(self.rng.randrange(len(self.team_pool)))
+            return pack_team(team)
         while validator_refuses(team := ppk_py.random_team(random_seed(self.rng))):
             pass
         return pack_team(team)
@@ -242,15 +248,15 @@ def without_default(base: type[Player]) -> type[Player]:
 
 
 def policy_decider(checkpoint: str, device: str, greedy: bool) -> tuple[Decide, dict]:
+    check_engine()
     agent, info = load_agent(checkpoint, device)
     player = PolicyPlayer(agent, device, greedy)
-    encoder = ChoiceEncoder()
 
     def decide(env: ppk_py.Env, side: int, choices: list[str]) -> str:
         obs = np.frombuffer(env.observation_array(side), dtype=np.float32)
-        d = Decision(0, side, choices, obs=obs, comps=encoder.encode(env, side, obs, choices))
-        idx, _ = player.act([d])
-        return choices[int(idx[0])]
+        comps = encode_env_actions(env, side, obs)
+        idx, _, _ = player.act_single(obs, comps)
+        return choices[idx]
 
     return decide, info
 
@@ -277,17 +283,18 @@ def dump_stall(ours: MirrorPlayer, them: Player, out: Path) -> Path:
 
 
 async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
-               rng: random.Random, log_level: int, stall_seconds: float = 120) -> tuple[MirrorPlayer, Player]:
+               rng: random.Random, log_level: int, stall_seconds: float = 120,
+               team_pool: ppk_py.TeamPool | None = None) -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": FORMAT, "server_configuration": config, "max_concurrent_battles": concurrent,
               "log_level": log_level}
     ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(f"ppkagent{tag}", None),
-                        team=RandomTeams(random.Random(rng.random())), **common)
+                        team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     them = without_default(OPPONENTS[opponent])(
         ours.mirrors.get, random.Random(rng.random()),
         account_configuration=AccountConfiguration(f"{opponent[:6]}{tag}", None),
-        team=RandomTeams(random.Random(rng.random())), **common)
+        team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     task = asyncio.ensure_future(ours.battle_against(them, n_battles=battles))
     done, idle = -1, 0.0
     while not task.done():
@@ -320,6 +327,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("checkpoint", help="a checkpoint, or 'random' for a random legal choice")
     ap.add_argument("--opponent", choices=sorted(OPPONENTS), default="heuristic")
+    ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
     ap.add_argument("--battles", type=int, default=100)
     ap.add_argument("--concurrent", type=int, default=8, help="battles at once")
     ap.add_argument("--server", default=DEFAULT_SERVER)
@@ -345,9 +353,11 @@ def main() -> None:
     (out / "config.json").write_text(json.dumps(config, indent=1))
     print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}")
 
+    team_pool, _ = build_team_pool(args.teams, rng)
     t0 = time.time()
     player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, args.concurrent, out,
-                                        rng, logging.INFO if args.verbose else logging.WARNING))
+                                        rng, logging.INFO if args.verbose else logging.WARNING,
+                                        team_pool=team_pool))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     s["opponent_defaults_replaced"] = opponent.substitutions
