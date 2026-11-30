@@ -67,7 +67,7 @@ class Config:
     lr: float = 3e-4
     lr_end: float = 3e-5  # the learning rate at the last update (linear decay from --lr)
     epochs: int = 4
-    minibatch: int = 2048
+    minibatch: int = 2048  # each epoch splits the rollout into round(decisions / this) even minibatches
     clip: float = 0.2
     ent_coef: float = 0.01
     vf_coef: float = 0.5
@@ -197,9 +197,11 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
     stats: dict[str, list[float]] = {"policy_loss": [], "value_loss": [], "entropy": [], "approx_kl": [],
                                      "clip_frac": []}
     n, epochs = len(roll), 0
+    # Even minibatches of about --minibatch decisions, so no short leftover one gets a full step.
+    chunks = max(1, round(n / cfg.minibatch))
     for epochs in range(1, cfg.epochs + 1):
         kls = []
-        for mb in torch.randperm(n, device=dev).split(cfg.minibatch):
+        for mb in torch.randperm(n, device=dev).tensor_split(chunks):
             width = int(n_legal[mb].max())
             if targets is None:
                 logits, value = agent(obs[mb])
@@ -211,7 +213,7 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
             log_ratio = logp - old_logp[mb]
             ratio = log_ratio.exp()
             a = adv[mb]
-            a = (a - a.mean()) / (a.std() + 1e-8)
+            a = (a - a.mean()) / (a.std(correction=0) + 1e-8)  # correction=0: finite for 1 decision
             policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a).mean()
             value_loss = 0.5 * (value - ret[mb]).pow(2).mean()
             loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy

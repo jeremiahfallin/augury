@@ -330,6 +330,7 @@ def main() -> None:
     ap.add_argument("--verbose", action="store_true", help="log the protocol")
     args = ap.parse_args()
     rng = random.Random(args.seed)
+    torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
 
     if args.checkpoint == "random":
         decide, info, name = random_decider(rng), {}, "random"

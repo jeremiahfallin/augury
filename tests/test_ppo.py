@@ -63,6 +63,21 @@ def test_one_update(opponent):
     assert any(not torch.equal(a, b) for a, b in zip(before, agent.parameters()))
 
 
+def test_update_with_a_rollout_one_past_the_minibatch():
+    """A rollout one decision longer than --minibatch must not leave a 1-decision minibatch,
+    whose advantage std is NaN."""
+    cfg = Config(device="cpu", envs=4, rounds=20)
+    torch.manual_seed(0)
+    rng = random.Random(0)
+    agent = Agent()
+    learner = PolicyPlayer(agent, "cpu")
+    roll, _ = collect(Arena(cfg.envs, make_pairing(cfg, learner, rng), rng), learner, cfg)
+    cfg.minibatch = len(roll) - 1
+    out = ppo_update(agent, torch.optim.Adam(agent.parameters(), lr=1e-3), roll, cfg)
+    assert all(np.isfinite(v) for v in out.values())
+    assert all(torch.isfinite(p).all() for p in agent.parameters())
+
+
 def test_match_and_checkpoint(tmp_path):
     agent = Agent()
     save_agent(tmp_path / "a.pt", agent, engine_commit="x")

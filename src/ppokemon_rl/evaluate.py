@@ -48,6 +48,7 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     rng = random.Random(args.seed)
+    torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
 
     agent, info = load_agent(args.checkpoint, args.device)
     print(f"Engine now {engine_commit()}; {args.checkpoint} was trained on {info.get('engine_commit')}")
