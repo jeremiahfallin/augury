@@ -23,6 +23,7 @@ uv run ppk-example                          # a short tour of the engine API (sr
 uv run ppk-train                            # train the PPO agent by self-play on VecEnv (see below)
 uv run ppk-train --teams meta --mutate-frac 0.5   # Reg M-C tournament pool + Nessie mutations
 uv run ppk-eval runs/<run>/latest.pt        # evaluate against Rust random, maxbp and heuristic bots
+uv run ppk-tourney --run-dir runs/<run>     # round-robin Bradley-Terry Elo tournament + heatmap
 uv run ppk-dash                             # live read-only training dashboard (http://127.0.0.1:8019)
 uv run pytest                               # tests, including the observation v2 & action parity checks
 uv run --no-project upgrade_engine.py       # move to the newest stable engine and rebuild
@@ -81,9 +82,16 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
   `simple_heuristics` baselines plus its previous evaluation snapshot (and random-team
   generalization `vs_heuristic_random` when training on meta/mix pools). The learning rate falls
   linearly from `--lr` to `--lr-end` (3e-4 to 3e-5).
-- `league.py`: with `--opponent league`, half the training battles are against frozen
-  snapshots of the learner (one every 10 updates), picked by PFSP (`(1 - p)²`) and evaluated
-  in one `torch.vmap` pass (including per-snapshot pairwise embeddings).
+- `league.py`, `exploiter.py`: with `--opponent league`, half the training battles are against
+  frozen snapshots of the learner, picked by PFSP (`(1 - p)²`) and evaluated in one `torch.vmap`
+  pass (including per-snapshot pairwise embeddings). Adding `--exploiter-frac 0.25` enables a
+  time-sliced **Main Exploiter (`ME`)** that climbs an automatic **Victim Curriculum** from older
+  `main` snapshots up to live `M`, archives frozen exploiters into `League` (`role="exploiter"`)
+  and `runs/<run>/exploiters/` whenever it exploits `M` (≥55%), and resets for a fresh cycle.
+- `tournament.py`: `ppk-tourney` (and `--tourney-every N` during training) runs an incremental
+  mirrored round-robin across milestones, archived exploiters, fixed anchors, and built-in Rust
+  baselines, solving Bradley-Terry Elo ratings (±95% CIs) and writing `tournament.json` for the
+  dashboard's **Tournament & Elo** tab.
 - `auxiliary.py`: six trunk heads predict the opponent's choice in the same round, each visible
   Pokémon's HP change and faint by the next decision (masking unseen R07 foes and Illusion
   ambiguities), turns left, and next weather and terrain (`--aux all` by default, `--aux-coef 0.1`).

@@ -57,6 +57,16 @@ SERIES_KEYS = (
     "aux_terrain",
     "league_size",
     "league_hardest_win_rate",
+    "elo",
+    "elo_ci95",
+    "exploiter_cycle",
+    "exploiter_level",
+    "exploiter_cur_wr",
+    "exploiter_live_wr",
+    "exploiter_archived",
+    "main_vs_exploiters",
+    "exploiter_s",
+    "tourney_s",
     "panics",
 )
 
@@ -233,6 +243,7 @@ class RunStore:
         now = time.time()
         runs: list[dict[str, Any]] = []
         showdown: list[dict[str, Any]] = []
+        tournaments: list[dict[str, Any]] = []
         if self.runs_dir.is_dir():
             for child in sorted(self.runs_dir.iterdir()):
                 if not child.is_dir() or child.name.startswith("."):
@@ -240,6 +251,20 @@ class RunStore:
                 has_metrics = (child / "metrics.jsonl").is_file()
                 has_summary = (child / "summary.json").is_file()
                 has_config = (child / "config.json").is_file()
+                tourney_path = child / "tournament.json"
+                if tourney_path.is_file():
+                    tdata = _read_json(tourney_path)
+                    standings = tdata.get("standings") if isinstance(tdata.get("standings"), list) else []
+                    top = standings[0] if standings else {}
+                    tournaments.append({
+                        "name": child.name,
+                        "mtime": tourney_path.stat().st_mtime,
+                        "teams": tdata.get("teams", ""),
+                        "n_participants": len(standings),
+                        "top_name": top.get("name", ""),
+                        "top_elo": _clean_num(top.get("elo")),
+                        "has_history": len(tdata.get("history") or []) >= 2,
+                    })
                 if has_summary and not has_metrics:
                     cfg = _read_json(child / "config.json")
                     summary = _read_json(child / "summary.json")
@@ -251,12 +276,21 @@ class RunStore:
                                     for k, v in summary.items()},
                     })
                 elif has_metrics or has_config:
-                    runs.append(self._run_summary(child, now))
+                    summary_obj = self._run_summary(child, now)
+                    summary_obj["has_tournament"] = tourney_path.is_file()
+                    runs.append(summary_obj)
 
         # Running first, then newest mtime first.
         runs.sort(key=lambda r: (0 if r["status"] == "running" else 1, -r["mtime"]))
         showdown.sort(key=lambda s: -s["mtime"])
-        return {"runs": runs, "showdown": showdown, "server_time": now, "runs_dir": str(self.runs_dir)}
+        tournaments.sort(key=lambda t: -t["mtime"])
+        return {
+            "runs": runs,
+            "showdown": showdown,
+            "tournaments": tournaments,
+            "server_time": now,
+            "runs_dir": str(self.runs_dir),
+        }
 
     def get_run(self, name: str) -> dict[str, Any] | None:
         if not name or name != Path(name).name or name.startswith("."):
@@ -269,7 +303,18 @@ class RunStore:
         m = self._load_metrics(run_dir)
         summary["series"] = m["series"]
         summary["tail_log"] = _tail_lines(run_dir / "train.log", 40)
+        tourney_path = run_dir / "tournament.json"
+        summary["tournament"] = _read_json(tourney_path) if tourney_path.is_file() else None
         return summary
+
+    def get_tournament(self, name: str) -> dict[str, Any] | None:
+        if not name or name != Path(name).name or name.startswith("."):
+            return None
+        path = self.runs_dir / name / "tournament.json"
+        if not path.is_file():
+            return None
+        data = _read_json(path)
+        return data if data else None
 
 
 def query_system() -> dict[str, Any]:
@@ -340,6 +385,13 @@ def make_handler(store: RunStore, html_bytes: bytes):
                 data = store.get_run(name)
                 if data is None:
                     self._send_json({"error": f"run {name!r} not found"}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_json(data)
+            elif path.startswith("/api/tournament/"):
+                name = unquote(path.removeprefix("/api/tournament/"))
+                data = store.get_tournament(name)
+                if data is None:
+                    self._send_json({"error": f"tournament {name!r} not found"}, HTTPStatus.NOT_FOUND)
                 else:
                     self._send_json(data)
             elif path == "/api/system":

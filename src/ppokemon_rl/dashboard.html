@@ -160,6 +160,18 @@
   }
   .empty { color: var(--muted); text-align: center; padding: 48px 16px; font-size: 13px; }
   .hidden { display: none !important; }
+
+  /* Tournament heatmap & kind pills */
+  .kind-pill {
+    display: inline-block; font-size: 10px; font-family: var(--mono); padding: 1px 6px;
+    border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
+  }
+  .kind-pill.exploiter { color: #ff7b72; border-color: rgba(248,81,73,0.45); background: rgba(248,81,73,0.12); }
+  .kind-pill.anchor { color: #d29922; border-color: rgba(210,153,34,0.45); background: rgba(210,153,34,0.12); }
+  .kind-pill.milestone, .kind-pill.live { color: var(--accent); border-color: rgba(88,166,255,0.45); background: rgba(88,166,255,0.12); }
+  .hm-table th.hm-col { font-size: 10.5px; text-align: center; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+  .hm-cell { text-align: center; font-weight: 600; font-size: 11px; padding: 6px 8px; }
+  .hm-diag { background: var(--surface-2); color: var(--muted); }
 </style>
 </head>
 <body>
@@ -196,6 +208,7 @@
       <div class="tabs">
         <button class="tab-btn active" data-tab="charts">Charts</button>
         <button class="tab-btn" data-tab="compare">Leaderboard &amp; Config Diff</button>
+        <button class="tab-btn" data-tab="tourney">Tournament &amp; Elo</button>
         <button class="tab-btn" data-tab="showdown">Showdown Bench</button>
         <button class="tab-btn" data-tab="logs">Live Log</button>
       </div>
@@ -216,6 +229,7 @@
           <select id="groupFilter">
             <option value="all">All</option>
             <option value="eval">Evaluation</option>
+            <option value="league">Exploiter &amp; League</option>
             <option value="ppo">PPO Core</option>
             <option value="aux">Aux Heads</option>
             <option value="perf">Throughput</option>
@@ -240,6 +254,23 @@
           <label class="ctrl-label"><input type="checkbox" id="diffOnly" checked /> Differences only</label>
         </div>
         <div class="table-wrap"><table id="diffTable"></table></div>
+      </div>
+
+      <div id="tab-tourney" class="hidden">
+        <div class="section-head">
+          <span class="section-title">Round-Robin Bradley-Terry Elo Tournament</span>
+          <select id="tourneySelect"></select>
+        </div>
+        <div id="tourneyMeta" style="color:var(--muted);font-family:var(--mono);font-size:11.5px;margin-bottom:10px"></div>
+        <div class="table-wrap"><table id="tourneyStandings"></table></div>
+        <div id="tourneyHistoryWrap" class="hidden">
+          <div class="section-head"><span class="section-title">Elo Progression Over Training</span></div>
+          <div class="chart-card" style="margin-bottom:16px">
+            <div class="canvas-wrap" style="height:240px"><canvas id="tourneyEloCanvas"></canvas></div>
+          </div>
+        </div>
+        <div class="section-head"><span class="section-title">Head-to-Head Win-Rate Matrix (Row vs Column)</span></div>
+        <div class="table-wrap"><table id="tourneyHeatmap" class="hm-table"></table></div>
       </div>
 
       <div id="tab-showdown" class="hidden">
@@ -270,14 +301,26 @@ const PALETTE = [
 
 const CHART_GROUPS = [
   {
-    id: "eval", title: "Evaluation Win Rates",
+    id: "eval", title: "Evaluation Win Rates & Elo",
     charts: [
+      { key: "elo", title: "Bradley-Terry Elo (random = 1000)", int: true },
       { key: "vs_heuristic", title: "vs Simple Heuristics", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_anchor", title: "vs Anchor Checkpoint", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_heuristic_random", title: "vs Heuristic (Random Teams)", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_maxbp", title: "vs Max Base Power", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_random", title: "vs Random", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_previous", title: "vs Previous Snapshot", pct: true, ref: 0.5, yRange: [0, 1] },
+    ]
+  },
+  {
+    id: "league", title: "Exploiter & League Dynamics",
+    charts: [
+      { key: "exploiter_level", title: "Exploiter Victim Curriculum Level", pct: true, yRange: [0, 1] },
+      { key: "exploiter_live_wr", title: "Exploiter Win Rate vs Live Main", pct: true, ref: 0.55, yRange: [0, 1] },
+      { key: "main_vs_exploiters", title: "Main Win Rate vs Archived Exploiters", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "exploiter_archived", title: "Exploiters Archived (Cumulative)", int: true },
+      { key: "league_hardest_win_rate", title: "Main Win Rate vs Hardest League Member", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "league_size", title: "Active League Size", int: true },
     ]
   },
   {
@@ -318,6 +361,9 @@ const CHART_GROUPS = [
 const state = {
   runs: [],
   showdown: [],
+  tournaments: [],
+  tourneyCache: new Map(), // name -> full tournament JSON
+  tourneyName: null,
   details: new Map(),      // name -> full run JSON
   selected: new Set(),
   colorOf: new Map(),
@@ -401,6 +447,8 @@ async function fetchAll() {
     const sysData = await sysRes.json();
     state.runs = runsData.runs || [];
     state.showdown = runsData.showdown || [];
+    state.tournaments = runsData.tournaments || [];
+    if (!state.tourneyName && state.tournaments.length) state.tourneyName = state.tournaments[0].name;
 
     // Assign stable colors in chronological/newest order
     for (const r of state.runs) colorFor(r.name);
@@ -419,13 +467,19 @@ async function fetchAll() {
       if (!state.logRun && state.runs.length) state.logRun = state.runs[0].name;
     }
 
-    // Fetch full series for selected runs + active log run
+    // Fetch full series for selected runs + active log run + active tournament
     const toFetch = new Set(state.selected);
     if (state.logRun && state.runs.some(r => r.name === state.logRun)) toFetch.add(state.logRun);
-    await Promise.all([...toFetch].map(async name => {
-      const r = await fetch(`/api/run/${encodeURIComponent(name)}`);
-      if (r.ok) state.details.set(name, await r.json());
-    }));
+    await Promise.all([
+      ...[...toFetch].map(async name => {
+        const r = await fetch(`/api/run/${encodeURIComponent(name)}`);
+        if (r.ok) state.details.set(name, await r.json());
+      }),
+      ...(state.tourneyName && state.tournaments.some(t => t.name === state.tourneyName) ? [(async () => {
+        const r = await fetch(`/api/tournament/${encodeURIComponent(state.tourneyName)}`);
+        if (r.ok) state.tourneyCache.set(state.tourneyName, await r.json());
+      })()] : []),
+    ]);
 
     renderGpu(sysData.gpu);
     renderSidebar();
@@ -478,12 +532,14 @@ function renderSidebar() {
       ? `mix ${Math.round(cfg.meta_frac * 100)}/${Math.round((1 - cfg.meta_frac) * 100)}`
       : (cfg.teams || "random");
     const mut = cfg.mutate_frac ? ` ${(cfg.mutate_frac * 100).toFixed(0)}%m` : "";
+    const archTag = cfg.arch === "transformer" ? `xf L${cfg.loops ?? 3}` : "mlp";
     const prog = r.target_updates ? Math.min(100, (r.update / r.target_updates) * 100) : 0;
     const stats = [];
+    if (lat.elo != null) stats.push(`elo ${Math.round(lat.elo)}`);
     if (lat.vs_heuristic != null) stats.push(`heur ${(lat.vs_heuristic*100).toFixed(1)}%`);
     if (lat.vs_anchor != null) stats.push(`anc ${(lat.vs_anchor*100).toFixed(1)}%`);
     if (lat.vs_heuristic_random != null) stats.push(`hrnd ${(lat.vs_heuristic_random*100).toFixed(1)}%`);
-    else if (lat.vs_maxbp != null) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);
+    else if (lat.vs_maxbp != null && stats.length < 3) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);
     if (lat.vs_random != null && stats.length < 3) stats.push(`rnd ${(lat.vs_random*100).toFixed(1)}%`);
     if (lat.explained_var != null && stats.length < 3) stats.push(`ev ${lat.explained_var.toFixed(2)}`);
     return `
@@ -495,6 +551,7 @@ function renderSidebar() {
         </div>
         <div class="run-meta">
           <span>${r.update}/${r.target_updates ?? "?"}</span>
+          <span>${esc(archTag)}</span>
           <span>${esc(teams)}${esc(mut)}</span>
           ${r.engine_commit ? `<span>${esc(r.engine_commit.slice(0,7))}</span>` : ""}
           ${r.eta_s != null ? `<span style="color:var(--green)">ETA ${fmtDuration(r.eta_s)}</span>` : ""}
@@ -523,11 +580,12 @@ function renderSidebar() {
 
 function renderCurrentTab() {
   document.getElementById("chartControls").classList.toggle("hidden", state.tab !== "charts");
-  ["charts", "compare", "showdown", "logs"].forEach(t => {
+  ["charts", "compare", "tourney", "showdown", "logs"].forEach(t => {
     document.getElementById(`tab-${t}`).classList.toggle("hidden", state.tab !== t);
   });
   if (state.tab === "charts") renderCharts();
   else if (state.tab === "compare") renderCompare();
+  else if (state.tab === "tourney") renderTourney();
   else if (state.tab === "showdown") renderShowdown();
   else if (state.tab === "logs") renderLogs();
 }
@@ -547,6 +605,13 @@ function renderKpis(runs) {
     { label: `Focus · ${focus.name}`, val: `${focus.update}/${focus.target_updates ?? "?"}`, sub: focus.eta_s != null ? `ETA ${fmtDuration(focus.eta_s)}` : `${focus.status} · ${fmtCompact(lat.cum_battles)} battles` },
     { label: "vs Heuristic", val: fmtNum(lat.vs_heuristic, { pct: true }), sub: `mbp ${fmtNum(lat.vs_maxbp, { pct: true })} · rnd ${fmtNum(lat.vs_random, { pct: true })}` },
   ];
+  if (lat.elo != null) {
+    kpis.push({
+      label: "Tournament Elo",
+      val: `${Math.round(lat.elo)}`,
+      sub: lat.elo_ci95 != null ? `±${Math.round(lat.elo_ci95)} (random = 1000)` : "random = 1000",
+    });
+  }
   if (lat.vs_anchor != null || lat.vs_heuristic_random != null) {
     kpis.push({
       label: lat.vs_anchor != null ? "vs Anchor" : "vs Heur (Rnd)",
@@ -796,9 +861,11 @@ function renderCompare() {
     { key: "name", label: "Run" },
     { key: "status", label: "Status" },
     { key: "update", label: "Progress" },
+    { key: "arch", label: "Arch" },
     { key: "teams", label: "Teams" },
     { key: "engine", label: "Engine" },
     { key: "battles", label: "Battles" },
+    { key: "elo", label: "Elo" },
     { key: "vs_random", label: "vs Random" },
     { key: "vs_maxbp", label: "vs MaxBP" },
     { key: "vs_heuristic", label: "vs Heuristic" },
@@ -815,6 +882,7 @@ function renderCompare() {
     if (k === "name") return r.name;
     if (k === "status") return r.status;
     if (k === "update") return r.update || 0;
+    if (k === "arch") return c.arch === "transformer" ? `xf-L${c.loops ?? 3}` : "mlp";
     if (k === "teams") return (c.teams || "random") + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}%)` : "");
     if (k === "engine") return (r.engine_commit || "").slice(0, 7);
     if (k === "battles") return l.cum_battles ?? -1;
@@ -839,13 +907,16 @@ function renderCompare() {
         ? `mix ${Math.round(c.meta_frac*100)}/${Math.round((1-c.meta_frac)*100)}`
         : (c.teams || "random");
       const teams = teamBase + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}% mut)` : "");
+      const arch = c.arch === "transformer" ? `xf L${c.loops ?? 3}` : "mlp";
       return `<tr>
         <td><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span>${r.name}</td>
         <td><span class="badge ${r.status}">${r.status}</span></td>
         <td>${r.update}/${r.target_updates ?? "?"}</td>
+        <td>${esc(arch)}</td>
         <td>${teams}</td>
         <td>${(r.engine_commit || "—").slice(0, 7)}</td>
         <td>${fmtCompact(l.cum_battles)}</td>
+        <td style="font-weight:600">${l.elo != null ? Math.round(l.elo) : "—"}</td>
         <td>${fmtNum(l.vs_random, { pct: true })}</td>
         <td>${fmtNum(l.vs_maxbp, { pct: true })}</td>
         <td>${fmtNum(l.vs_heuristic, { pct: true })}</td>
@@ -891,6 +962,120 @@ function renderCompare() {
   dt.innerHTML = `
     <thead><tr><th>Field</th>${sel.map(r => `<th><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span>${esc(r.name)}</th>`).join("")}</tr></thead>
     <tbody>${rowsHtml.length ? rowsHtml.join("") : `<tr><td colspan="${sel.length + 1}" style="color:var(--muted);text-align:center;padding:16px">All config fields match across selected runs.</td></tr>`}</tbody>`;
+}
+
+function hmBg(p) {
+  if (p == null) return "transparent";
+  const d = Math.max(-1, Math.min(1, (p - 0.5) * 2));
+  if (d >= 0) return `rgba(63, 185, 80, ${(0.12 + 0.55 * d).toFixed(2)})`;
+  return `rgba(248, 81, 73, ${(0.12 + 0.55 * (-d)).toFixed(2)})`;
+}
+
+function renderTourney() {
+  const sel = document.getElementById("tourneySelect");
+  const metaEl = document.getElementById("tourneyMeta");
+  const stEl = document.getElementById("tourneyStandings");
+  const hmEl = document.getElementById("tourneyHeatmap");
+  const histWrap = document.getElementById("tourneyHistoryWrap");
+
+  if (!state.tournaments.length) {
+    sel.innerHTML = `<option value="">No tournaments</option>`;
+    metaEl.textContent = "";
+    stEl.innerHTML = `<tbody><tr><td class="empty">No tournament.json found in runs/. Run <code>ppk-tourney</code> or train with <code>--tourney-every 250</code>.</td></tr></tbody>`;
+    hmEl.innerHTML = "";
+    histWrap.classList.add("hidden");
+    return;
+  }
+
+  if (!state.tourneyName || !state.tournaments.some(t => t.name === state.tourneyName)) {
+    state.tourneyName = state.tournaments[0].name;
+  }
+  sel.innerHTML = state.tournaments.map(t =>
+    `<option value="${esc(t.name)}" ${t.name === state.tourneyName ? "selected" : ""}>${esc(t.name)} (${t.n_participants} bots · ${esc(t.teams || "meta")}${t.top_elo != null ? ` · top ${Math.round(t.top_elo)}` : ""})</option>`
+  ).join("");
+
+  const data = state.tourneyCache.get(state.tourneyName);
+  if (!data) {
+    metaEl.textContent = "Loading tournament...";
+    stEl.innerHTML = "";
+    hmEl.innerHTML = "";
+    histWrap.classList.add("hidden");
+    return;
+  }
+
+  const standings = data.standings || [];
+  metaEl.textContent = `Teams: ${data.teams || "meta"} · Anchor: ${data.anchor || "random"} = ${data.anchor_elo ?? 1000} · Engine: ${(data.engine_commit || "—").slice(0, 7)} · ${standings.length} participants`;
+
+  stEl.innerHTML = `
+    <thead><tr><th>Rank</th><th>Participant</th><th>Kind</th><th>Arch</th><th>Bradley-Terry Elo</th><th>Win Rate</th><th>Games</th></tr></thead>
+    <tbody>${standings.map((s, idx) => `
+      <tr>
+        <td>${idx + 1}</td>
+        <td style="font-weight:600">${esc(s.name)}</td>
+        <td><span class="kind-pill ${esc(s.kind)}">${esc(s.kind)}</span></td>
+        <td>${esc(s.arch || "—")}</td>
+        <td style="font-weight:600">${s.elo != null ? s.elo.toFixed(1) : "—"} <span style="color:var(--muted);font-weight:400">± ${s.ci95 != null ? s.ci95.toFixed(1) : "0.0"}</span></td>
+        <td>${fmtNum(s.win_rate, { pct: true })}</td>
+        <td>${s.games ?? 0}</td>
+      </tr>
+    `).join("")}</tbody>`;
+
+  // Elo progression chart across tournament snapshots
+  const history = data.history || [];
+  if (history.length >= 2) {
+    histWrap.classList.remove("hidden");
+    const canvas = document.getElementById("tourneyEloCanvas");
+    const xs = history.map(h => h.update);
+    // Plot the latest milestone Elo trajectory + reference lines for anchors/baselines
+    const milestoneXs = [], milestoneYs = [];
+    for (const h of history) {
+      const mKey = `update_${String(h.update).padStart(4, "0")}`;
+      const val = h.ratings?.[mKey];
+      if (val != null) { milestoneXs.push(h.update); milestoneYs.push(val); }
+    }
+    const seriesList = [];
+    if (milestoneXs.length >= 2) {
+      seriesList.push({ name: "Main Agent (latest)", color: "#58a6ff", xs: milestoneXs, ys: milestoneYs, smoothYs: milestoneYs });
+    }
+    const refNames = standings.filter(s => s.kind === "anchor" || s.name === "simple_heuristics" || s.name === "max_base_power").slice(0, 4);
+    refNames.forEach((s, i) => {
+      const rxs = [], rys = [];
+      for (const h of history) {
+        if (h.ratings?.[s.name] != null) { rxs.push(h.update); rys.push(h.ratings[s.name]); }
+      }
+      if (rxs.length >= 2) {
+        seriesList.push({ name: s.name, color: PALETTE[(i + 1) % PALETTE.length], xs: rxs, ys: rys, smoothYs: rys });
+      }
+    });
+    if (seriesList.length) {
+      drawChart(canvas, { key: "tourney_elo", title: "Elo", int: true }, seriesList);
+    }
+  } else {
+    histWrap.classList.add("hidden");
+  }
+
+  // Pairwise N x N win-rate heatmap
+  const order = data.order || [];
+  const mat = data.matrix || [];
+  const gmat = data.games_matrix || [];
+  if (!order.length) {
+    hmEl.innerHTML = "";
+    return;
+  }
+  hmEl.innerHTML = `
+    <thead><tr><th>Row vs Col</th>${order.map(n => `<th class="hm-col" title="${esc(n)}">${esc(n)}</th>`).join("")}</tr></thead>
+    <tbody>${order.map((rowName, i) => `
+      <tr>
+        <td style="font-weight:600">${esc(rowName)}</td>
+        ${order.map((colName, j) => {
+          if (i === j) return `<td class="hm-cell hm-diag">—</td>`;
+          const p = mat[i]?.[j];
+          const g = gmat[i]?.[j] ?? 0;
+          if (p == null || g === 0) return `<td class="hm-cell" style="color:var(--muted)">·</td>`;
+          return `<td class="hm-cell" style="background:${hmBg(p)}" title="${esc(rowName)} vs ${esc(colName)}: ${(p*100).toFixed(1)}% over ${g} games">${(p*100).toFixed(0)}%</td>`;
+        }).join("")}
+      </tr>
+    `).join("")}</tbody>`;
 }
 
 function renderShowdown() {
@@ -979,6 +1164,14 @@ document.getElementById("logRunSelect").addEventListener("change", async e => {
   if (res.ok) state.details.set(state.logRun, await res.json());
   renderLogs();
 });
+document.getElementById("tourneySelect").addEventListener("change", async e => {
+  state.tourneyName = e.target.value;
+  if (state.tourneyName) {
+    const res = await fetch(`/api/tournament/${encodeURIComponent(state.tourneyName)}`);
+    if (res.ok) state.tourneyCache.set(state.tourneyName, await res.json());
+  }
+  renderTourney();
+});
 document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", async () => {
     state.tab = btn.dataset.tab;
@@ -986,6 +1179,10 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     if (state.tab === "logs" && state.logRun && !state.details.has(state.logRun)) {
       const res = await fetch(`/api/run/${encodeURIComponent(state.logRun)}`);
       if (res.ok) state.details.set(state.logRun, await res.json());
+    }
+    if (state.tab === "tourney" && state.tourneyName && !state.tourneyCache.has(state.tourneyName)) {
+      const res = await fetch(`/api/tournament/${encodeURIComponent(state.tourneyName)}`);
+      if (res.ok) state.tourneyCache.set(state.tourneyName, await res.json());
     }
     renderCurrentTab();
   });
@@ -997,7 +1194,10 @@ document.getElementById("btnAuto").addEventListener("click", () => {
   document.getElementById("liveText").textContent = state.autoRefresh ? "Live · 5s" : "Paused";
 });
 
-window.addEventListener("resize", () => { if (state.tab === "charts") renderCharts(); });
+window.addEventListener("resize", () => {
+  if (state.tab === "charts") renderCharts();
+  else if (state.tab === "tourney") renderTourney();
+});
 
 fetchAll();
 setInterval(() => { if (state.autoRefresh) fetchAll(); }, 5000);

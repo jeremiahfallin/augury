@@ -124,6 +124,44 @@ def test_http_endpoints_serve_strict_json_and_html(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as exc:
             opener.open(f"{base}/api/run/missing")
         assert exc.value.code == 404
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            opener.open(f"{base}/api/tournament/missing")
+        assert exc.value.code == 404
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_dashboard_serves_tournament_json(tmp_path):
+    _write_run(
+        tmp_path,
+        "xformer-exp",
+        updates=50,
+        rows=[{"update": 10, "decisions": 5000, "total_decisions": 5000, "battles": 100,
+               "collect_s": 1.0, "elapsed_s": 2.0, "elo": 1420.5, "elo_ci95": 32.1,
+               "exploiter_level": 0.75, "exploiter_live_wr": 0.52, "exploiter_archived": 1}],
+    )
+    (tmp_path / "xformer-exp" / "tournament.json").write_text(json.dumps({
+        "teams": "meta",
+        "anchor": "random",
+        "anchor_elo": 1000.0,
+        "standings": [
+            {"name": "update_0010", "kind": "milestone", "arch": "transformer", "elo": 1420.5, "ci95": 32.1, "games": 200, "win_rate": 0.78},
+            {"name": "random", "kind": "builtin", "arch": "builtin", "elo": 1000.0, "ci95": 0.0, "games": 200, "win_rate": 0.22},
+        ],
+        "order": ["update_0010", "random"],
+        "matrix": [[None, 0.78], [0.22, None]],
+        "games_matrix": [[0, 200], [200, 0]],
+        "history": [{"update": 10, "elapsed_s": 2.0, "ratings": {"update_0010": 1420.5, "random": 1000.0}}],
+    }))
+    store = RunStore(tmp_path)
+    listing = store.list_all()
+    assert len(listing["tournaments"]) == 1
+    assert listing["tournaments"][0]["top_elo"] == 1420.5
+    assert listing["runs"][0]["has_tournament"] is True
+    detail = store.get_run("xformer-exp")
+    assert detail["latest"]["elo"] == 1420.5
+    assert detail["latest"]["exploiter_level"] == 0.75
+    assert detail["tournament"]["standings"][0]["name"] == "update_0010"
+    assert store.get_tournament("xformer-exp")["teams"] == "meta"
+    assert store.get_tournament("../escape") is None

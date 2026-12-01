@@ -43,12 +43,14 @@ from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
                     masked_entropy, pad_choices, save_agent)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .engine import PROJECT_DIR, engine_commit
-from .evaluate import play_match
+from .evaluate import ALL_BASELINES, play_match
+from .exploiter import ExploiterManager
 from .features import check_engine
 from .league import League, Snapshot
 from .samples import SampleWriter
 from .structured import StructuredObs, check_structured_engine
 from .teams import build_species_overrides_list, build_team_pool
+from .tournament import Participant, TournamentLedger, discover_run_checkpoints, load_participant
 
 
 @dataclass
@@ -102,6 +104,15 @@ class Config:
     core_layers: int = AgentConfig.core_layers
     loops: int = AgentConfig.loops
     eval_loops: int = 0  # 0 = use --loops; >0 overrides recurrent depth during eval (test-time scaling)
+    exploiter_frac: float = 0.0  # share of training updates for Main Exploiter + Victim Curriculum (0 disables)
+    exploiter_league_share: float = 0.30  # share of M's league battles played against archived exploiters
+    exploiter_size: int = 20  # max archived exploiter snapshots kept in League
+    exploiter_init: str = "warm"  # "warm" (copy M each cycle) or "fresh" (random weights each cycle)
+    exploiter_archive_wr: float = 0.55  # archive & reset ME when win rate vs live M >= this
+    exploiter_archive_games: int = 100  # minimum battles vs live M before archiving on win rate
+    exploiter_max_updates: int = 100  # max exploiter updates per cycle before archiving & resetting
+    tourney_every: int = 0  # run incremental mirrored round-robin Elo tournament every N updates (0 disables)
+    tourney_battles: int = 150  # mirrored battles per pair in periodic tournaments
 
 
 def resolve_amp(device: str | torch.device, amp: bool) -> bool:
@@ -175,7 +186,14 @@ class Rollout:
         return adv, adv + np.asarray(self.value, dtype=np.float32)
 
 
-def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, dict]:
+def collect(
+    arena: Arena,
+    learner: PolicyPlayer,
+    cfg: Config,
+    *,
+    update_league_stats: bool = True,
+    on_finish=None,
+) -> tuple[Rollout, dict]:
     roll = Rollout()
     battles = turns = wins = losses = draws = limits = panics = 0
     for _ in range(cfg.rounds):
@@ -207,12 +225,15 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
                 roll.finish(f.battle, side, reward, f.last_obs[side],
                             f.turn if f.reason == "end" else None)
                 other = f.players[1 - side]
+                score = None if f.reason == "panic" else (reward + 1) / 2
                 if other is not learner:  # learner vs someone else: score it
                     wins += reward > 0
                     losses += reward < 0
                     draws += reward == 0
                 if isinstance(other, Snapshot):
-                    other.pool.finish(other, None if f.reason == "panic" else (reward + 1) / 2)
+                    other.pool.finish(other, score if update_league_stats else None)
+                if on_finish is not None:
+                    on_finish(other, score)
     if roll.open:  # battles still running: bootstrap from their current value
         keys = list(roll.open)
         last = [arena.observe(b, s) for b, s in keys]
@@ -309,7 +330,15 @@ def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league:
     def pairing(k: int):
         if league is None or rng.random() >= cfg.league_frac:
             return learner, learner
-        snap = league.sample(rng)
+        if (
+            cfg.exploiter_frac > 0
+            and cfg.exploiter_league_share > 0
+            and league.members_by_role("exploiter")
+            and rng.random() < cfg.exploiter_league_share
+        ):
+            snap = league.sample(rng, role="exploiter")
+        else:
+            snap = league.sample(rng, role="main")
         return (learner, snap) if k % 2 == 0 else (snap, learner)
 
     return pairing
@@ -349,6 +378,31 @@ def build_training_arena(
     overrides = build_species_overrides_list(cfg.envs, pool_species, cfg.mutate_frac, rng)
     arena = make_arena(cfg, learner, rng, league, samples=samples,
                        panic_log=panic_log, team_pool=train_pool, species_overrides=overrides)
+    arena._species_overrides = overrides  # reused by exploiter_arena when active
+    if prev_field is not None:
+        arena.field = prev_field
+    return arena
+
+
+def make_exploiter_arena(
+    cfg: Config, exploiter: ExploiterManager, league: League, live_main: PolicyPlayer,
+    rng: random.Random, team_pool, species_overrides, panic_log: Path | None = None, prev_field=None,
+) -> Arena:
+    """Build the Main Exploiter's `Arena` paired against `VictimCurriculum` opponents."""
+    arena = Arena(
+        cfg.envs,
+        exploiter.make_pairing(league, live_main, rng),
+        rng,
+        cfg.max_decisions,
+        samples=None,
+        panic_log=panic_log,
+        team_pool=team_pool,
+        species_overrides=species_overrides,
+        builtin_opponent=None,
+        learner=exploiter.player,
+        threads=cfg.threads,
+        fast_rng=cfg.fast_rng,
+    )
     if prev_field is not None:
         arena.field = prev_field
     return arena
@@ -395,6 +449,14 @@ def parse_args() -> Config:
         ap.error("--loops must be >= 1")
     if cfg.eval_loops < 0:
         ap.error("--eval-loops must be >= 0")
+    if not (0.0 <= cfg.exploiter_frac < 1.0):
+        ap.error("--exploiter-frac must be in [0, 1)")
+    if cfg.exploiter_frac > 0 and cfg.opponent != "league":
+        ap.error("--exploiter-frac > 0 requires --opponent league")
+    if cfg.exploiter_init not in ("warm", "fresh"):
+        ap.error("--exploiter-init must be 'warm' or 'fresh'")
+    if cfg.tourney_every < 0:
+        ap.error("--tourney-every must be >= 0")
     if not (0.0 <= cfg.mutate_frac <= 1.0):
         ap.error("--mutate-frac must be in [0, 1]")
     if not (0.0 <= cfg.meta_frac <= 1.0):
@@ -479,9 +541,12 @@ def main() -> None:
             f"optimizer={'yes' if info['optimizer'] else 'no'})")
 
     anchor_player = None
+    anchor_label = None
     if cfg.anchor:
         anchor_agent, anchor_meta = load_agent(cfg.anchor, cfg.device)
         anchor_player = PolicyPlayer(anchor_agent, cfg.device, amp=use_amp)
+        ap = Path(cfg.anchor)
+        anchor_label = f"anchor:{ap.parent.name if ap.name in ('latest.pt', 'best.pt') and ap.parent.name else ap.stem}"
         log(f"Anchor: {cfg.anchor} (run={anchor_meta.get('run', '?')}, update={anchor_meta.get('update', '?')})")
 
     eval_pool, _ = build_team_pool(
@@ -492,10 +557,30 @@ def main() -> None:
     learner = PolicyPlayer(agent, cfg.device, amp=use_amp)
     league = None
     if cfg.opponent == "league":
-        league = League(cfg.device, cfg.league_size, amp=use_amp)
-        league.add(agent, "update_0000")
+        league = League(cfg.device, cfg.league_size, amp=use_amp, exploiter_size=cfg.exploiter_size)
+        league.add(agent, "update_0000", role="main")
     samples = SampleWriter(run=cfg.run)
     arena = build_training_arena(cfg, learner, rng, league, samples, run_dir / "panics.jsonl")
+    exploiter = None
+    exploiter_arena = None
+    exp_budget = 0.0
+    if cfg.exploiter_frac > 0 and league is not None:
+        exploiter = ExploiterManager(
+            agent, cfg.device, lr=cfg.lr, amp=use_amp,
+            init_mode=cfg.exploiter_init,
+            archive_wr=cfg.exploiter_archive_wr,
+            archive_min_games=cfg.exploiter_archive_games,
+            max_cycle_updates=cfg.exploiter_max_updates,
+        )
+        exploiter_arena = make_exploiter_arena(
+            cfg, exploiter, league, learner, rng,
+            arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl", prev_field=arena.field,
+        )
+        log(f"Exploiter League enabled: frac={cfg.exploiter_frac:.0%}, league_share={cfg.exploiter_league_share:.0%}, "
+            f"init={cfg.exploiter_init}, archive_wr={cfg.exploiter_archive_wr:.0%}/{cfg.exploiter_archive_games}g, "
+            f"max_cycle_u={cfg.exploiter_max_updates}")
+
+    tourney_ledger = TournamentLedger(teams=eval_teams_name) if cfg.tourney_every > 0 else None
     can_refresh = cfg.refresh_every > 0 and (cfg.mutate_frac > 0 or cfg.teams == "mix")
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     total_decisions = 0
@@ -513,18 +598,55 @@ def main() -> None:
         total_decisions += len(roll)
         stats |= {"update": update, "lr": lr, "decisions": len(roll), "total_decisions": total_decisions,
                   "collect_s": t1 - t0, "train_s": t2 - t1, "elapsed_s": t2 - t_start}
+
+        if exploiter is not None and exploiter_arena is not None and league is not None:
+            t_exp = time.perf_counter()
+            exp_budget += cfg.exploiter_frac / (1.0 - cfg.exploiter_frac)
+            ran_exp = 0
+            while exp_budget >= 1.0:
+                exp_budget -= 1.0
+                for group in exploiter.opt.param_groups:
+                    group["lr"] = lr
+                exp_roll, _ = collect(
+                    exploiter_arena, exploiter.player, cfg,
+                    update_league_stats=False,
+                    on_finish=lambda other, sc: exploiter.curriculum.record(sc, is_live=(other is learner)),
+                )
+                ppo_update(exploiter.agent, exploiter.opt, exp_roll, cfg)
+                exploiter.cycle_updates += 1
+                exploiter.total_updates += 1
+                ran_exp += 1
+                exploiter.curriculum.maybe_adjust()
+                if reason := exploiter.should_archive():
+                    ainfo = exploiter.archive_and_reset(
+                        league, agent, run_dir, update, lr,
+                        engine_commit=commit, run_name=cfg.run, reason=reason,
+                    )
+                    log(f"  [exploiter] archived {ainfo['name']} ({reason}, "
+                        f"live_wr={ainfo['live_win_rate']:.1%} over {ainfo['live_games']}g, "
+                        f"cycle_u={ainfo['cycle_updates']}); reset -> cycle {exploiter.cycle}")
+            if ran_exp:
+                stats["exploiter_s"] = time.perf_counter() - t_exp
+            stats |= exploiter.metrics()
+            exps = league.members_by_role("exploiter")
+            if exps:
+                stats["main_vs_exploiters"] = float(np.mean([m.win_rate for m in exps]))
+
         if league is not None:
             if update % cfg.league_every == 0:
-                league.add(agent, f"update_{update:04d}")
+                league.add(agent, f"update_{update:04d}", role="main")
             hardest = min(league.members, key=lambda m: m.win_rate)
             stats |= {"league_size": len(league.members), "league_hardest": hardest.name,
                       "league_hardest_win_rate": hardest.win_rate}
 
         is_eval = update % cfg.eval_every == 0 or update == cfg.updates
+        is_save = update % cfg.save_every == 0 or update == cfg.updates
+        is_tourney = tourney_ledger is not None and (update % cfg.tourney_every == 0 or update == cfg.updates)
+        eval_loops = cfg.eval_loops or None
+
         if is_eval:
             t_eval = time.perf_counter()
             eval_rng = random.Random(f"{cfg.seed}-eval-{update}")
-            eval_loops = cfg.eval_loops or None
             player = PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops)
             # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
             eval_fast_rng = samples.folder is None
@@ -548,6 +670,57 @@ def main() -> None:
             stats["eval_s"] = time.perf_counter() - t_eval
             previous = copy.deepcopy(agent)
 
+        if is_save or is_eval or is_tourney:
+            extra = {"update": update, "engine_commit": commit, "run": cfg.run}
+            if is_save or is_tourney:
+                save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
+            save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **extra)
+
+        if is_tourney and tourney_ledger is not None:
+            t_tr = time.perf_counter()
+            tr_rng = random.Random(f"{cfg.seed}-tourney-{update}")
+            parts: list[Participant] = [
+                Participant(name=b, player=b, kind="builtin", arch="builtin") for b in ALL_BASELINES
+            ]
+            if anchor_player is not None and anchor_label is not None:
+                parts.append(Participant(
+                    name=anchor_label, player=anchor_player, kind="anchor",
+                    arch=getattr(anchor_player.agent.config, "arch", "mlp"),
+                ))
+            cur_name = f"update_{update:04d}"
+            seen = {p.name for p in parts}
+            for label, ckpt_path, kind in discover_run_checkpoints(run_dir, max_milestones=8, max_exploiters=6):
+                if label in seen or label.endswith(":latest"):
+                    continue
+                if label == cur_name:
+                    parts.append(Participant(
+                        name=cur_name,
+                        player=PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops),
+                        kind="milestone", arch=cfg.arch, meta={"update": update},
+                    ))
+                else:
+                    parts.append(load_participant(
+                        str(ckpt_path), cfg.device, amp=use_amp, loops=eval_loops, label=label, kind=kind
+                    ))
+                seen.add(label)
+            if cur_name not in seen:
+                parts.append(Participant(
+                    name=cur_name,
+                    player=PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops),
+                    kind="milestone", arch=cfg.arch, meta={"update": update},
+                ))
+            tr_res = tourney_ledger.run_missing(
+                parts, cfg.tourney_battles, tr_rng,
+                envs=cfg.envs, max_decisions=cfg.max_decisions,
+                team_pool=eval_pool, threads=cfg.threads or None,
+                update=update, elapsed_s=time.perf_counter() - t_start,
+            )
+            tourney_ledger.save(run_dir / "tournament.json")
+            if cur_name in tr_res["ratings"]:
+                stats["elo"] = tr_res["ratings"][cur_name]["elo"]
+                stats["elo_ci95"] = tr_res["ratings"][cur_name]["ci95"]
+            stats["tourney_s"] = time.perf_counter() - t_tr
+
         with open(run_dir / "metrics.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(stats) + "\n")
         line = (f"update {update:4d}  {len(roll):6,d} decisions ({len(roll) / (t1 - t0):6,.0f}/s)  "
@@ -560,6 +733,9 @@ def main() -> None:
         if league is not None:
             line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
                      f"{stats['league_hardest_win_rate']:.0%})")
+        if exploiter is not None:
+            line += (f"  exp c{exploiter.cycle}[L={exploiter.curriculum.level:.2f} "
+                     f"live={exploiter.curriculum.live_win_rate:.0%} arc={exploiter.archived}]")
         if "vs_random" in stats:
             line += (f"  | rnd {stats['vs_random']:.1%}  mbp {stats['vs_maxbp']:.1%}  "
                      f"heur {stats['vs_heuristic']:.1%}  prev {stats['vs_previous']:.1%}")
@@ -567,22 +743,25 @@ def main() -> None:
                 line += f"  anc {stats['vs_anchor']:.1%}"
             if "vs_heuristic_random" in stats:
                 line += f"  hrnd {stats['vs_heuristic_random']:.1%}"
+        if "elo" in stats:
+            line += f"  | Elo {stats['elo']:.0f}+/-{stats['elo_ci95']:.0f}"
         log(line)
-
-        is_save = update % cfg.save_every == 0 or update == cfg.updates
-        if is_save or is_eval:
-            extra = {"update": update, "engine_commit": commit, "run": cfg.run}
-            if is_save:
-                save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
-            save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **extra)
 
         if can_refresh and update % cfg.refresh_every == 0 and update < cfg.updates:
             t_ref = time.perf_counter()
             field = arena.field
             del arena
+            if exploiter_arena is not None:
+                del exploiter_arena
+                exploiter_arena = None
             arena = build_training_arena(
                 cfg, learner, rng, league, samples, run_dir / "panics.jsonl", prev_field=field
             )
+            if exploiter is not None and league is not None:
+                exploiter_arena = make_exploiter_arena(
+                    cfg, exploiter, league, learner, rng,
+                    arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl", prev_field=arena.field,
+                )
             log(f"Refreshed training team pool & mutations after update {update} ({time.perf_counter() - t_ref:.2f}s)")
     log(f"Done: {total_decisions:,} decisions in {time.perf_counter() - t_start:,.0f} s; checkpoints in {run_dir}")
 

@@ -33,8 +33,8 @@ class Snapshot:
 
     needs_obs = True
 
-    def __init__(self, pool: "League", agent: torch.nn.Module, name: str):
-        self.pool, self.agent, self.name = pool, agent, name
+    def __init__(self, pool: "League", agent: torch.nn.Module, name: str, role: str = "main"):
+        self.pool, self.agent, self.name, self.role = pool, agent, name, role
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
         self.wins = self.games = 0.0  # the learner's results against it, decayed (a draw is half a win)
         self.in_play = 0  # battles running against it
@@ -46,29 +46,39 @@ class Snapshot:
         return (self.wins + 0.5) / (self.games + 1)
 
     def __repr__(self) -> str:
-        return f"Snapshot({self.name}, learner wins {self.win_rate:.0%} of {self.games:.0f})"
+        return f"Snapshot({self.name}[{self.role}], learner wins {self.win_rate:.0%} of {self.games:.0f})"
 
 
 class League:
-    """Up to `size` snapshots. Past that, adding one drops the snapshot the learner beats
-    most, among those with no battle running (never the newest)."""
+    """Up to `size` main snapshots and `exploiter_size` exploiter snapshots. Past a role's cap,
+    adding one drops the snapshot of that role the learner beats most, among those with no battle
+    running (never the newest of that role)."""
 
-    def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0, amp: bool = False):
+    def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0,
+                 amp: bool = False, exploiter_size: int = 20):
         self.device, self.size, self.power = torch.device(device), size, power
+        self.exploiter_size = exploiter_size
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.needs_structured = False
         self.members: list[Snapshot] = []
 
-    def add(self, agent: torch.nn.Module, name: str) -> Snapshot:
+    def members_by_role(self, role: str) -> list[Snapshot]:
+        return [m for m in self.members if m.role == role]
+
+    def _cap_for(self, role: str) -> int:
+        return self.exploiter_size if role == "exploiter" else self.size
+
+    def add(self, agent: torch.nn.Module, name: str, role: str = "main") -> Snapshot:
         model = copy.deepcopy(agent).cpu().eval().requires_grad_(False)
-        snap = Snapshot(self, model, name)
+        snap = Snapshot(self, model, name, role=role)
         if not self.members:
             self.needs_structured = snap.needs_structured
         elif snap.needs_structured != self.needs_structured:
             raise ValueError("All League snapshots must use the same observation mode (flat vs structured)")
         self.members.append(snap)
-        while len(self.members) > self.size:
-            idle = [m for m in self.members[:-1] if m.in_play == 0]
+        cap = self._cap_for(role)
+        while len(same := self.members_by_role(role)) > cap:
+            idle = [m for m in same[:-1] if m.in_play == 0]
             if not idle:
                 break
             self.members.remove(max(idle, key=lambda m: m.win_rate))
@@ -85,19 +95,24 @@ class League:
         for row, m in enumerate(self.members):
             m.row = row
 
-    def weights(self) -> np.ndarray:
-        w = np.array([(1 - m.win_rate) ** self.power for m in self.members])
+    def weights(self, pool: list[Snapshot] | None = None) -> np.ndarray:
+        ms = self.members if pool is None else pool
+        w = np.array([(1 - m.win_rate) ** self.power for m in ms])
         return w / w.sum()
 
-    def sample(self, rng: random.Random) -> Snapshot:
-        """A snapshot for a new battle, by PFSP weight."""
-        snap = rng.choices(self.members, weights=self.weights())[0]
+    def sample(self, rng: random.Random, role: str | None = None) -> Snapshot:
+        """A snapshot for a new battle, by PFSP weight (optionally restricted to `role`, falling
+        back to all members if `role` has no snapshots yet)."""
+        pool = self.members_by_role(role) if role is not None else self.members
+        if not pool:
+            pool = self.members
+        snap = rng.choices(pool, weights=self.weights(pool))[0]
         snap.in_play += 1
         return snap
 
     def finish(self, snap: Snapshot, learner_score: float | None) -> None:
         """A battle against `snap` ended with the learner scoring 1, 0.5 or 0 (None: don't
-        count it, e.g. an engine panic)."""
+        count it, e.g. an engine panic or an exploiter curriculum battle)."""
         snap.in_play = max(0, snap.in_play - 1)
         if learner_score is not None:
             snap.wins = DECAY * snap.wins + learner_score
@@ -105,13 +120,15 @@ class League:
 
     def reset_in_play(self) -> None:
         """Clear `in_play` counters before replacing an Arena (e.g. on periodic mutation refresh),
-        and trim any overflow snapshots back down to `self.size`."""
+        and trim any overflow snapshots per role back down to their caps."""
         for m in self.members:
             m.in_play = 0
         trimmed = False
-        while len(self.members) > self.size:
-            self.members.remove(max(self.members[:-1], key=lambda m: m.win_rate))
-            trimmed = True
+        for role in ("main", "exploiter"):
+            cap = self._cap_for(role)
+            while len(same := self.members_by_role(role)) > cap:
+                self.members.remove(max(same[:-1], key=lambda m: m.win_rate))
+                trimmed = True
         if trimmed:
             self._restack()
 
