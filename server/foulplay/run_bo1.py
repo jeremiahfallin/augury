@@ -161,28 +161,23 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
         battle.battle_type = constants.STANDARD_BATTLE
         battle.previous_battle_data = all_battle_data
 
+        # Accept optional Open Team Sheets on Bo1 Reg M-C so Showdown emits |showteam| for both sides.
+        await ps_websocket_client.send_message(battle.battle_tag, ["/acceptopenteamsheets"])
+
         frames = [msg]
-        while constants.START_TEAM_PREVIEW not in msg:
+        prefix = f"|showteam|{battle.opponent.name}|"
+        saw_tp = constants.START_TEAM_PREVIEW in msg
+        showteam_line = next((l for l in msg.split("\n") if l.startswith(prefix)), None)
+        while not (saw_tp and showteam_line is not None):
             msg = await ps_websocket_client.receive_message()
             frames.append(msg)
+            if constants.START_TEAM_PREVIEW in msg:
+                saw_tp = True
+            if showteam_line is None:
+                showteam_line = next((l for l in msg.split("\n") if l.startswith(prefix)), None)
 
         all_lines = "\n".join(frames).split("\n")
-        prefix = f"|showteam|{battle.opponent.name}|"
-        showteam_lines = [line for line in all_lines if line.startswith(prefix)]
-        if not showteam_lines:
-            # Wait briefly in case |showteam| arrives in the next frame right after |teampreview|.
-            for _ in range(5):
-                extra = await ps_websocket_client.receive_message()
-                for line in extra.split("\n"):
-                    if line.startswith(prefix):
-                        showteam_lines.append(line)
-                if showteam_lines:
-                    break
-        if not showteam_lines:
-            raise RuntimeError(
-                f"No {prefix} line received (ensure challenge uses Force Open Team Sheets)"
-            )
-        battle.opponent.from_packed_string(showteam_lines[0][len(prefix):])
+        battle.opponent.from_packed_string(showteam_line[len(prefix):])
 
         # Check if |request|{...} already arrived in our buffered startup frames before waiting.
         req_json = None
@@ -214,11 +209,12 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
     run_battle.start_standard_battle = _start_standard_battle
 
     # 4. Graceful Smogon stats fallback when a format isn't hosted on smogon.com/stats yet.
+    # SmogonSets is a singleton instance, so orig_get_json is already a bound method.
     orig_get_json = SmogonSets._get_smogon_stats_json
 
-    def _safe_smogon_json(self, smogon_stats_url):
+    def _safe_smogon_json(smogon_stats_url):
         try:
-            return orig_get_json(self, smogon_stats_url)
+            return orig_get_json(smogon_stats_url)
         except Exception as e:
             logger.warning("Smogon stats unavailable for %s (%s); using bundled Champions sets/defaults",
                            smogon_stats_url, e)
@@ -293,7 +289,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 ws,
                 FoulPlayConfig.pokemon_format,
                 "__bo1_no_room__",
-                idx == 1,
+                True,
                 [],
                 deepcopy(team_dict),
             )

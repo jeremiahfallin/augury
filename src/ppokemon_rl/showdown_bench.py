@@ -310,7 +310,7 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
-              "log_level": log_level}
+              "accept_open_team_sheet": True, "log_level": log_level}
     ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     them = without_default(OPPONENTS[opponent])(
@@ -330,7 +330,7 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
-              "log_level": log_level}
+              "accept_open_team_sheet": True, "log_level": log_level}
     ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))
