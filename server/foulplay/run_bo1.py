@@ -98,20 +98,34 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
 
         PSWebsocketClient.login = _local_login
 
-    # 2. Track |updatechallenges| across all receive_message calls so challenges arriving during
-    # leave_battle() are never dropped, and accept either queued or newly arriving challenges.
+    # 2. Track incoming challenges across all receive_message calls (both |pm|.../challenge and
+    # |updatechallenges|) so challenges sent while a previous battle is running are never dropped.
     orig_recv = PSWebsocketClient.receive_message
 
     async def _tracking_recv(self: PSWebsocketClient):
         msg = await orig_recv(self)
+        pending = getattr(self, "_pending_challenges", None)
+        if pending is None:
+            pending = self._pending_challenges = {}
+        want_user = _norm(self.username)
         for line in msg.split("\n"):
             parts = line.split("|")
             if len(parts) >= 3 and parts[1] == "updatechallenges":
                 try:
                     data = json.loads(parts[2])
-                    self._pending_challenges = dict(data.get("challengesFrom") or {})
+                    pending.clear()
+                    pending.update(data.get("challengesFrom") or {})
                 except Exception:
                     pass
+            elif len(parts) >= 5 and parts[1] == "pm" and _norm(parts[3]) == want_user:
+                sender = parts[2].strip()
+                body = parts[4].strip()
+                if body.startswith("/challenge"):
+                    fmt = parts[5].strip() if len(parts) >= 6 else ""
+                    if fmt:
+                        pending[sender] = fmt
+                    else:
+                        pending.pop(sender, None)
         return msg
 
     PSWebsocketClient.receive_message = _tracking_recv
