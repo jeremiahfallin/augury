@@ -22,6 +22,7 @@ from torch.func import functional_call, stack_module_state
 
 from .agent import Agent, choice_logits, pad_flat_choices
 from .features import OBS_LEN
+from .structured import StructuredObs
 
 DECAY = 0.98  # per later result, so a win rate reflects about the last 50 battles against that snapshot
 
@@ -32,8 +33,9 @@ class Snapshot:
 
     needs_obs = True
 
-    def __init__(self, pool: "League", agent: Agent, name: str):
+    def __init__(self, pool: "League", agent: torch.nn.Module, name: str):
         self.pool, self.agent, self.name = pool, agent, name
+        self.needs_structured = bool(getattr(agent, "needs_structured", False))
         self.wins = self.games = 0.0  # the learner's results against it, decayed (a draw is half a win)
         self.in_play = 0  # battles running against it
         self.row = -1  # its row in the league's stacked weights
@@ -54,14 +56,21 @@ class League:
     def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0, amp: bool = False):
         self.device, self.size, self.power = torch.device(device), size, power
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        self.needs_structured = False
         self.members: list[Snapshot] = []
 
-    def add(self, agent: Agent, name: str) -> Snapshot:
+    def add(self, agent: torch.nn.Module, name: str) -> Snapshot:
         model = copy.deepcopy(agent).cpu().eval().requires_grad_(False)
         snap = Snapshot(self, model, name)
+        if not self.members:
+            self.needs_structured = snap.needs_structured
+        elif snap.needs_structured != self.needs_structured:
+            raise ValueError("All League snapshots must use the same observation mode (flat vs structured)")
         self.members.append(snap)
-        idle = [m for m in self.members[:-1] if m.in_play == 0]
-        if len(self.members) > self.size and idle:
+        while len(self.members) > self.size:
+            idle = [m for m in self.members[:-1] if m.in_play == 0]
+            if not idle:
+                break
             self.members.remove(max(idle, key=lambda m: m.win_rate))
         self._restack()
         return snap
@@ -95,17 +104,32 @@ class League:
             snap.games = DECAY * snap.games + 1
 
     def reset_in_play(self) -> None:
-        """Clear `in_play` counters before replacing an Arena (e.g. on periodic mutation refresh)."""
+        """Clear `in_play` counters before replacing an Arena (e.g. on periodic mutation refresh),
+        and trim any overflow snapshots back down to `self.size`."""
         for m in self.members:
             m.in_play = 0
+        trimmed = False
+        while len(self.members) > self.size:
+            self.members.remove(max(self.members[:-1], key=lambda m: m.win_rate))
+            trimmed = True
+        if trimmed:
+            self._restack()
 
     @torch.no_grad()
-    def forward(self, rows: list[int], obs: torch.Tensor
+    def forward(self, rows: list[int], obs: torch.Tensor | StructuredObs
                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Member `rows[i]`'s network on `obs[i]` ([S, B, OBS_LEN]) →
+        """Member `rows[i]`'s network on `obs[i]` (`[S, B, OBS_LEN]` or `StructuredObs(S, B)`) →
         (logits [S, B, N], value [S, B], pair_gate [S, B, D])."""
         index = torch.tensor(rows, device=self.device)
         params = {k: v.index_select(0, index) for k, v in self._params.items()}
+
+        if isinstance(obs, StructuredObs):
+            def one_struct(p: dict, f, mi, mf, hi, ex):
+                return functional_call(self._base, (p, self._buffers), ((f, mi, mf, hi, ex),))
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+                logits, value, pair = torch.vmap(one_struct)(params, *obs.as_tuple())
+            return logits.float(), value.float(), pair.float()
 
         def one(p: dict, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             return functional_call(self._base, (p, self._buffers), (x,))
@@ -115,18 +139,29 @@ class League:
         return logits.float(), value.float(), pair.float()
 
     @torch.no_grad()
-    def act_vec(self, obs_all: np.ndarray, flat_comps: np.ndarray, offsets: np.ndarray,
+    def act_vec(self, obs_all: np.ndarray | StructuredObs, flat_comps: np.ndarray, offsets: np.ndarray,
                 asked: dict[Snapshot, np.ndarray]) -> dict[Snapshot, np.ndarray]:
         """Each snapshot's sampled choice index per slot in `asked[snap]`, all in one forward."""
         snaps = list(asked)
         slot_lists = [asked[s] for s in snaps]
         counts = [len(sl) for sl in slot_lists]
         max_c = max(counts)
-        obs = np.zeros((len(snaps), max_c, OBS_LEN), dtype=np.float32)
-        for i, sl in enumerate(slot_lists):
-            obs[i, :counts[i]] = obs_all[sl]
         rows = [s.row for s in snaps]
-        logits, _, pair = self.forward(rows, torch.from_numpy(obs).to(self.device))
+        if isinstance(obs_all, StructuredObs):
+            obs_s = StructuredObs.zeros((len(snaps), max_c))
+            for i, sl in enumerate(slot_lists):
+                c = counts[i]
+                obs_s.field[i, :c] = obs_all.field[sl]
+                obs_s.mon_ids[i, :c] = obs_all.mon_ids[sl]
+                obs_s.mon_feats[i, :c] = obs_all.mon_feats[sl]
+                obs_s.history[i, :c] = obs_all.history[sl]
+                obs_s.extra[i, :c] = obs_all.extra[sl]
+            logits, _, pair = self.forward(rows, obs_s.to(self.device))
+        else:
+            obs = np.zeros((len(snaps), max_c, OBS_LEN), dtype=np.float32)
+            for i, sl in enumerate(slot_lists):
+                obs[i, :counts[i]] = obs_all[sl]
+            logits, _, pair = self.forward(rows, torch.from_numpy(obs).to(self.device))
         valid = torch.arange(max_c, device=self.device) < torch.tensor(counts, device=self.device)[:, None]
         all_slots = np.concatenate(slot_lists)
         comps, n = pad_flat_choices(flat_comps, offsets, all_slots)

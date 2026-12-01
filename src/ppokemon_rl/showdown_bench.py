@@ -41,6 +41,7 @@ from .arena import PolicyPlayer
 from .engine import engine_commit, random_seed
 from .features import check_engine
 from .showdown import Mirror, MirrorError, canonical_request, pack_team, parse_mirror_line, validator_refuses
+from .structured import check_structured_engine, observe_env_structured
 from .teams import build_team_pool
 
 FORMAT = "gen9championsvgc2026regmc"
@@ -247,15 +248,18 @@ def without_default(base: type[Player]) -> type[Player]:
     return NoDefault
 
 
-def policy_decider(checkpoint: str, device: str, greedy: bool) -> tuple[Decide, dict]:
+def policy_decider(checkpoint: str, device: str, greedy: bool, loops: int | None = None) -> tuple[Decide, dict]:
     check_engine()
     agent, info = load_agent(checkpoint, device)
-    player = PolicyPlayer(agent, device, greedy)
+    if getattr(agent, "needs_structured", False):
+        check_structured_engine()
+    player = PolicyPlayer(agent, device, greedy, amp=True, loops=loops)
 
     def decide(env: ppk_py.Env, side: int, choices: list[str]) -> str:
         obs = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
         comps = encode_env_actions(env, side, obs)
-        idx, _, _ = player.act_single(obs, comps)
+        model_obs = observe_env_structured(env, side, obs) if player.needs_structured else obs
+        idx, _, _ = player.act_single(model_obs, comps)
         return choices[idx]
 
     return decide, info
@@ -363,6 +367,7 @@ def main() -> None:
     ap.add_argument("--stall-seconds", type=float, default=180.0, help="abort if no battle finishes in this many seconds")
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
+    ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = default)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", help="results folder (default runs/showdown-<checkpoint run>-<opponent>-<time>)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -378,7 +383,7 @@ def main() -> None:
     if args.checkpoint == "random":
         decide, info, name = random_decider(rng), {}, "random"
     else:
-        decide, info = policy_decider(args.checkpoint, args.device, args.greedy)
+        decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None)
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)

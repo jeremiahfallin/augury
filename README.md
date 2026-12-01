@@ -57,9 +57,17 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `actions.py`: converts the engine's R06 `int16` legal action rows (`legal_actions`,
   `VecEnv.legal_actions_into` / `step_round`) directly into 4 indices per choice into 119
   component slots in one vectorized numpy pass (zero choice-string parsing).
-- `agent.py`: per-Pokémon-row shared MLPs + global MLP + trunk, policy logits, value head,
-  state-conditioned pairwise action interaction (`--pair-dim 32`, Direction 4: coordinates
-  active slots 1 & 2 and team-preview picks), and auxiliary heads.
+- `agent.py`: legacy flat-MLP policy (`--arch mlp`): per-Pokémon-row shared MLPs + global MLP
+  + trunk, policy logits, value head, state-conditioned pairwise action interaction
+  (`--pair-dim 32`, Direction 4: coordinates active slots 1 & 2 and team-preview picks), and
+  auxiliary heads.
+- `structured.py`, `transformer.py`: **Looped Entity Transformer** (`--arch transformer`, ~3.7M
+  params): consumes the engine's R17 structured observations (`observe_structured_into`: field +
+  12 Pokémon + 16-event public history ring) grounded by static `dex_tables()` physics, runs a
+  weight-tied Pre-RMSNorm + QK-Norm + SwiGLU recurrent core (`--prelude-layers 1 --core-layers 2
+  --loops 3`, 7 effective layers) with input injection & test-time loop scaling (`--eval-loops`
+  / `--loops`), and scores actions with entity-conditioned permutation-equivariant heads. Fully
+  interoperable with legacy MLP checkpoints in `Arena`, `--anchor`, and `ppk-eval`.
 - `arena.py`: `VecEnv`-backed parallel battle runner using pre-bound zero-copy buffers (`bind` +
   `step_bound`), R15 fused `same_step` autoresets, R13 per-slot panic isolation, R12 fast PRNG,
   and R16 built-in Rust baseline opponents (`random`, `max_base_power`, `simple_heuristics`).

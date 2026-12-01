@@ -34,6 +34,14 @@ class AgentConfig:
     hidden: int = 512
     pair_dim: int = 32  # state-conditioned pairwise action interaction width (0 disables)
     aux: dict[str, int] = field(default_factory=dict)  # auxiliary heads: name → output width
+    arch: str = "mlp"  # "mlp" (flat v2 obs) or "transformer" (LoopedEntityTransformer on R17 obs)
+    d_model: int = 256
+    n_heads: int = 8
+    prelude_layers: int = 1
+    core_layers: int = 2
+    loops: int = 3  # recurrent-depth iterations over `core_layers` (1 = non-looped)
+    max_loops: int = 8  # step embedding capacity for test-time loop scaling
+    ffn_mult: float = 2.667
 
 
 def _mlp(*dims: int) -> nn.Sequential:
@@ -44,6 +52,8 @@ def _mlp(*dims: int) -> nn.Sequential:
 
 
 class Agent(nn.Module):
+    needs_structured = False
+
     def __init__(self, config: AgentConfig | None = None):
         super().__init__()
         self.config = config or AgentConfig()
@@ -156,19 +166,32 @@ def masked_entropy(logp: torch.Tensor) -> torch.Tensor:
     return -(safe.exp() * safe * legal).sum(-1)
 
 
-def save_agent(path: Path, agent: Agent, **extra) -> None:
+def make_agent(config: AgentConfig | None = None) -> nn.Module:
+    """Instantiate either the flat-obs MLP `Agent` or `LoopedEntityTransformer` from `config.arch`."""
+    cfg = config or AgentConfig()
+    if cfg.arch == "mlp":
+        return Agent(cfg)
+    if cfg.arch == "transformer":
+        from .transformer import LoopedEntityTransformer
+
+        return LoopedEntityTransformer(cfg)
+    raise ValueError(f"unknown arch {cfg.arch!r}; expected 'mlp' or 'transformer'")
+
+
+def save_agent(path: Path, agent: nn.Module, **extra) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     torch.save({"agent_config": asdict(agent.config), "model": agent.state_dict(), **extra}, tmp)
     tmp.replace(path)
 
 
-def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[Agent, dict]:
-    """A saved agent, in eval mode, and the checkpoint's other entries."""
+def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn.Module, dict]:
+    """A saved agent (MLP or LoopedEntityTransformer), in eval mode, and the checkpoint's other entries."""
     ckpt = torch.load(path, map_location=device, weights_only=False)
     cfg = dict(ckpt.pop("agent_config"))
     cfg.setdefault("pair_dim", 0)  # pre-Direction-4 checkpoints had no pairwise head
-    agent = Agent(AgentConfig(**cfg)).to(device)
+    cfg.setdefault("arch", "mlp")  # pre-R17 checkpoints were flat-obs MLPs
+    agent = make_agent(AgentConfig(**cfg)).to(device)
     agent.load_state_dict(ckpt.pop("model"))
     agent.eval()
     return agent, ckpt

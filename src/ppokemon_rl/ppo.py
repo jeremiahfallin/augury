@@ -39,13 +39,15 @@ import numpy as np
 import torch
 
 from . import auxiliary
-from .agent import Agent, AgentConfig, choice_logits, load_agent, masked_entropy, pad_choices, save_agent
+from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
+                    masked_entropy, pad_choices, save_agent)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import play_match
 from .features import check_engine
 from .league import League, Snapshot
 from .samples import SampleWriter
+from .structured import StructuredObs, check_structured_engine
 from .teams import build_species_overrides_list, build_team_pool
 
 
@@ -93,6 +95,13 @@ class Config:
     pokemon_dim: int = AgentConfig.pokemon_dim
     hidden: int = AgentConfig.hidden
     pair_dim: int = AgentConfig.pair_dim
+    arch: str = AgentConfig.arch  # "mlp" or "transformer" (LoopedEntityTransformer on R17 obs)
+    d_model: int = AgentConfig.d_model
+    n_heads: int = AgentConfig.n_heads
+    prelude_layers: int = AgentConfig.prelude_layers
+    core_layers: int = AgentConfig.core_layers
+    loops: int = AgentConfig.loops
+    eval_loops: int = 0  # 0 = use --loops; >0 overrides recurrent depth during eval (test-time scaling)
 
 
 def resolve_amp(device: str | torch.device, amp: bool) -> bool:
@@ -105,6 +114,7 @@ class Rollout:
 
     def __init__(self) -> None:
         self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
+        self.struct: list[StructuredObs] = []
         self.reward, self.done, self.next, self.bootstrap = [], [], [], []
         self.open: dict[tuple[int, int], int] = {}  # (battle, side) → its latest decision
         # For the auxiliary targets (auxiliary.targets): the opponent's encoded choices and pick
@@ -118,9 +128,12 @@ class Rollout:
     def __len__(self) -> int:
         return len(self.obs)
 
-    def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None) -> None:
+    def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None,
+            struct: StructuredObs | None = None) -> None:
         t = len(self.obs)
         self.obs.append(obs)
+        if struct is not None:
+            self.struct.append(struct)
         self.comps.append(comps)
         self.action.append(action)
         self.logp.append(logp)
@@ -174,13 +187,14 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
                 for slot, c, k in zip(rd.slots, rd.comps, rd.actions)
             }
             rd = acted[learner]
-            for slot, o, c, a, logp, value in zip(
+            for i, (slot, o, c, a, logp, value) in enumerate(zip(
                 rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
-            ):
+            )):
                 s_int = int(slot)
                 battle, side = s_int >> 1, s_int & 1
+                s_row = rd.struct.row(i) if rd.struct is not None else None
                 roll.add(battle, side, o, c, int(a), float(logp), float(value),
-                         opp=chosen.get(s_int ^ 1))
+                         opp=chosen.get(s_int ^ 1), struct=s_row)
         for f in finished:
             battles += 1
             turns += f.turn if f.reason != "panic" else 0
@@ -202,7 +216,10 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
     if roll.open:  # battles still running: bootstrap from their current value
         keys = list(roll.open)
         last = [arena.observe(b, s) for b, s in keys]
-        values = learner.values(np.stack(last))
+        if learner.needs_structured:
+            values = learner.values(arena.observe_structured(keys))
+        else:
+            values = learner.values(np.stack(last))
         for key, o, v in zip(keys, last, values):
             t = roll.open[key]
             roll.bootstrap[t], roll.last_obs[t] = float(v), o
@@ -215,12 +232,15 @@ def collect(arena: Arena, learner: PolicyPlayer, cfg: Config) -> tuple[Rollout, 
     return roll, stats
 
 
-def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Config) -> dict:
+def ppo_update(agent: torch.nn.Module, opt: torch.optim.Optimizer, roll: Rollout, cfg: Config) -> dict:
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
     adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda)
     comps_np, n_np = pad_choices(roll.comps)
-    obs = torch.from_numpy(np.stack(roll.obs)).to(dev)
+    if roll.struct:
+        obs_dev: torch.Tensor | StructuredObs = StructuredObs.stack(roll.struct).to(dev)
+    else:
+        obs_dev = torch.from_numpy(np.stack(roll.obs)).to(dev)
     comps, n_legal = torch.from_numpy(comps_np).to(dev), torch.from_numpy(n_np).to(dev)
     action = torch.tensor(roll.action, device=dev)
     old_logp = torch.tensor(roll.logp, device=dev)
@@ -236,11 +256,12 @@ def ppo_update(agent: Agent, opt: torch.optim.Optimizer, roll: Rollout, cfg: Con
         kls = []
         for mb in torch.randperm(n, device=dev).tensor_split(chunks):
             width = int(n_legal[mb].max())
+            obs_mb = obs_dev.index(mb) if isinstance(obs_dev, StructuredObs) else obs_dev[mb]
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is None:
-                    logits, value, pair = agent(obs[mb])
+                    logits, value, pair = agent(obs_mb)
                 else:
-                    logits, value, pair, aux_out = agent(obs[mb], aux=True)
+                    logits, value, pair, aux_out = agent(obs_mb, aux=True)
             logits, value, pair = logits.float(), value.float(), pair.float()
             if targets is not None:
                 aux_out = {k: v.float() for k, v in aux_out.items()}
@@ -333,16 +354,18 @@ def build_training_arena(
     return arena
 
 
-def load_resume(path: str | Path, agent: Agent, opt: torch.optim.Optimizer, device: str | torch.device) -> dict:
+def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optimizer, device: str | torch.device) -> dict:
     """Load model weights (and optimizer state if present) from a checkpoint into `agent` and `opt`."""
     ckpt = torch.load(path, map_location=device, weights_only=False)
     ckpt_cfg = ckpt.get("agent_config")
     if ckpt_cfg is not None:
         ckpt_cfg = dict(ckpt_cfg)
         ckpt_cfg.setdefault("pair_dim", 0)
-        if ckpt_cfg != dataclasses.asdict(agent.config):
+        ckpt_cfg.setdefault("arch", "mlp")
+        normalized = dataclasses.asdict(AgentConfig(**ckpt_cfg))
+        if normalized != dataclasses.asdict(agent.config):
             raise SystemExit(
-                f"--resume checkpoint config {ckpt_cfg} does not match current agent config "
+                f"--resume checkpoint config {normalized} does not match current agent config "
                 f"{dataclasses.asdict(agent.config)}"
             )
     agent.load_state_dict(ckpt["model"])
@@ -366,6 +389,12 @@ def parse_args() -> Config:
     valid_opps = ("self", "league", "random", "maxbp", "max_base_power", "heuristic", "simple_heuristics")
     if cfg.opponent not in valid_opps:
         ap.error(f"--opponent must be one of {', '.join(valid_opps)}")
+    if cfg.arch not in ("mlp", "transformer"):
+        ap.error("--arch must be 'mlp' or 'transformer'")
+    if cfg.loops < 1:
+        ap.error("--loops must be >= 1")
+    if cfg.eval_loops < 0:
+        ap.error("--eval-loops must be >= 0")
     if not (0.0 <= cfg.mutate_frac <= 1.0):
         ap.error("--mutate-frac must be in [0, 1]")
     if not (0.0 <= cfg.meta_frac <= 1.0):
@@ -389,6 +418,8 @@ def parse_args() -> Config:
 def main() -> None:
     cfg = parse_args()
     check_engine()
+    if cfg.arch == "transformer":
+        check_structured_engine()
     run_dir = PROJECT_DIR / "runs" / cfg.run
     if run_dir.exists():
         raise SystemExit(f"{run_dir} exists; pick another --run")
@@ -410,7 +441,7 @@ def main() -> None:
         team_desc += f"meta {cfg.meta_frac:.0%}, "
     team_desc += f"mutate {cfg.mutate_frac:.0%}, pool {cfg.pool_size}, refresh {cfg.refresh_every})"
     log(f"Run {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'}), "
-        f"teams {team_desc}, eval_teams {eval_teams_name}, opponent {cfg.opponent}")
+        f"arch {cfg.arch}, teams {team_desc}, eval_teams {eval_teams_name}, opponent {cfg.opponent}")
     (run_dir / "config.json").write_text(json.dumps({
         "config": dataclasses.asdict(cfg), "engine_commit": commit, "torch": torch.__version__,
         "amp_active": use_amp, "eval_teams_resolved": eval_teams_name,
@@ -418,12 +449,29 @@ def main() -> None:
 
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
-    agent = Agent(AgentConfig(
-        cfg.emb_dim, cfg.pokemon_dim, cfg.hidden, cfg.pair_dim, auxiliary.parse_heads(cfg.aux)
+    agent = make_agent(AgentConfig(
+        emb_dim=cfg.emb_dim,
+        pokemon_dim=cfg.pokemon_dim,
+        hidden=cfg.hidden,
+        pair_dim=cfg.pair_dim,
+        aux=auxiliary.parse_heads(cfg.aux),
+        arch=cfg.arch,
+        d_model=cfg.d_model,
+        n_heads=cfg.n_heads,
+        prelude_layers=cfg.prelude_layers,
+        core_layers=cfg.core_layers,
+        loops=cfg.loops,
     ))
     agent = agent.to(cfg.device)
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
-    log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (pair_dim={cfg.pair_dim})")
+    if cfg.arch == "transformer":
+        eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops
+        log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters "
+            f"(LoopedEntityTransformer d={cfg.d_model}, h={cfg.n_heads}, "
+            f"pre={cfg.prelude_layers}, core={cfg.core_layers} x loops={cfg.loops} -> {eff_depth} layers, "
+            f"pair_dim={cfg.pair_dim})")
+    else:
+        log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (mlp, pair_dim={cfg.pair_dim})")
 
     if cfg.resume:
         info = load_resume(cfg.resume, agent, opt, cfg.device)
@@ -476,7 +524,8 @@ def main() -> None:
         if is_eval:
             t_eval = time.perf_counter()
             eval_rng = random.Random(f"{cfg.seed}-eval-{update}")
-            player = PolicyPlayer(agent, cfg.device, amp=use_amp)
+            eval_loops = cfg.eval_loops or None
+            player = PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops)
             # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
             eval_fast_rng = samples.folder is None
             eval_kw = dict(envs=cfg.envs, max_decisions=cfg.max_decisions, team_pool=eval_pool,
@@ -484,8 +533,10 @@ def main() -> None:
             stats["vs_random"] = play_match(player, "random", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_maxbp"] = play_match(player, "max_base_power", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_heuristic"] = play_match(player, "simple_heuristics", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
-            stats["vs_previous"] = play_match(player, PolicyPlayer(previous, cfg.device, amp=use_amp), cfg.eval_battles,
-                                              eval_rng, **eval_kw)["win_rate"]
+            stats["vs_previous"] = play_match(
+                player, PolicyPlayer(previous, cfg.device, amp=use_amp, loops=eval_loops),
+                cfg.eval_battles, eval_rng, **eval_kw,
+            )["win_rate"]
             if anchor_player is not None:
                 stats["vs_anchor"] = play_match(player, anchor_player, cfg.eval_battles,
                                                 eval_rng, **eval_kw)["win_rate"]

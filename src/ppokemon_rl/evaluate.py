@@ -98,6 +98,8 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=0, help="Rust VecEnv threads (0 = auto)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
+    ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = checkpoint default)")
+    ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True, help="BF16 mixed precision on CUDA")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -107,7 +109,7 @@ def main() -> None:
 
     agent, info = load_agent(args.checkpoint, args.device)
     print(f"Engine now {engine_commit()}; {args.checkpoint} was trained on {info.get('engine_commit')}")
-    player = PolicyPlayer(agent, args.device, args.greedy)
+    player = PolicyPlayer(agent, args.device, args.greedy, amp=args.amp, loops=args.loops or None)
     team_pool, _ = build_team_pool(args.teams, rng)
 
     if args.opponent == "all":
@@ -115,7 +117,7 @@ def main() -> None:
     elif (builtin := normalize_builtin_opponent(args.opponent)) is not None:
         targets = [(builtin, builtin)]
     else:
-        opp = PolicyPlayer(load_agent(args.opponent, args.device)[0], args.device, args.greedy)
+        opp = PolicyPlayer(load_agent(args.opponent, args.device)[0], args.device, args.greedy, amp=args.amp)
         targets = [(args.opponent, opp)]
 
     for label, opp in targets:

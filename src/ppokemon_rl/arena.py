@@ -22,6 +22,7 @@ from .auxiliary import FieldNames
 from .engine import random_seed
 from .features import OBS_LEN
 from .samples import SampleWriter
+from .structured import StructuredBuffers, StructuredObs
 
 SIDES = (0, 1)
 MAX_ROWS_PER_SIDE = 600  # team preview max is 360; 600 leaves margin for wide move turns
@@ -40,6 +41,7 @@ class RandomPlayer:
     """Picks a uniformly random legal choice (for Python-side pairings and tests)."""
 
     needs_obs = False
+    needs_structured = False
 
     def __init__(self, rng: random.Random):
         self.rng = rng
@@ -56,22 +58,30 @@ class PolicyPlayer:
 
     needs_obs = True
 
-    def __init__(self, agent: Agent, device: str | torch.device, greedy: bool = False, amp: bool = False):
+    def __init__(self, agent: torch.nn.Module, device: str | torch.device, greedy: bool = False,
+                 amp: bool = False, loops: int | None = None):
         self.agent, self.device, self.greedy = agent, torch.device(device), greedy
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        self.needs_structured = bool(getattr(agent, "needs_structured", False))
+        self.loops = loops
+
+    def _forward(self, obs_t):
+        if self.needs_structured and self.loops is not None:
+            return self.agent(obs_t, loops=self.loops)
+        return self.agent(obs_t)
 
     @torch.no_grad()
-    def act_vec(self, obs: np.ndarray, flat_comps: np.ndarray, offsets: np.ndarray,
+    def act_vec(self, obs: np.ndarray | StructuredObs, flat_comps: np.ndarray, offsets: np.ndarray,
                 slots: np.ndarray) -> tuple[np.ndarray, dict]:
         """Choose an action index per slot in `slots` (indices into `0..2n-1`).
 
-        `obs` is `[len(slots), OBS_LEN]` (already sliced to `slots`). Returns `(idx, extra)`
-        where `extra` carries `logp` and `value` arrays of length `len(slots)`.
+        `obs` is `[len(slots), OBS_LEN]` or a `StructuredObs` of length `len(slots)`.
+        Returns `(idx, extra)` where `extra` carries `logp` and `value` arrays of length `len(slots)`.
         """
         comps, n = pad_flat_choices(flat_comps, offsets, slots)
-        obs_t = torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
+        obs_t = obs.to(self.device) if isinstance(obs, StructuredObs) else torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-            logits, value, pair = self.agent(obs_t)
+            logits, value, pair = self._forward(obs_t)
         logits, value, pair = logits.float(), value.float(), pair.float()
         scores = choice_logits(
             logits,
@@ -89,13 +99,16 @@ class PolicyPlayer:
         }
 
     @torch.no_grad()
-    def act_single(self, obs: np.ndarray, comps: np.ndarray) -> tuple[int, float, float]:
+    def act_single(self, obs: np.ndarray | StructuredObs, comps: np.ndarray) -> tuple[int, float, float]:
         """Single-decision convenience helper (used by `showdown_bench.py`)."""
-        obs_t = torch.from_numpy(np.ascontiguousarray(obs[None])).to(self.device)
+        if isinstance(obs, StructuredObs):
+            obs_t = StructuredObs.stack([obs]).to(self.device)
+        else:
+            obs_t = torch.from_numpy(np.ascontiguousarray(obs[None])).to(self.device)
         comps_t = torch.from_numpy(np.ascontiguousarray(comps[None])).to(self.device)
         n_t = torch.tensor([len(comps)], dtype=torch.long, device=self.device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-            logits, value, pair = self.agent(obs_t)
+            logits, value, pair = self._forward(obs_t)
         logits, value, pair = logits.float(), value.float(), pair.float()
         scores = choice_logits(logits, comps_t, n_t, pair, self.agent.pair_emb)
         logp = torch.log_softmax(scores, 1)
@@ -103,10 +116,10 @@ class PolicyPlayer:
         return idx, float(logp[0, idx].item()), float(value[0].item())
 
     @torch.no_grad()
-    def values(self, obs: np.ndarray) -> np.ndarray:
-        obs_t = torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
+    def values(self, obs: np.ndarray | StructuredObs) -> np.ndarray:
+        obs_t = obs.to(self.device) if isinstance(obs, StructuredObs) else torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-            value = self.agent(obs_t)[1]
+            value = self._forward(obs_t)[1]
         return value.float().cpu().numpy()
 
 
@@ -122,6 +135,7 @@ class RoundDecisions:
     comps: list[np.ndarray]  # length B, each [L_k, 4] int16 view into this round's flat_comps
     actions: np.ndarray  # [B] int32 chosen indices
     extra: dict  # "logp", "value" (for PolicyPlayer)
+    struct: StructuredObs | None = None  # R17 structured observations when player.needs_structured
 
 
 @dataclass
@@ -251,6 +265,26 @@ class Arena:
         self.total_rows = self.venv.legal_actions_into(self.rows, self.offsets)
         self.field.learn_batch(self.venv, self.obs)
 
+        self._struct_bufs: StructuredBuffers | None = None
+        self._struct_obs: StructuredObs | None = None
+        if self._any_player_needs_structured():
+            self._ensure_structured()
+
+    def _any_player_needs_structured(self) -> bool:
+        if self.learner is not None and getattr(self.learner, "needs_structured", False):
+            return True
+        for pair in self.players:
+            if pair is not None and any(getattr(p, "needs_structured", False) for p in pair):
+                return True
+        return False
+
+    def _ensure_structured(self) -> StructuredObs:
+        if self._struct_bufs is None:
+            self._struct_bufs = StructuredBuffers(self.n)
+        if self._struct_obs is None:
+            self._struct_obs = self._struct_bufs.observe(self.venv, self.obs)
+        return self._struct_obs
+
     def _assign_players(self, i: int) -> None:
         if self.builtin_opponent is not None:
             label = self.builtin_opponent if isinstance(self.builtin_opponent, str) else "builtin"
@@ -265,6 +299,11 @@ class Arena:
     def observe(self, battle: int, side: int) -> np.ndarray:
         """Current observation of `(battle, side)` (already filled by the last step)."""
         return self.obs[2 * battle + side].copy()
+
+    def observe_structured(self, keys: list[tuple[int, int]]) -> StructuredObs:
+        """Current R17 structured observations for a list of `(battle, side)` pairs."""
+        slots = np.array([2 * b + s for b, s in keys], dtype=np.int64)
+        return self._ensure_structured().slice_rows(slots)
 
     def round(self) -> tuple[dict[Player, RoundDecisions], list[Finished]]:
         """Run one parallel decision round across all active battles."""
@@ -292,10 +331,15 @@ class Arena:
         acted: dict[Player, RoundDecisions] = {}
         if len(live_slots):
             if self.builtin_opponent is not None:
-                idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
+                if getattr(self.learner, "needs_structured", False):
+                    s_snap = self._ensure_structured().slice_rows(live_slots)
+                    idx, extra = self.learner.act_vec(s_snap, flat_comps, self.offsets, live_slots)
+                else:
+                    s_snap = None
+                    idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
                 self.actions[live_slots // 2] = idx
                 comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in live_slots]
-                acted[self.learner] = RoundDecisions(live_slots, obs_snap, comps, idx, extra)
+                acted[self.learner] = RoundDecisions(live_slots, obs_snap, comps, idx, extra, s_snap)
             else:
                 # Group live slots by player (usually just 1 group in self-play, or learner + snapshots in league).
                 groups: dict[Player, list[int]] = {}
@@ -309,16 +353,22 @@ class Arena:
                     pos_arr = np.array(pos_list, dtype=np.int64)
                     sl = live_slots[pos_arr]
                     if pool is None:
-                        idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
+                        if getattr(player, "needs_structured", False):
+                            s_slice = self._ensure_structured().slice_rows(sl)
+                            idx, extra = player.act_vec(s_slice, flat_comps, self.offsets, sl)
+                        else:
+                            s_slice = None
+                            idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
                         self.actions[sl] = idx
                         comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in sl]
-                        acted[player] = RoundDecisions(sl, obs_snap[pos_arr], comps, idx, extra)
+                        acted[player] = RoundDecisions(sl, obs_snap[pos_arr], comps, idx, extra, s_slice)
                     else:
                         pools.setdefault(pool, {})[player] = (pos_arr, sl)
 
                 for pool, group in pools.items():
                     asked = {p: sl for p, (_, sl) in group.items()}
-                    picks = pool.act_vec(self.obs, flat_comps, self.offsets, asked)
+                    pool_obs = self._ensure_structured() if getattr(pool, "needs_structured", False) else self.obs
+                    picks = pool.act_vec(pool_obs, flat_comps, self.offsets, asked)
                     for p, (pos_arr, sl) in group.items():
                         idx = picks[p]
                         self.actions[sl] = idx
@@ -430,6 +480,12 @@ class Arena:
 
         if self.running:
             self.field.learn_batch(self.venv, self.obs)
+            if self._struct_bufs is not None:
+                self._struct_obs = self._struct_bufs.observe(self.venv, self.obs)
+            else:
+                self._struct_obs = None
+        else:
+            self._struct_obs = None
         return acted, finished
 
     def _reset_all_ended(self, count: int) -> None:
