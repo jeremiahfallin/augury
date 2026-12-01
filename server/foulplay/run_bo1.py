@@ -1,0 +1,282 @@
+"""Bo1 Pokémon Champions (Reg M-C) runner for `pmariglia/foul-play-doubles` (champions branch).
+
+Mounted into the `ppk-foul-play` Docker container so Foul Play Doubles can accept
+`gen9championsvgc2026regmc` Bo1 challenges on our local `--no-security` Showdown server
+(`ws://192.168.1.49:8018/showdown/websocket`) using the exact same Reg M-C tournament team pool
+(`pools/teams_meta.json`) as our RL agent.
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import random
+import re
+import sys
+import traceback
+from copy import deepcopy
+from pathlib import Path
+
+# Imported from /foul-play inside the container
+import constants
+from config import BotModes, FoulPlayConfig, SaveReplay, init_logging
+from data import all_move_json, pokedex
+from data.mods.apply_mods import apply_mods
+from data.pkmn_sets import SmogonSets
+from fp import run_battle
+from fp.battle import Battle
+from fp.search import main as search_main
+from fp.websocket_client import PSWebsocketClient
+from teams.load_team import load_team
+from teams.team_converter import export_to_dict, export_to_packed
+
+logger = logging.getLogger("foulplay_bo1")
+
+STAT_LABELS = (("hp", "HP"), ("atk", "Atk"), ("def", "Def"), ("spa", "SpA"), ("spd", "SpD"), ("spe", "Spe"))
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def team_dicts_to_export(team: list[dict]) -> str:
+    """Convert a list of Showdown/ppk set dicts into Showdown paste text for Foul Play."""
+    blocks = []
+    for mon in team:
+        species = mon["species"]
+        gender = mon.get("gender") or ""
+        header = f"{species} ({gender})" if gender in ("M", "F") else species
+        item = mon.get("item") or ""
+        if item:
+            header += f" @ {item}"
+        lines = [header]
+        if mon.get("ability"):
+            lines.append(f"Ability: {mon['ability']}")
+        level = mon.get("level")
+        if level:
+            lines.append(f"Level: {level}")
+        if mon.get("shiny"):
+            lines.append("Shiny: Yes")
+        evs = mon.get("evs") or {}
+        ev_parts = [f"{evs[k]} {lbl}" for k, lbl in STAT_LABELS if evs.get(k)]
+        if ev_parts:
+            lines.append("EVs: " + " / ".join(ev_parts))
+        if mon.get("nature"):
+            lines.append(f"{mon['nature']} Nature")
+        ivs = mon.get("ivs") or {}
+        iv_parts = [f"{ivs[k]} {lbl}" for k, lbl in STAT_LABELS if k in ivs and ivs[k] != 31]
+        if iv_parts:
+            lines.append("IVs: " + " / ".join(iv_parts))
+        for move in mon.get("moves") or []:
+            lines.append(f"- {move}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def load_json_pool(path: Path) -> tuple[list[tuple[str, list[dict], str]], list[float]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_teams = data["teams"] if isinstance(data, dict) else data
+    archetypes = data.get("archetypes", []) if isinstance(data, dict) else []
+    weights = [float(a.get("weight", 1.0)) for a in archetypes] if len(archetypes) == len(raw_teams) else [1.0] * len(raw_teams)
+    parsed = []
+    for idx, team in enumerate(raw_teams):
+        export = team_dicts_to_export(team)
+        label = archetypes[idx].get("label", f"team_{idx}") if idx < len(archetypes) else f"team_{idx}"
+        parsed.append((export_to_packed(export), export_to_dict(export), label))
+    return parsed, weights
+
+
+def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
+    """Apply minimal runtime adapters for Bo1 local Showdown benchmarking without forking fp/."""
+    # 1. Local --no-security login: skip play.pokemonshowdown.com/action.php when password is empty.
+    if no_security:
+        async def _local_login(self: PSWebsocketClient):
+            logger.info("Logging in to local --no-security server as %s", self.username)
+            await self.get_id_and_challstr()
+            await self.send_message("", [f"/trn {self.username},0,"])
+            await asyncio.sleep(0.5)
+
+        PSWebsocketClient.login = _local_login
+
+    # 2. Robust challenge acceptance (tolerant of rank prefix and trailing PM fields).
+    async def _accept_challenge(self: PSWebsocketClient, battle_format: str, team: str, room_name):
+        if room_name is not None:
+            await self.join_room(room_name)
+        await self.update_team(battle_format, team)
+        logger.info("Waiting for %s challenge as %s", battle_format, self.username)
+        want_user = _norm(self.username)
+        want_fmt = _norm(battle_format)
+        challenger = None
+        while challenger is None:
+            msg = await self.receive_message()
+            for line in msg.split("\n"):
+                parts = line.split("|")
+                if (
+                    len(parts) >= 6
+                    and parts[1] == "pm"
+                    and _norm(parts[3]) == want_user
+                    and parts[4].startswith("/challenge")
+                    and _norm(parts[5]) == want_fmt
+                ):
+                    challenger = parts[2].strip()
+                    break
+        await self.send_message("", [f"/accept {challenger}"])
+
+    PSWebsocketClient.accept_challenge = _accept_challenge
+
+    # 3. Line-aware player-role detection (handles bundled |player|p1|...\n|player|p2|... frames).
+    async def _start_battle_common(ps_websocket_client: PSWebsocketClient, pokemon_battle_type: str):
+        battle_tag, opponent_name = await run_battle.get_battle_tag_and_opponent(ps_websocket_client)
+        battle = Battle(battle_tag)
+        battle.opponent.account_name = opponent_name
+        battle.generation = pokemon_battle_type[:4]
+        want_opp = _norm(opponent_name)
+        want_self = _norm(FoulPlayConfig.username)
+        while True:
+            msg = await ps_websocket_client.receive_message()
+            found = None
+            for line in msg.split("\n"):
+                parts = line.split("|")
+                if len(parts) >= 4 and parts[1] == "player":
+                    who = _norm(parts[3])
+                    if who == want_opp:
+                        found = parts[2]
+                        break
+                    if who == want_self and parts[2] in constants.ID_LOOKUP:
+                        found = constants.ID_LOOKUP[parts[2]]
+                        break
+            if found is not None:
+                battle.opponent.name = found
+                battle.user.name = constants.ID_LOOKUP[found]
+                return battle, msg
+
+    run_battle.start_battle_common = _start_battle_common
+
+    # 4. Graceful Smogon stats fallback when a format isn't hosted on smogon.com/stats yet.
+    orig_get_json = SmogonSets._get_smogon_stats_json
+
+    def _safe_smogon_json(self, smogon_stats_url):
+        try:
+            return orig_get_json(self, smogon_stats_url)
+        except Exception as e:
+            logger.warning("Smogon stats unavailable for %s (%s); using bundled Champions sets/defaults",
+                           smogon_stats_url, e)
+            return {}
+
+    SmogonSets._get_smogon_stats_json = _safe_smogon_json
+
+    # 5. Optional team-preview MCTS time cap (default in champions branch is min(25000, 2*search_time_ms)).
+    if tp_time_ms > 0:
+        orig_tp = search_main.find_best_move_teampreview
+
+        def _capped_tp(battle):
+            saved = FoulPlayConfig.search_time_ms
+            FoulPlayConfig.search_time_ms = max(50, tp_time_ms // 2)
+            try:
+                return orig_tp(battle)
+            finally:
+                FoulPlayConfig.search_time_ms = saved
+
+        search_main.find_best_move_teampreview = _capped_tp
+        run_battle.find_best_move_teampreview = _capped_tp
+
+
+async def main_async(args: argparse.Namespace) -> None:
+    FoulPlayConfig.websocket_uri = args.websocket_uri
+    FoulPlayConfig.username = args.ps_username
+    FoulPlayConfig.password = args.ps_password or None
+    FoulPlayConfig.avatar = None
+    FoulPlayConfig.bot_mode = BotModes.accept_challenge
+    FoulPlayConfig.pokemon_format = args.pokemon_format
+    FoulPlayConfig.smogon_stats = args.smogon_stats or None
+    FoulPlayConfig.search_time_ms = args.search_time_ms
+    FoulPlayConfig.parallelism = max(2, args.parallelism)
+    FoulPlayConfig.run_count = args.run_count
+    FoulPlayConfig.team_name = args.team_name
+    FoulPlayConfig.team_leads = None
+    FoulPlayConfig.team_list = None
+    FoulPlayConfig.user_to_challenge = None
+    FoulPlayConfig.save_replay = SaveReplay.never
+    FoulPlayConfig.room_name = None
+    FoulPlayConfig.log_level = args.log_level
+    FoulPlayConfig.log_to_file = False
+
+    init_logging(FoulPlayConfig.log_level, False)
+    patch_foul_play(args.tp_time_ms, no_security=not bool(args.ps_password))
+    apply_mods(FoulPlayConfig.pokemon_format)
+
+    rng = random.Random(args.seed)
+    pool, weights = load_json_pool(Path(args.team_pool)) if args.team_pool else (None, None)
+
+    print(
+        f"foul-play-doubles Bo1 ready: user={args.ps_username} format={args.pokemon_format} "
+        f"search={args.search_time_ms}ms tp={args.tp_time_ms or min(25000, args.search_time_ms * 2)}ms "
+        f"parallelism={FoulPlayConfig.parallelism} teams={len(pool) if pool else args.team_name}",
+        flush=True,
+    )
+
+    ws = await PSWebsocketClient.create(
+        FoulPlayConfig.username, FoulPlayConfig.password, FoulPlayConfig.websocket_uri
+    )
+    await ws.login()
+
+    wins = losses = errors = 0
+    for idx in range(1, args.run_count + 1):
+        if pool is not None:
+            team_packed, team_dict, team_label = rng.choices(pool, weights=weights, k=1)[0]
+        else:
+            team_packed, team_dict, team_label = load_team(args.team_name)
+        try:
+            await ws.accept_challenge(FoulPlayConfig.pokemon_format, team_packed, None)
+            winner, _, _ = await run_battle.pokemon_battle(
+                ws,
+                FoulPlayConfig.pokemon_format,
+                "__bo1_no_room__",
+                idx == 1,
+                [],
+                deepcopy(team_dict),
+            )
+            if _norm(winner or "") == _norm(FoulPlayConfig.username):
+                wins += 1
+                res = "WIN"
+            else:
+                losses += 1
+                res = "LOSS"
+            print(f"[FP #{idx}] {res} (team={team_label}) total={wins}-{losses}", flush=True)
+        except Exception as e:
+            errors += 1
+            print(f"[FP #{idx}] ERROR: {e}", file=sys.stderr, flush=True)
+            traceback.print_exc()
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+            ws = await PSWebsocketClient.create(
+                FoulPlayConfig.username, FoulPlayConfig.password, FoulPlayConfig.websocket_uri
+            )
+            await ws.login()
+
+    await ws.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Bo1 runner for foul-play-doubles (Champions Reg M-C)")
+    ap.add_argument("--websocket-uri", default="ws://192.168.1.49:8018/showdown/websocket")
+    ap.add_argument("--ps-username", default="foulplay")
+    ap.add_argument("--ps-password", default="")
+    ap.add_argument("--pokemon-format", default="gen9championsvgc2026regmc")
+    ap.add_argument("--search-time-ms", type=int, default=1000)
+    ap.add_argument("--tp-time-ms", type=int, default=3000)
+    ap.add_argument("--parallelism", type=int, default=4)
+    ap.add_argument("--run-count", type=int, default=1000000)
+    ap.add_argument("--team-pool", default="/teams/teams_meta.json")
+    ap.add_argument("--team-name", default=None)
+    ap.add_argument("--smogon-stats", default="")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--log-level", default="WARNING")
+    asyncio.run(main_async(ap.parse_args()))
+
+
+if __name__ == "__main__":
+    main()

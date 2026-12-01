@@ -253,7 +253,7 @@ def policy_decider(checkpoint: str, device: str, greedy: bool) -> tuple[Decide, 
     player = PolicyPlayer(agent, device, greedy)
 
     def decide(env: ppk_py.Env, side: int, choices: list[str]) -> str:
-        obs = np.frombuffer(env.observation_array(side), dtype=np.float32)
+        obs = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
         comps = encode_env_actions(env, side, obs)
         idx, _, _ = player.act_single(obs, comps)
         return choices[idx]
@@ -265,13 +265,13 @@ def random_decider(rng: random.Random) -> Decide:
     return lambda env, side, choices: rng.choice(choices)
 
 
-def dump_stall(ours: MirrorPlayer, them: Player, out: Path) -> Path:
+def dump_stall(ours: MirrorPlayer, them: Player | None, out: Path) -> Path:
     """The unfinished battles, from both players' side, when the bench stops making progress."""
     open_battles = []
     for tag, battle in ours.battles.items():
         if battle.finished:
             continue
-        theirs = them.battles.get(tag)
+        theirs = them.battles.get(tag) if them is not None else None
         open_battles.append({"battle": tag, "turn": battle.turn, "failure": ours.failures.get(tag),
                              "mirrored": tag in ours.mirrors, "our_request": battle.last_request,
                              "their_request": theirs.last_request if theirs else None,
@@ -282,33 +282,58 @@ def dump_stall(ours: MirrorPlayer, them: Player, out: Path) -> Path:
     return path
 
 
+async def _wait_with_stall_guard(task: asyncio.Task, ours: MirrorPlayer, them: Player | None,
+                                 out: Path, stall_seconds: float, log_progress: bool = False,
+                                 total: int = 0) -> None:
+    done, idle = 0, 0.0
+    while not task.done():
+        await asyncio.sleep(1)
+        if len(ours.results) != done:
+            done, idle = len(ours.results), 0.0
+            if log_progress:
+                s = summarize(ours.results)
+                print(f"  [{done}/{total}] {s['wins']}-{s['losses']}-{s['ties']} "
+                      f"({s['win_rate']:.1%}, desyncs={s['desyncs']})", flush=True)
+            continue
+        idle += 1
+        if idle >= stall_seconds:
+            path = dump_stall(ours, them, out)
+            print(f"No battle finished in {stall_seconds:.0f} s: stopping; open battles in {path}", flush=True)
+            task.cancel()
+            break
+
+
 async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
-               rng: random.Random, log_level: int, stall_seconds: float = 120,
-               team_pool: ppk_py.TeamPool | None = None) -> tuple[MirrorPlayer, Player]:
+               rng: random.Random, log_level: int, stall_seconds: float = 180,
+               team_pool: ppk_py.TeamPool | None = None, username: str = "") -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": FORMAT, "server_configuration": config, "max_concurrent_battles": concurrent,
               "log_level": log_level}
-    ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(f"ppkagent{tag}", None),
+    ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     them = without_default(OPPONENTS[opponent])(
         ours.mirrors.get, random.Random(rng.random()),
         account_configuration=AccountConfiguration(f"{opponent[:6]}{tag}", None),
         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     task = asyncio.ensure_future(ours.battle_against(them, n_battles=battles))
-    done, idle = -1, 0.0
-    while not task.done():
-        await asyncio.sleep(1)
-        if len(ours.results) != done:
-            done, idle = len(ours.results), 0.0
-            continue
-        idle += 1
-        if idle >= stall_seconds:
-            path = dump_stall(ours, them, out)
-            print(f"No battle finished in {stall_seconds:.0f} s: stopping; open battles in {path}")
-            task.cancel()
-            break
+    await _wait_with_stall_guard(task, ours, them, out, stall_seconds)
     return ours, them
+
+
+async def play_external(decide: Decide, opponent_user: str, battles: int, server: str, concurrent: int, out: Path,
+                        rng: random.Random, log_level: int, stall_seconds: float = 300,
+                        team_pool: ppk_py.TeamPool | None = None, username: str = "") -> MirrorPlayer:
+    """Challenge an external Showdown bot (e.g. foul-play-doubles) already logged in on `server`."""
+    config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
+    tag = secrets.token_hex(3)
+    common = {"battle_format": FORMAT, "server_configuration": config, "max_concurrent_battles": concurrent,
+              "log_level": log_level}
+    ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
+                        team=PoolTeams(random.Random(rng.random()), team_pool), **common)
+    task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))
+    await _wait_with_stall_guard(task, ours, None, out, stall_seconds, log_progress=True, total=battles)
+    return ours
 
 
 def summarize(results: list[dict]) -> dict:
@@ -327,9 +352,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("checkpoint", help="a checkpoint, or 'random' for a random legal choice")
     ap.add_argument("--opponent", choices=sorted(OPPONENTS), default="heuristic")
+    ap.add_argument("--challenge", default="", help="external Showdown username to challenge instead of --opponent")
+    ap.add_argument("--username", default="", help="our Showdown username (must start with 'ppk' for mirror patch)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
     ap.add_argument("--battles", type=int, default=100)
-    ap.add_argument("--concurrent", type=int, default=8, help="battles at once")
+    ap.add_argument("--concurrent", type=int, default=0, help="battles at once (default 1 for --challenge, 8 otherwise)")
+    ap.add_argument("--stall-seconds", type=float, default=180.0, help="abort if no battle finishes in this many seconds")
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--seed", type=int, default=1)
@@ -337,6 +365,10 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--verbose", action="store_true", help="log the protocol")
     args = ap.parse_args()
+    if args.username and not args.username.lower().startswith("ppk"):
+        ap.error("--username must start with 'ppk' so the local server emits |ppkmirror| lines")
+    concurrent = args.concurrent or (1 if args.challenge else 8)
+    opp_label = args.challenge or args.opponent
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
 
@@ -345,28 +377,38 @@ def main() -> None:
     else:
         decide, info = policy_decider(args.checkpoint, args.device, args.greedy)
         name = Path(args.checkpoint).parent.name
-    out = Path(args.out or f"runs/showdown-{name}-{args.opponent}-{time.strftime('%Y%m%d-%H%M%S')}")
+    out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
-    config = {"checkpoint": args.checkpoint, "opponent": args.opponent, "battles": args.battles,
+    config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "battles": args.battles,
               "greedy": args.greedy, "seed": args.seed, "server": args.server, "engine_commit": engine_commit(),
               "trained_on": info.get("engine_commit")}
     (out / "config.json").write_text(json.dumps(config, indent=1))
-    print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}")
+    print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}", flush=True)
 
     team_pool, _ = build_team_pool(args.teams, rng)
     t0 = time.time()
-    player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, args.concurrent, out,
-                                        rng, logging.INFO if args.verbose else logging.WARNING,
-                                        team_pool=team_pool))
+    log_level = logging.INFO if args.verbose else logging.WARNING
+    if args.challenge:
+        player = asyncio.run(play_external(decide, args.challenge, args.battles, args.server, concurrent, out,
+                                           rng, log_level, stall_seconds=args.stall_seconds,
+                                           team_pool=team_pool, username=args.username))
+        opponent = None
+    else:
+        player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
+                                            rng, log_level, stall_seconds=args.stall_seconds,
+                                            team_pool=team_pool, username=args.username))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
-    s["opponent_defaults_replaced"] = opponent.substitutions
-    s["poke_env_parse_errors"] = {"ours": player.parse_errors, "opponent": opponent.parse_errors}
+    if opponent is not None:
+        s["opponent_defaults_replaced"] = opponent.substitutions
+        s["poke_env_parse_errors"] = {"ours": player.parse_errors, "opponent": opponent.parse_errors}
+    else:
+        s["poke_env_parse_errors"] = {"ours": player.parse_errors}
     (out / "summary.json").write_text(json.dumps(s, indent=1))
-    print(f"{args.checkpoint} vs {args.opponent}: {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
+    print(f"{args.checkpoint} vs {opp_label}: {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
           f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}; "
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
-          f"{s['opponent_defaults_replaced']} opponent 'default' choices replaced; {s['seconds']} s")
+          f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; {s['seconds']} s")
 
 
 if __name__ == "__main__":

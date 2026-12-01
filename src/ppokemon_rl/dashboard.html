@@ -900,19 +900,20 @@ function renderShowdown() {
     return;
   }
   tb.innerHTML = `
-    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
+    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Teams</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
     <tbody>${state.showdown.map(b => {
       const s = b.summary || {}, c = b.config || {};
       const wr = s.win_rate != null ? `${(s.win_rate*100).toFixed(1)}% ± ${((s.ci95||0)*100).toFixed(1)}%` : "—";
       return `<tr>
-        <td>${b.name}</td>
-        <td>${c.checkpoint || "—"}</td>
-        <td>${c.opponent || "—"}</td>
+        <td>${esc(b.name)}</td>
+        <td>${esc(c.checkpoint || "—")}</td>
+        <td>${esc(c.opponent || "—")}</td>
+        <td>${esc(c.teams || "—")}</td>
         <td style="font-weight:600">${wr}</td>
         <td>${s.wins ?? 0}-${s.losses ?? 0}-${s.ties ?? 0}</td>
         <td style="color:${s.desyncs ? "var(--red)" : "var(--green)"}">${s.desyncs ?? 0}</td>
         <td>${s.seconds != null ? s.seconds + "s" : "—"}</td>
-        <td>${(c.engine_commit || "—").slice(0, 7)}</td>
+        <td>${esc((c.engine_commit || "—").slice(0, 7))}</td>
       </tr>`;
     }).join("")}</tbody>`;
 }
