@@ -8,21 +8,31 @@
 #   server/foulplay.sh logs
 set -e
 ROOT=/mnt/nvme/appdata/ppokemon-rl
-SRC=$ROOT/foul-play-doubles
+BUILD_CTX=$ROOT/foulplay-src
+FP_SRC=$BUILD_CTX/foul-play-doubles
+PE_SRC=$BUILD_CTX/poke-engine-doubles
+DOCKERFILE=$ROOT/ppokemon-rl/server/foulplay/Dockerfile
 RUNNER=$ROOT/ppokemon-rl/server/foulplay/run_bo1.py
 TEAMS=$ROOT/ppokemon-engine/pools/teams_meta.json
 IMAGE=ppk-foul-play
 NAME=ppk-foulplay
 
 build() {
-  if [ -d "$SRC/.git" ]; then
-    git -C "$SRC" fetch origin champions
-    git -C "$SRC" checkout -B champions origin/champions
+  mkdir -p "$BUILD_CTX"
+  if [ -d "$FP_SRC/.git" ]; then
+    git -C "$FP_SRC" fetch origin champions
+    git -C "$FP_SRC" checkout -B champions origin/champions
   else
-    git clone --branch champions --single-branch https://github.com/pmariglia/foul-play-doubles.git "$SRC"
+    git clone --branch champions --single-branch https://github.com/pmariglia/foul-play-doubles.git "$FP_SRC"
   fi
-  docker build --cpuset-cpus=0-9,12-19 --build-arg GEN=mega -t "$IMAGE" "$SRC"
-  echo "Built $IMAGE from $(git -C "$SRC" rev-parse --short HEAD) (GEN=mega)"
+  if [ -d "$PE_SRC/.git" ]; then
+    git -C "$PE_SRC" fetch origin main
+    git -C "$PE_SRC" checkout -B main origin/main
+  else
+    git clone --branch main --single-branch https://github.com/pmariglia/poke-engine-doubles.git "$PE_SRC"
+  fi
+  docker build --cpuset-cpus=0-9,12-19 --build-arg GEN=mega -f "$DOCKERFILE" -t "$IMAGE" "$BUILD_CTX"
+  echo "Built $IMAGE (foul-play-doubles $(git -C "$FP_SRC" rev-parse --short HEAD), poke-engine-doubles $(git -C "$PE_SRC" rev-parse --short HEAD), GEN=mega)"
 }
 
 start() {
