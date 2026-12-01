@@ -1,4 +1,4 @@
-FROM rust:1.81-slim AS build
+FROM rust:1.86-slim-bookworm AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11 python3.11-venv python3.11-dev make build-essential \
