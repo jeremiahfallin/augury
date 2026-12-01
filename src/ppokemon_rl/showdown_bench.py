@@ -305,10 +305,11 @@ async def _wait_with_stall_guard(task: asyncio.Task, ours: MirrorPlayer, them: P
 
 async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
                rng: random.Random, log_level: int, stall_seconds: float = 180,
-               team_pool: ppk_py.TeamPool | None = None, username: str = "") -> tuple[MirrorPlayer, Player]:
+               team_pool: ppk_py.TeamPool | None = None, username: str = "",
+               battle_format: str = FORMAT) -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
-    common = {"battle_format": FORMAT, "server_configuration": config, "max_concurrent_battles": concurrent,
+    common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
               "log_level": log_level}
     ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
@@ -323,11 +324,12 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
 
 async def play_external(decide: Decide, opponent_user: str, battles: int, server: str, concurrent: int, out: Path,
                         rng: random.Random, log_level: int, stall_seconds: float = 300,
-                        team_pool: ppk_py.TeamPool | None = None, username: str = "") -> MirrorPlayer:
+                        team_pool: ppk_py.TeamPool | None = None, username: str = "",
+                        battle_format: str = FORMAT) -> MirrorPlayer:
     """Challenge an external Showdown bot (e.g. foul-play-doubles) already logged in on `server`."""
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
-    common = {"battle_format": FORMAT, "server_configuration": config, "max_concurrent_battles": concurrent,
+    common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
               "log_level": log_level}
     ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
@@ -353,6 +355,7 @@ def main() -> None:
     ap.add_argument("checkpoint", help="a checkpoint, or 'random' for a random legal choice")
     ap.add_argument("--opponent", choices=sorted(OPPONENTS), default="heuristic")
     ap.add_argument("--challenge", default="", help="external Showdown username to challenge instead of --opponent")
+    ap.add_argument("--format", default=FORMAT, help="Showdown battle format (e.g. append '@@@Force Open Team Sheets')")
     ap.add_argument("--username", default="", help="our Showdown username (must start with 'ppk' for mirror patch)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
     ap.add_argument("--battles", type=int, default=100)
@@ -391,12 +394,14 @@ def main() -> None:
     if args.challenge:
         player = asyncio.run(play_external(decide, args.challenge, args.battles, args.server, concurrent, out,
                                            rng, log_level, stall_seconds=args.stall_seconds,
-                                           team_pool=team_pool, username=args.username))
+                                           team_pool=team_pool, username=args.username,
+                                           battle_format=args.format))
         opponent = None
     else:
         player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
                                             rng, log_level, stall_seconds=args.stall_seconds,
-                                            team_pool=team_pool, username=args.username))
+                                            team_pool=team_pool, username=args.username,
+                                            battle_format=args.format))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     if opponent is not None:

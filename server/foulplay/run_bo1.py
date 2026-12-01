@@ -98,14 +98,14 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
 
         PSWebsocketClient.login = _local_login
 
-    # 2. Robust challenge acceptance (tolerant of rank prefix and trailing PM fields).
+    # 2. Robust challenge acceptance (tolerant of rank prefix, trailing PM fields, and @@@ custom rules).
     async def _accept_challenge(self: PSWebsocketClient, battle_format: str, team: str, room_name):
         if room_name is not None:
             await self.join_room(room_name)
         await self.update_team(battle_format, team)
         logger.info("Waiting for %s challenge as %s", battle_format, self.username)
         want_user = _norm(self.username)
-        want_fmt = _norm(battle_format)
+        want_fmt = _norm(battle_format.split("@@@")[0])
         challenger = None
         while challenger is None:
             msg = await self.receive_message()
@@ -116,7 +116,7 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                     and parts[1] == "pm"
                     and _norm(parts[3]) == want_user
                     and parts[4].startswith("/challenge")
-                    and _norm(parts[5]) == want_fmt
+                    and _norm(parts[5].split("@@@")[0]) == want_fmt
                 ):
                     challenger = parts[2].strip()
                     break
@@ -124,7 +124,7 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
 
     PSWebsocketClient.accept_challenge = _accept_challenge
 
-    # 3. Line-aware player-role detection (handles bundled |player|p1|...\n|player|p2|... frames).
+    # 3. Line-aware player-role detection & multi-frame |showteam| accumulation.
     async def _start_battle_common(ps_websocket_client: PSWebsocketClient, pokemon_battle_type: str):
         battle_tag, opponent_name = await run_battle.get_battle_tag_and_opponent(ps_websocket_client)
         battle = Battle(battle_tag)
@@ -132,8 +132,10 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
         battle.generation = pokemon_battle_type[:4]
         want_opp = _norm(opponent_name)
         want_self = _norm(FoulPlayConfig.username)
+        buffered = []
         while True:
             msg = await ps_websocket_client.receive_message()
+            buffered.append(msg)
             found = None
             for line in msg.split("\n"):
                 parts = line.split("|")
@@ -148,9 +150,68 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
             if found is not None:
                 battle.opponent.name = found
                 battle.user.name = constants.ID_LOOKUP[found]
-                return battle, msg
+                return battle, "\n".join(buffered)
 
     run_battle.start_battle_common = _start_battle_common
+
+    async def _start_standard_battle(ps_websocket_client, pokemon_battle_type, first_battle,
+                                     all_battle_data, team_dict):
+        battle, msg = await run_battle.start_battle_common(ps_websocket_client, pokemon_battle_type)
+        battle.user.team_dict = team_dict
+        battle.battle_type = constants.STANDARD_BATTLE
+        battle.previous_battle_data = all_battle_data
+
+        frames = [msg]
+        while constants.START_TEAM_PREVIEW not in msg:
+            msg = await ps_websocket_client.receive_message()
+            frames.append(msg)
+
+        all_lines = "\n".join(frames).split("\n")
+        prefix = f"|showteam|{battle.opponent.name}|"
+        showteam_lines = [line for line in all_lines if line.startswith(prefix)]
+        if not showteam_lines:
+            # Wait briefly in case |showteam| arrives in the next frame right after |teampreview|.
+            for _ in range(5):
+                extra = await ps_websocket_client.receive_message()
+                for line in extra.split("\n"):
+                    if line.startswith(prefix):
+                        showteam_lines.append(line)
+                if showteam_lines:
+                    break
+        if not showteam_lines:
+            raise RuntimeError(
+                f"No {prefix} line received (ensure challenge uses Force Open Team Sheets)"
+            )
+        battle.opponent.from_packed_string(showteam_lines[0][len(prefix):])
+
+        # Check if |request|{...} already arrived in our buffered startup frames before waiting.
+        req_json = None
+        for line in all_lines:
+            parts = line.split("|")
+            if len(parts) >= 3 and parts[1].strip() == "request" and parts[2].strip():
+                req_json = json.loads(parts[2].strip("'"))
+                break
+        if req_json is not None:
+            battle.request_json = req_json
+            battle.user.initialize_first_turn_user_from_json(req_json)
+            battle.rqid = req_json[constants.RQID]
+        else:
+            await run_battle.get_first_request_json(ps_websocket_client, battle)
+
+        if first_battle:
+            base_fmt = (FoulPlayConfig.smogon_stats or pokemon_battle_type).split("@@@")[0]
+            SmogonSets.initialize(base_fmt, battle)
+
+        SmogonSets.load_speed_ranges(battle)
+        battle.user.reserve.insert(0, battle.user.slot_b.active)
+        battle.user.reserve.insert(0, battle.user.slot_a.active)
+        battle.user.slot_a.active = None
+        battle.user.slot_b.active = None
+        battle.check_mega_items()
+        await run_battle.handle_team_preview(battle, ps_websocket_client)
+        return battle
+
+    run_battle.start_standard_battle = _start_standard_battle
 
     # 4. Graceful Smogon stats fallback when a format isn't hosted on smogon.com/stats yet.
     orig_get_json = SmogonSets._get_smogon_stats_json
