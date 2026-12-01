@@ -22,7 +22,7 @@ import constants
 from config import BotModes, FoulPlayConfig, SaveReplay, init_logging
 from data import all_move_json, pokedex
 from data.mods.apply_mods import apply_mods
-from data.pkmn_sets import SmogonSets
+from data.pkmn_sets import CUSTOM_SET_DATA, SmogonSets
 from fp import run_battle
 from fp.battle import Battle
 from fp.search import main as search_main
@@ -208,7 +208,13 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
 
     run_battle.start_standard_battle = _start_standard_battle
 
-    # 4. Graceful Smogon stats fallback when a format isn't hosted on smogon.com/stats yet.
+    # 4. Ensure custom_set_data.json exists (gitignored in foul-play-doubles; {} falls back cleanly
+    # to Smogon stats + Champions 0-32 SP default spreads) and guard Smogon HTTP fetches.
+    custom_path = Path(CUSTOM_SET_DATA)
+    if not custom_path.exists():
+        custom_path.parent.mkdir(parents=True, exist_ok=True)
+        custom_path.write_text("{}", encoding="utf-8")
+
     # SmogonSets is a singleton instance, so orig_get_json is already a bound method.
     orig_get_json = SmogonSets._get_smogon_stats_json
 
