@@ -98,7 +98,24 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
 
         PSWebsocketClient.login = _local_login
 
-    # 2. Robust challenge acceptance (tolerant of rank prefix, trailing PM fields, and @@@ custom rules).
+    # 2. Track |updatechallenges| across all receive_message calls so challenges arriving during
+    # leave_battle() are never dropped, and accept either queued or newly arriving challenges.
+    orig_recv = PSWebsocketClient.receive_message
+
+    async def _tracking_recv(self: PSWebsocketClient):
+        msg = await orig_recv(self)
+        for line in msg.split("\n"):
+            parts = line.split("|")
+            if len(parts) >= 3 and parts[1] == "updatechallenges":
+                try:
+                    data = json.loads(parts[2])
+                    self._pending_challenges = dict(data.get("challengesFrom") or {})
+                except Exception:
+                    pass
+        return msg
+
+    PSWebsocketClient.receive_message = _tracking_recv
+
     async def _accept_challenge(self: PSWebsocketClient, battle_format: str, team: str, room_name):
         if room_name is not None:
             await self.join_room(room_name)
@@ -106,9 +123,21 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
         logger.info("Waiting for %s challenge as %s", battle_format, self.username)
         want_user = _norm(self.username)
         want_fmt = _norm(battle_format.split("@@@")[0])
-        challenger = None
+
+        def _pop_pending() -> str | None:
+            pending = getattr(self, "_pending_challenges", None) or {}
+            for user, fmt in list(pending.items()):
+                if _norm(fmt.split("@@@")[0]) == want_fmt:
+                    pending.pop(user, None)
+                    return user
+            return None
+
+        challenger = _pop_pending()
         while challenger is None:
             msg = await self.receive_message()
+            challenger = _pop_pending()
+            if challenger is not None:
+                break
             for line in msg.split("\n"):
                 parts = line.split("|")
                 if (
