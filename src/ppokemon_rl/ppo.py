@@ -71,6 +71,7 @@ class Config:
     league_size: int = 50  # snapshots kept
     anchor: str = ""  # optional fixed checkpoint path evaluated head-to-head as vs_anchor
     resume: str = ""  # optional checkpoint path to load weights (and optimizer state if present) from
+    seed_league: str = ""  # optional prior run dir whose milestones & exploiters pre-populate the League
     aux: str = "all"  # auxiliary heads: "all", "" (none), or a comma-separated list of auxiliary.HEADS
     aux_coef: float = 0.1  # the auxiliary losses' weight
     updates: int = 300
@@ -469,6 +470,8 @@ def parse_args() -> Config:
         ap.error(f"--anchor not found: {cfg.anchor}")
     if cfg.resume and not Path(cfg.resume).is_file():
         ap.error(f"--resume not found: {cfg.resume}")
+    if cfg.seed_league and not Path(cfg.seed_league).is_dir():
+        ap.error(f"--seed-league directory not found: {cfg.seed_league}")
     try:
         auxiliary.parse_heads(cfg.aux)
     except ValueError as e:
@@ -558,6 +561,23 @@ def main() -> None:
     league = None
     if cfg.opponent == "league":
         league = League(cfg.device, cfg.league_size, amp=use_amp, exploiter_size=cfg.exploiter_size)
+        if cfg.seed_league:
+            n_seed_m = n_seed_e = 0
+            for label, ckpt_path, kind in discover_run_checkpoints(
+                Path(cfg.seed_league), max_milestones=8, max_exploiters=cfg.exploiter_size,
+            ):
+                if label.endswith(":latest"):
+                    continue
+                seed_agent, _ = load_agent(ckpt_path, "cpu")
+                if bool(getattr(seed_agent, "needs_structured", False)) != bool(getattr(agent, "needs_structured", False)):
+                    continue
+                role = "exploiter" if kind == "exploiter" else "main"
+                league.add(seed_agent, f"seed_{label}", role=role)
+                if role == "exploiter":
+                    n_seed_e += 1
+                else:
+                    n_seed_m += 1
+            log(f"Seeded league from {cfg.seed_league}: {n_seed_m} main milestones, {n_seed_e} exploiters")
         league.add(agent, "update_0000", role="main")
     samples = SampleWriter(run=cfg.run)
     arena = build_training_arena(cfg, learner, rng, league, samples, run_dir / "panics.jsonl")
