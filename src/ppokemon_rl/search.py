@@ -38,6 +38,7 @@ import torch
 from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_rows
 from .agent import choice_logits, pad_choices, pad_flat_choices
 from .arena import PolicyPlayer, normalize_builtin_opponent
+from .belief import SpreadBeliefTracker
 from .engine import random_seed
 from .features import OBS_LEN, REQUEST_STATE
 from .structured import StructuredBuffers, StructuredObs, observe_env_structured
@@ -156,12 +157,13 @@ class SearchConfig:
     diverse_candidates: bool = True  # reserve candidate slots for switch/protect/support/non-Mega lines
     determinize: bool = True  # re-sample unrevealed opponent brought reserves from public OTS roster
     determinize_spreads: bool = True  # re-roll opponent hidden EV spreads / nature per world
+    belief_tracking: bool = True  # Bayesian OTS prior + move-order & damage belief updates for spreads
     resolve_switches: bool = True  # resolve mid-turn KO forceSwitch sub-steps before leaf eval
     sym_value: bool = True  # zero-sum symmetrize leaf values: 0.5 * (V_me - V_opp)
     rm_iters: int = 300  # Regret Matching+ iterations for Bayesian Nash solve
     opp_prior_weight: float = 0.0  # blend weight toward EV vs opponent prior (0.0 = pure Nash)
     prior_bonus: float = 0.0  # PiKL-style log-prior regularizer on our payoff rows (e.g. 0.04)
-    prior_floor: float = 0.01  # minimum prior floor inside log() so diverse escape moves aren't crushed
+    prior_floor: float = 0.002  # minimum prior floor inside log() so true blunders flip without noisy overrides
     min_prob: float = 0.12  # prune tiny/risky RM+ tail probabilities below this before sampling
     temp: float = 0.5  # sharpened equilibrium sampling temperature (greedy overrides)
     greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
@@ -326,11 +328,14 @@ def _mon_public_ots_set(mon: dict[str, Any]) -> dict[str, Any]:
 
 def _sample_plausible_spread(mon: dict[str, Any], rng: random.Random) -> dict[str, Any]:
     """Sample a plausible competitive Champions SP spread (`<= 66` SPs, max `32`/stat) using
-    ONLY public OTS base stats (never reading the opponent's hidden EVs/nature)."""
+    ONLY public Pokédex species base stats (never reading opponent hidden EVs/nature)."""
     bs = mon.get("baseStats") or {}
-    atk = int(bs.get("atk", 80))
-    spa = int(bs.get("spa", 80))
-    spe = int(bs.get("spe", 80))
+    if isinstance(bs, (list, tuple)) and len(bs) >= 6:
+        atk, spa, spe = int(bs[1]), int(bs[3]), int(bs[5])
+    else:
+        atk = int(bs.get("atk", 80))
+        spa = int(bs.get("spa", 80))
+        spe = int(bs.get("spe", 80))
     off_stat = "atk" if atk >= spa else "spa"
     dump_stat = "spa" if off_stat == "atk" else "atk"
 
@@ -393,6 +398,21 @@ class MatrixSearcher:
 
         self._pool: _VecPool | None = None
         self._pool2: _VecPool | None = None
+        # Concurrent-battle-safe cache of per-battle honest OTS spread belief trackers
+        self._belief_trackers: dict[tuple[Any, ...], SpreadBeliefTracker] = {}
+
+    def _observe_belief(self, env: ppk_py.Env, side: int) -> SpreadBeliefTracker:
+        """Update and return the per-battle `SpreadBeliefTracker` for `(env, side)`."""
+        sig = (str(env.seed), int(side))
+        tracker = self._belief_trackers.get(sig)
+        if tracker is None:
+            if len(self._belief_trackers) >= 64:
+                # Evict oldest entry (FIFO dict order in Python 3.7+)
+                self._belief_trackers.pop(next(iter(self._belief_trackers)))
+            tracker = SpreadBeliefTracker()
+            self._belief_trackers[sig] = tracker
+        tracker.observe(env, side)
+        return tracker
 
     def _make_pool(self, env: ppk_py.Env, cap: int) -> _VecPool:
         venv = ppk_py.VecEnv.from_env(env, cap, threads=self.cfg.threads or None)
@@ -527,7 +547,15 @@ class MatrixSearcher:
         )
         return scores.argmax(dim=1).cpu().numpy().astype(np.int32)
 
-    def _build_world_envs(self, env: ppk_py.Env, opp_side: int, n_worlds: int) -> list[ppk_py.Env]:
+    def _build_world_envs(
+        self,
+        env: ppk_py.Env,
+        opp_side: int,
+        n_worlds: int,
+        *,
+        side: int | None = None,
+        tracker: SpreadBeliefTracker | None = None,
+    ) -> list[ppk_py.Env]:
         """Build `n_worlds` honest OTS determinized clones of `env`:
 
         1. True Bring-6-Pick-4 unrevealed back-mon determinization: re-samples WHICH unrevealed
@@ -535,16 +563,38 @@ class MatrixSearcher:
            (via `Env.from_state`, sampling distinct combinations without replacement so e.g. 4 worlds
            cover 4/6 of Turn 1 back-pairs and 3 worlds cover 100% of the 3 remaining mons once 3
            have been revealed!).
-        2. Optional hidden EV spread / nature re-rolling via `Env.set_spreads` using only public
-           base stats.
+        2. Optional hidden EV spread / nature re-rolling via `Env.set_spreads` sampled from
+           `SpreadBeliefTracker` (honest OTS item/move prior + move-order & damage posterior), or
+           public Pokédex `baseStats` fallback when `belief_tracking=False`.
 
         Runs in O(n_worlds) (~1 ms per world)."""
         cfg = self.cfg
+        if side is None:
+            side = 1 - opp_side
         req = env.request_state(opp_side)
         hb_set = set(env.hidden_bench(opp_side)) if (cfg.determinize and req != "teampreview") else set()
         need_spreads = bool(cfg.determinize_spreads)
         if not hb_set and not need_spreads:
             return [env.clone()]
+
+        # Fast path: all brought opponent mons are already revealed -> skip `omniscient_state()`!
+        if not hb_set and need_spreads:
+            pub_foes = env.observation(side)["foe"]["pokemon"]
+            n_mons = max(len(pub_foes), 6)
+            if tracker is not None:
+                world_spreads = tracker.sample_spreads_for_worlds(n_worlds, self.rng, n_mons=n_mons)
+            else:
+                foe_by_ti = {int(fm.get("teamIndex", i)): fm for i, fm in enumerate(pub_foes) if fm.get("known")}
+                world_spreads = [
+                    [_sample_plausible_spread(foe_by_ti.get(ti, {}), self.rng) for ti in range(n_mons)]
+                    for _ in range(n_worlds)
+                ]
+            world_envs: list[ppk_py.Env] = []
+            for w in range(n_worlds):
+                w_env = env.clone()
+                w_env.set_spreads(opp_side, world_spreads[w])
+                world_envs.append(w_env)
+            return world_envs
 
         st = env.omniscient_state()
         opp_st = st["sides"][opp_side]
@@ -583,6 +633,18 @@ class MatrixSearcher:
             t0_sets = [_mon_public_ots_set(m) for m in st["sides"][0]["mons"]]
             t1_sets = [_mon_public_ots_set(m) for m in st["sides"][1]["mons"]]
 
+        world_spreads: list[list[dict[str, Any]]] | None = None
+        if need_spreads:
+            if tracker is not None:
+                world_spreads = tracker.sample_spreads_for_worlds(n_worlds, self.rng, n_mons=len(opp_mons))
+            else:
+                pub_foes = env.observation(side)["foe"]["pokemon"]
+                foe_by_ti = {int(fm.get("teamIndex", i)): fm for i, fm in enumerate(pub_foes)}
+                world_spreads = [
+                    [_sample_plausible_spread(foe_by_ti.get(ti, {}), self.rng) for ti in range(len(opp_mons))]
+                    for _ in range(n_worlds)
+                ]
+
         world_envs: list[ppk_py.Env] = []
         for w in range(n_worlds):
             if need_bench:
@@ -611,9 +673,8 @@ class MatrixSearcher:
                 w_env = ppk_py.Env.from_state(random_seed(self.rng), t0_sets, t1_sets, st_mod)
             else:
                 w_env = env.clone()
-            if need_spreads:
-                sp = [_sample_plausible_spread(m, self.rng) for m in opp_mons]
-                w_env.set_spreads(opp_side, sp)
+            if world_spreads is not None:
+                w_env.set_spreads(opp_side, world_spreads[w])
             world_envs.append(w_env)
         return world_envs
 
@@ -867,6 +928,11 @@ class MatrixSearcher:
     ) -> SearchResult:
         """Run Bayesian Nash matrix search on `(env, side)` and return the chosen legal action."""
         t0 = time.perf_counter()
+        cfg = self.cfg
+        # Always observe public turn events BEFORE any early return (Team Preview, forced 1-choice turns)
+        # so the Bayesian spread belief tracker never misses a turn transition!
+        tracker = self._observe_belief(env, side) if (cfg.determinize_spreads and cfg.belief_tracking) else None
+
         choices = env.legal_choices(side) if choices is None else choices
         n_choices = len(choices)
         if n_choices <= 1:
@@ -878,7 +944,6 @@ class MatrixSearcher:
                 elapsed_ms=0.0, leaves=0,
             )
 
-        cfg = self.cfg
         opp_side = 1 - side
         req_me = env.request_state(side)
 
@@ -920,7 +985,7 @@ class MatrixSearcher:
 
         # 2. Build W honest OTS determinized world clones (O(W) ~ 1 ms/world)
         req_worlds = max(1, min(cfg.worlds, cfg.seeds))
-        world_envs = self._build_world_envs(env, opp_side, req_worlds)
+        world_envs = self._build_world_envs(env, opp_side, req_worlds, side=side, tracker=tracker)
         n_worlds = len(world_envs)
         seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))
 

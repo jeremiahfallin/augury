@@ -110,9 +110,10 @@ def main() -> None:
     ap.add_argument("--search-diverse", action=argparse.BooleanOptionalAction, default=True, help="reserve candidate slots for switch/protect/support/non-Mega")
     ap.add_argument("--search-det", action=argparse.BooleanOptionalAction, default=True, help="re-sample unrevealed opponent reserves")
     ap.add_argument("--search-spreads", action=argparse.BooleanOptionalAction, default=True, help="re-roll hidden opponent EV spreads")
+    ap.add_argument("--search-belief", action=argparse.BooleanOptionalAction, default=True, help="Bayesian OTS prior + move-order & damage spread tracking")
     ap.add_argument("--search-opp-prior", type=float, default=0.0, help="blend weight toward opponent prior EV (0 = pure Nash)")
     ap.add_argument("--search-prior-bonus", type=float, default=0.0, help="PiKL log-prior bonus on our payoff rows (e.g. 0.04)")
-    ap.add_argument("--search-prior-floor", type=float, default=0.01, help="minimum prior floor inside log() for PiKL")
+    ap.add_argument("--search-prior-floor", type=float, default=0.002, help="minimum prior floor inside log() for PiKL")
     ap.add_argument("--search-min-prob", type=float, default=0.12, help="prune RM+ tail probabilities below this")
     ap.add_argument("--search-temp", type=float, default=0.5, help="equilibrium sampling temperature")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
@@ -148,6 +149,7 @@ def main() -> None:
             diverse_candidates=args.search_diverse,
             determinize=args.search_det,
             determinize_spreads=args.search_spreads,
+            belief_tracking=args.search_belief,
             opp_prior_weight=args.search_opp_prior,
             prior_bonus=args.search_prior_bonus,
             prior_floor=args.search_prior_floor,
