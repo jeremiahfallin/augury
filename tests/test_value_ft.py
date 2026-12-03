@@ -23,6 +23,7 @@ from ppokemon_rl.value_ft import (
     SampleBuffer,
     _split_pairs_by_battle,
     _td_lambda_returns,
+    collect_offpolicy_mc,
     collect_offpolicy_vec,
     collect_search_and_child_mc,
     train_value_ft,
@@ -104,6 +105,13 @@ def test_collect_streams_and_train_all_modes(tmp_path: Path):
     searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(10))
     base_player = PolicyPlayer(agent, dev, greedy=False, amp=False)
     mc_labeler = MCRolloutLabeler(agent, dev, rollouts=4, threads=2, amp=False, rng=random.Random(11))
+    c2_done, bid = collect_offpolicy_mc(
+        buf, base_player, mc_labeler,
+        positions=4, team_pool=pool, opp_players=[base_player],
+        rng=rng, next_battle_id=bid, samples_per_battle=2, verbose=False,
+    )
+    assert c2_done == 4
+
     s_done, c_pairs, bid = collect_search_and_child_mc(
         buf, searcher, base_player, mc_labeler,
         battles=3, team_pool=pool, opp_players=[base_player],
@@ -126,7 +134,8 @@ def test_collect_streams_and_train_all_modes(tmp_path: Path):
         out_m = tmp_path / f"ft_{mode}"
         summary = train_value_ft(
             ckpt_path, data, out_m, mode=mode, device=dev,
-            epochs=2, batch_pairs=16, val_frac=0.25, seed=3, amp=False,
+            epochs=2, batch_pairs=16, source_weights=(0.5, 2.0, 4.0),
+            val_focus="mc", val_frac=0.25, seed=3, amp=False,
         )
         best_pt = Path(summary["best_path"])
         assert best_pt.is_file()

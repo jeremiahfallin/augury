@@ -566,6 +566,163 @@ def _observe_pair(env: ppk_py.Env) -> tuple[StructuredObs, StructuredObs]:
     return observe_env_structured(env, 0, f0), observe_env_structured(env, 1, f1)
 
 
+def collect_offpolicy_mc(
+    buf: SampleBuffer,
+    base_player: PolicyPlayer,
+    mc_labeler: MCRolloutLabeler,
+    *,
+    positions: int,
+    team_pool: ppk_py.TeamPool | None,
+    opp_players: list[PolicyPlayer],
+    rng: random.Random,
+    next_battle_id: int,
+    samples_per_battle: int = 4,
+    weight: float = 3.0,
+    max_decisions: int = 120,
+    verbose: bool = True,
+) -> tuple[int, int]:
+    """Stream C2: generate diverse off-policy & tactical child states from heuristics,
+    max_base_power, exploiters, cross-arch checkpoints, and exploratory perturbations —
+    DISCARDING the biased weak-opponent / random-continuation game outcome and labeling
+    every sampled state with unbiased symmetric strong-play `MC-R` rollouts!
+
+    Returns `(pairs_labeled, updated_next_battle_id)`.
+    """
+    if positions <= 0:
+        return 0, next_battle_id
+
+    greedy_player = PolicyPlayer(base_player.agent, base_player.device, greedy=True,
+                                 amp=base_player.amp, loops=base_player.loops)
+    bid = next_battle_id
+    labeled = 0
+    battles_run = 0
+    t0 = time.perf_counter()
+
+    opp_kinds = ["heuristic", "maxbp", "perturbed"]
+    opp_weights = [0.40, 0.20, 0.40]
+    if opp_players:
+        opp_kinds = ["heuristic", "maxbp", "ckpt", "perturbed"]
+        opp_weights = [0.30, 0.15, 0.30, 0.25]
+
+    while labeled < positions:
+        kind = rng.choices(opp_kinds, weights=opp_weights, k=1)[0]
+        cur_bid = bid
+        bid += 1
+        battles_run += 1
+
+        host = None
+        if kind in ("heuristic", "maxbp"):
+            bname = "simple_heuristics" if kind == "heuristic" else "max_base_power"
+            common = dict(
+                threads=1, record=False, fast_rng=True, autoreset="off",
+                opponent=bname, side_randomize=True, observe_builtin=False,
+            )
+            host = (
+                ppk_py.VecEnv.from_pool(1, team_pool, random_seed(rng), **common)
+                if team_pool is not None
+                else ppk_py.VecEnv.from_random(1, random_seed(rng), fast=True, **common)
+            )
+            opp_side = int(host.builtin_sides()[0])
+            my_side = 1 - opp_side
+            env = host.env(0)
+        else:
+            if team_pool is not None:
+                t1 = team_pool.team(rng.randrange(len(team_pool)))
+                t2 = team_pool.team(rng.randrange(len(team_pool)))
+            else:
+                t1 = ppk_py.random_team(random_seed(rng), fast=True)
+                t2 = ppk_py.random_team(random_seed(rng), fast=True)
+            env = ppk_py.Env(random_seed(rng), t1, t2)
+            my_side = battles_run % 2
+            opp_side = 1 - my_side
+
+        opp_ckpt = rng.choice(opp_players) if (kind == "ckpt" and opp_players) else base_player
+        candidates: list[ppk_py.Env] = []
+
+        for _ in range(max_decisions):
+            if host is not None:
+                if int(host.ended()[0]):
+                    break
+                env = host.env(0)
+            elif env.done:
+                break
+
+            both_move = env.request_state(0) == "move" and env.request_state(1) == "move"
+            my_choices = env.legal_choices(my_side)
+            opp_choices = env.legal_choices(opp_side)
+
+            if both_move and rng.random() < 0.65:
+                candidates.append(env.clone())
+
+            # Pick actions to advance this off-policy state generator battle
+            idx_me = -1
+            c_me: str | None = None
+            c_opp: str | None = None
+            if my_choices:
+                if kind == "perturbed" and len(my_choices) > 1 and rng.random() < 0.25:
+                    idx_me = rng.randrange(len(my_choices))
+                else:
+                    o_f = np.frombuffer(env.observation_array(my_side), dtype=np.float32).copy()
+                    o_c = encode_env_actions(env, my_side, o_f)
+                    o_in = observe_env_structured(env, my_side, o_f) if base_player.needs_structured else o_f
+                    idx_me = base_player.act_single(o_in, o_c)[0]
+                c_me = my_choices[idx_me]
+
+            if host is None and opp_choices:
+                if kind == "perturbed" and len(opp_choices) > 1 and rng.random() < 0.30:
+                    c_opp = rng.choice(opp_choices)
+                else:
+                    o_f = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
+                    o_c = encode_env_actions(env, opp_side, o_f)
+                    o_in = observe_env_structured(env, opp_side, o_f) if opp_ckpt.needs_structured else o_f
+                    c_opp = opp_choices[opp_ckpt.act_single(o_in, o_c)[0]]
+
+            # Also occasionally branch one off-policy (exploratory_me, opp) 1-ply child state!
+            if both_move and my_choices and opp_choices and rng.random() < 0.30:
+                alt_me = rng.choice(my_choices)
+                alt_opp = c_opp if c_opp is not None else rng.choice(opp_choices)
+                cc0, cc1 = (alt_me, alt_opp) if my_side == 0 else (alt_opp, alt_me)
+                ch = _step_to_next_move(env, cc0, cc1, greedy_player)
+                if ch is not None:
+                    candidates.append(ch)
+
+            try:
+                if host is not None:
+                    host.step(np.array([idx_me], dtype=np.int32))
+                else:
+                    env.step(c_me, c_opp) if my_side == 0 else env.step(c_opp, c_me)
+            except Exception:
+                break
+
+        if host is not None and int(host.failed()[0]):
+            host.take_errors()
+
+        if not candidates:
+            continue
+        k_take = min(len(candidates), samples_per_battle, positions - labeled)
+        picked = rng.sample(candidates, k_take)
+        for st_env in picked:
+            co0, co1 = _observe_pair(st_env)
+            z_mc0 = mc_labeler.label(st_env)
+            buf.add_pair(
+                co0, co1,
+                target0=z_mc0, target1=-z_mc0,
+                z0=z_mc0, z1=-z_mc0,
+                weight=weight, source=SRC_CHILD_MC, battle_id=cur_bid,
+            )
+            labeled += 1
+
+        if verbose and (labeled % max(1, positions // 10) < k_take or labeled >= positions):
+            dt = time.perf_counter() - t0
+            print(
+                f"  [offpol-mc {labeled}/{positions}] battles={battles_run} "
+                f"({labeled / max(dt, 1e-3):.1f} pos/s, {dt:.1f}s)",
+                flush=True,
+            )
+
+    return labeled, bid
+
+
 def collect_search_and_child_mc(
     buf: SampleBuffer,
     searcher: MatrixSearcher,
@@ -605,12 +762,14 @@ def collect_search_and_child_mc(
     child_pairs = 0
     t0 = time.perf_counter()
 
-    # Opponent schedule: search (30%), exploiter/ckpt (30% if available), heuristic (20%), raw-perturbed (20%)
-    opp_kinds = ["search", "heuristic", "raw_perturbed"]
-    opp_weights = [0.35, 0.30, 0.35]
+    # Opponent schedule: pure strong symmetric opponents (search vs search + search vs exploiters/ckpts)
+    # so Stream B ground-truth `z` has zero weak-opponent bias!
     if opp_players:
-        opp_kinds = ["search", "ckpt", "heuristic", "raw_perturbed"]
-        opp_weights = [0.30, 0.30, 0.20, 0.20]
+        opp_kinds = ["search", "ckpt"]
+        opp_weights = [0.50, 0.50]
+    else:
+        opp_kinds = ["search", "raw_perturbed"]
+        opp_weights = [0.60, 0.40]
 
     for b in range(battles):
         kind = rng.choices(opp_kinds, weights=opp_weights, k=1)[0]
@@ -905,12 +1064,14 @@ def train_value_ft(
     device: str | torch.device = "cuda",
     epochs: int = 10,
     batch_pairs: int = 256,
-    lr_head: float = 3e-4,
-    lr_trunk: float = 3e-5,
-    weight_decay: float = 1e-4,
+    lr_head: float = 1e-4,
+    lr_trunk: float = 1e-5,
+    weight_decay: float = 1e-3,
     sym_coef: float = 0.25,
     pol_anchor_coef: float = 1.0,
     aux_anchor_coef: float = 0.1,
+    source_weights: tuple[float, float, float] | None = None,
+    val_focus: str = "all",
     val_frac: float = 0.15,
     seed: int = 1,
     amp: bool = True,
@@ -923,6 +1084,12 @@ def train_value_ft(
     torch.manual_seed(seed)
     np.random.seed(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optionally reweight sources without modifying the caller's dict in place
+    if source_weights is not None:
+        w_lut = np.asarray(source_weights, dtype=np.float32)
+        data = dict(data)
+        data["weight"] = w_lut[data["source"]]
 
     agent, ckpt_info = load_agent(checkpoint, dev)
     if not getattr(agent, "needs_structured", False):
@@ -963,7 +1130,19 @@ def train_value_ft(
     train_ps, val_ps = _split_pairs_by_battle(data["battle_id"], data["source"], val_frac=val_frac, seed=seed)
     if len(train_ps) == 0:
         raise ValueError("dataset has too few battles to form a training split")
+    # Filter out zero-weighted training pairs if source_weights zeroed a stream
+    train_ps = train_ps[data["weight"][train_ps] > 0.0]
     eval_ps = val_ps if len(val_ps) > 0 else train_ps
+
+    def _select_score(m: dict[str, Any]) -> float:
+        bs = m.get("by_source", {})
+        if val_focus == "mc" and "child_mc" in bs:
+            return float(bs["child_mc"]["mse_target"])
+        if val_focus == "search":
+            terms = [bs[k]["mse_target"] for k in ("search_traj", "child_mc") if k in bs]
+            if terms:
+                return float(sum(terms) / len(terms))
+        return float(m["wmse_target"])
 
     opt = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
     total_steps = max(1, epochs * math.ceil(len(train_ps) / batch_pairs))
@@ -985,7 +1164,7 @@ def train_value_ft(
             flush=True,
         )
 
-    best_score = baseline["wmse_target"]
+    best_score = _select_score(baseline)
     best_epoch = 0
     best_metrics = baseline
     best_path = out_dir / "best.pt"
@@ -1054,8 +1233,9 @@ def train_value_ft(
         val_m = evaluate_dataset(agent, ref_agent, data, eval_ps, dev, amp=amp, loops=loops)
         history.append({"epoch": ep, "train_loss": tr_loss_sum / max(tr_steps, 1), "val": val_m})
         mark = ""
-        if val_m["wmse_target"] < best_score:
-            best_score = val_m["wmse_target"]
+        cur_score = _select_score(val_m)
+        if cur_score < best_score:
+            best_score = cur_score
             best_epoch = ep
             best_metrics = val_m
             save_agent(
@@ -1125,20 +1305,26 @@ def main() -> None:
     ap.add_argument("--collect-only", action="store_true", help="collect & save dataset.pt without training")
     ap.add_argument("--teams", default="meta", help="'meta', 'mix', 'random', or JSON pool path")
     ap.add_argument("--opp-ckpts", nargs="*", default=[], help="opponent checkpoints / exploiter dirs for Stream A & B")
-    ap.add_argument("--offpolicy-battles", type=int, default=8000, help="Stream A: total off-policy VecEnv battles")
-    ap.add_argument("--search-battles", type=int, default=400, help="Stream B: full MatrixSearcher battles")
+    ap.add_argument("--offpolicy-battles", type=int, default=8000, help="Stream A: clean strong symmetric battles (self + exploiters)")
+    ap.add_argument("--offpolicy-mc-positions", type=int, default=4000, help="Stream C2: off-policy heuristic/perturbed/exploiter states labeled via MC-R")
+    ap.add_argument("--search-battles", type=int, default=200, help="Stream B: full MatrixSearcher battles (strong symmetric)")
     ap.add_argument("--children-per-battle", type=int, default=3, help="Stream C: MC-R child states per search battle")
-    ap.add_argument("--mc-rollouts", type=int, default=32, help="Stream C: parallel rollouts per child state")
+    ap.add_argument("--mc-rollouts", type=int, default=32, help="Stream C/C2: parallel symmetric rollouts per position")
     ap.add_argument("--envs", type=int, default=64, help="parallel VecEnv slots for Stream A")
     ap.add_argument("--threads", type=int, default=8, help="Rust VecEnv threads")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops (0 = checkpoint default)")
     ap.add_argument("--mode", choices=("head", "trunk-kl", "critic-only"), default="trunk-kl")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch-pairs", type=int, default=256)
-    ap.add_argument("--lr-head", type=float, default=3e-4)
-    ap.add_argument("--lr-trunk", type=float, default=3e-5)
+    ap.add_argument("--lr-head", type=float, default=1e-4)
+    ap.add_argument("--lr-trunk", type=float, default=1e-5)
+    ap.add_argument("--weight-decay", type=float, default=1e-3)
     ap.add_argument("--sym-coef", type=float, default=0.25)
     ap.add_argument("--pol-anchor", type=float, default=1.0)
+    ap.add_argument("--source-weights", type=float, nargs=3, default=None,
+                    help="override loss weights for (offpol, search_traj, child_mc)")
+    ap.add_argument("--val-focus", choices=("all", "search", "mc"), default="mc",
+                    help="metric used to select best.pt checkpoint")
     ap.add_argument("--val-frac", type=float, default=0.15)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
@@ -1165,46 +1351,39 @@ def main() -> None:
         ckpt_paths = _discover_checkpoints(args.opp_ckpts, limit=12)
         print(
             f"Collecting value calibration dataset on {args.teams} "
-            f"(offpolicy={args.offpolicy_battles}, search={args.search_battles}, "
-            f"opp_ckpts={len(ckpt_paths)}, mc_rollouts={args.mc_rollouts})",
+            f"(strong_vec={args.offpolicy_battles}, offpol_mc={args.offpolicy_mc_positions}, "
+            f"search={args.search_battles}, opp_ckpts={len(ckpt_paths)}, mc_rollouts={args.mc_rollouts})",
             flush=True,
         )
         opp_models = [load_agent(p, dev)[0] for p in ckpt_paths]
         opp_players = [PolicyPlayer(m, dev, greedy=False, amp=args.amp, loops=loops) for m in opp_models]
+        base_player = PolicyPlayer(agent, dev, greedy=False, amp=args.amp, loops=loops)
+        mc_labeler = (
+            MCRolloutLabeler(
+                agent, dev, rollouts=args.mc_rollouts, threads=args.threads,
+                amp=args.amp, loops=loops, rng=random.Random(args.seed + 999),
+            )
+            if (args.offpolicy_mc_positions > 0 or (args.search_battles > 0 and args.children_per_battle > 0))
+            else None
+        )
 
         buf = SampleBuffer()
         bid = 0
 
-        # Stream A: fast off-policy battles across perturbed self-play, heuristics, and opponent ckpts
+        # Stream A: clean strong symmetric battles ONLY (temp=1.0, perturb=0.0 -> zero weak-opp bias!)
         if args.offpolicy_battles > 0:
             t_a = time.perf_counter()
             n_tot = args.offpolicy_battles
-            n_pert = int(n_tot * 0.30)
-            n_heur = int(n_tot * 0.20)
-            n_maxbp = int(n_tot * 0.10)
-            n_ckpts = n_tot - n_pert - n_heur - n_maxbp
+            n_self = n_tot // 3 if opp_models else n_tot
+            n_ckpts = n_tot - n_self
 
             done, bid = collect_offpolicy_vec(
-                buf, agent, agent, battles=n_pert, team_pool=team_pool, device=dev, rng=rng,
+                buf, agent, agent, battles=n_self, team_pool=team_pool, device=dev, rng=rng,
                 next_battle_id=bid, envs=args.envs, threads=args.threads,
-                temp_me=1.2, temp_opp=1.4, perturb_me=0.10, perturb_opp=0.18,
+                temp_me=1.0, temp_opp=1.0, perturb_me=0.0, perturb_opp=0.0,
                 amp=args.amp, loops=loops,
             )
-            print(f"  [Stream A] perturbed self-play: {done} battles ({len(buf)} samples)", flush=True)
-
-            done, bid = collect_offpolicy_vec(
-                buf, agent, "simple_heuristics", battles=n_heur, team_pool=team_pool, device=dev, rng=rng,
-                next_battle_id=bid, envs=args.envs, threads=args.threads,
-                temp_me=1.1, perturb_me=0.08, amp=args.amp, loops=loops,
-            )
-            print(f"  [Stream A] vs simple_heuristics: {done} battles ({len(buf)} samples)", flush=True)
-
-            done, bid = collect_offpolicy_vec(
-                buf, agent, "max_base_power", battles=n_maxbp, team_pool=team_pool, device=dev, rng=rng,
-                next_battle_id=bid, envs=args.envs, threads=args.threads,
-                temp_me=1.1, perturb_me=0.08, amp=args.amp, loops=loops,
-            )
-            print(f"  [Stream A] vs max_base_power: {done} battles ({len(buf)} samples)", flush=True)
+            print(f"  [Stream A] clean self-play: {done} battles ({len(buf)} samples)", flush=True)
 
             if opp_models and n_ckpts > 0:
                 per_m = max(1, n_ckpts // len(opp_models))
@@ -1213,22 +1392,29 @@ def main() -> None:
                     done, bid = collect_offpolicy_vec(
                         buf, agent, om, battles=per_m, team_pool=team_pool, device=dev, rng=rng,
                         next_battle_id=bid, envs=args.envs, threads=args.threads,
-                        temp_me=1.05, temp_opp=1.05, perturb_me=0.05, perturb_opp=0.05,
+                        temp_me=1.0, temp_opp=1.0, perturb_me=0.0, perturb_opp=0.0,
                         amp=args.amp, loops=loops,
                     )
                     tot_c += done
-                print(f"  [Stream A] vs {len(opp_models)} opp ckpts: {tot_c} battles ({len(buf)} samples)", flush=True)
-            elif n_ckpts > 0:
-                done, bid = collect_offpolicy_vec(
-                    buf, agent, agent, battles=n_ckpts, team_pool=team_pool, device=dev, rng=rng,
-                    next_battle_id=bid, envs=args.envs, threads=args.threads,
-                    temp_me=1.0, temp_opp=1.0, perturb_me=0.05, perturb_opp=0.05,
-                    amp=args.amp, loops=loops,
-                )
-                print(f"  [Stream A] self-play extra: {done} battles ({len(buf)} samples)", flush=True)
+                print(f"  [Stream A] vs {len(opp_models)} strong opp ckpts: {tot_c} battles ({len(buf)} samples)", flush=True)
             print(f"  [Stream A] complete in {time.perf_counter() - t_a:.1f}s ({len(buf)} samples)", flush=True)
 
-        # Stream B + C: search-backed trajectories + exact search-child MC-R rollouts
+        # Stream C2: diverse off-policy states (heuristics, maxbp, perturbed, exploiters, 1-ply children)
+        # labeled strictly with UNBIASED symmetric strong-play MC-R rollouts!
+        if args.offpolicy_mc_positions > 0 and mc_labeler is not None:
+            t_c2 = time.perf_counter()
+            c2_done, bid = collect_offpolicy_mc(
+                buf, base_player, mc_labeler,
+                positions=args.offpolicy_mc_positions, team_pool=team_pool,
+                opp_players=opp_players, rng=rng, next_battle_id=bid,
+            )
+            print(
+                f"  [Stream C2] complete in {time.perf_counter() - t_c2:.1f}s: "
+                f"{c2_done} MC-{args.mc_rollouts} off-policy pairs ({len(buf)} total samples)",
+                flush=True,
+            )
+
+        # Stream B + C: strong symmetric search-backed trajectories + search-child MC-R rollouts
         if args.search_battles > 0:
             t_b = time.perf_counter()
             scfg = SearchConfig(
@@ -1238,15 +1424,6 @@ def main() -> None:
                 search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
             )
             searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 555))
-            base_player = PolicyPlayer(agent, dev, greedy=False, amp=args.amp, loops=loops)
-            mc_labeler = (
-                MCRolloutLabeler(
-                    agent, dev, rollouts=args.mc_rollouts, threads=args.threads,
-                    amp=args.amp, loops=loops, rng=random.Random(args.seed + 999),
-                )
-                if args.children_per_battle > 0
-                else None
-            )
             s_done, c_pairs, bid = collect_search_and_child_mc(
                 buf, searcher, base_player, mc_labeler,
                 battles=args.search_battles, team_pool=team_pool, opp_players=opp_players,
@@ -1280,8 +1457,11 @@ def main() -> None:
         batch_pairs=args.batch_pairs,
         lr_head=args.lr_head,
         lr_trunk=args.lr_trunk,
+        weight_decay=args.weight_decay,
         sym_coef=args.sym_coef,
         pol_anchor_coef=args.pol_anchor,
+        source_weights=tuple(args.source_weights) if args.source_weights else None,
+        val_focus=args.val_focus,
         val_frac=args.val_frac,
         seed=args.seed,
         amp=args.amp,
