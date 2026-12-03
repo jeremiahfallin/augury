@@ -113,6 +113,7 @@ def main() -> None:
     ap.add_argument("--search-prior-bonus", type=float, default=0.0, help="PiKL log-prior bonus on our payoff rows (e.g. 0.03)")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
+    ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -150,7 +151,10 @@ def main() -> None:
             loops=args.loops or None,
             amp=args.amp,
         )
-        searcher = MatrixSearcher(agent, args.device, scfg, rng=random.Random(args.seed + 777))
+        val_agent = load_agent(args.search_value_ckpt, args.device)[0] if args.search_value_ckpt else None
+        searcher = MatrixSearcher(
+            agent, args.device, scfg, rng=random.Random(args.seed + 777), value_agent=val_agent,
+        )
         for label, opp in targets:
             t0 = time.perf_counter()
             match_rng = random.Random(f"{args.seed}-{label}")

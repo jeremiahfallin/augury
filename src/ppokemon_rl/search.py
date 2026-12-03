@@ -268,12 +268,15 @@ class MatrixSearcher:
         device: str | torch.device,
         cfg: SearchConfig | None = None,
         rng: random.Random | None = None,
+        value_agent: torch.nn.Module | None = None,
     ):
         self.agent = agent.eval()
+        self.value_agent = value_agent.eval() if value_agent is not None else self.agent
         self.device = torch.device(device)
         self.cfg = cfg or SearchConfig()
         self.rng = rng or random.Random(1)
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
+        self.value_needs_structured = bool(getattr(self.value_agent, "needs_structured", False))
         self.amp = bool(self.cfg.amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
         self.loops = self.cfg.loops
 
@@ -308,16 +311,24 @@ class MatrixSearcher:
         self._ended = ended
         self._winners = winners
         self._turns = turns
-        self._sbuf = StructuredBuffers(cap) if self.needs_structured else None
+        self._sbuf = StructuredBuffers(cap) if (self.needs_structured or self.value_needs_structured) else None
         return venv
 
     @torch.no_grad()
-    def _forward(self, obs_t: torch.Tensor | StructuredObs, *, aux: bool = False):
+    def _forward(
+        self,
+        obs_t: torch.Tensor | StructuredObs,
+        *,
+        aux: bool = False,
+        model: torch.nn.Module | None = None,
+    ):
+        net = self.agent if model is None else model
+        net_struct = bool(getattr(net, "needs_structured", False))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-            if self.needs_structured:
-                out = self.agent(obs_t, aux=aux, loops=self.loops)
+            if net_struct:
+                out = net(obs_t, aux=aux, loops=self.loops)
             else:
-                out = self.agent(obs_t, aux=aux)
+                out = net(obs_t, aux=aux)
         if aux:
             logits, value, pair, aux_out = out
             return logits.float(), value.float(), pair.float(), {k: v.float() for k, v in aux_out.items()}
@@ -371,20 +382,22 @@ class MatrixSearcher:
             both_move = np.zeros(len(slot_indices), dtype=bool)
             all_rows = me_rows
 
-        if self.needs_structured:
+        if self.value_needs_structured:
             assert self._sbuf is not None
             s_all = self._sbuf.observe(self._venv, self._obs)
             obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(all_rows).to(self.device)
         else:
             obs_t = torch.from_numpy(np.ascontiguousarray(self._obs[all_rows])).to(self.device)
 
-        vals = self._forward(obs_t)[1].cpu().numpy()
+        vals = self._forward(obs_t, model=self.value_agent)[1].cpu().numpy()
         v_me = vals[: len(slot_indices)]
         if both_move.any():
             v_opp = vals[len(slot_indices) :]
             v_me = v_me.copy()
             v_me[both_move] = 0.5 * (v_me[both_move] - v_opp)
-        return v_me
+        # Keep non-terminal value estimates strictly inside (-1, 1) so they never outrank
+        # proven terminal wins (+1.0) or under-rank proven terminal losses (-1.0).
+        return np.clip(v_me, -0.98, 0.98)
 
     @torch.no_grad()
     def _batch_greedy_actions(self, side_rows: np.ndarray) -> np.ndarray:

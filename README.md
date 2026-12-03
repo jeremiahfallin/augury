@@ -98,10 +98,16 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `search.py`: neural-guided 1-turn **Bayesian Nash matrix search** (`MatrixSearcher`, enabled via
   `--search` on `ppk-eval` and `ppk-showdown`): samples `W` honest OTS determinized worlds (re-sampling
   which unrevealed opponent OTS mons were brought via `Env.from_state` plus hidden EV spreads via
-  `Env.set_spreads`, and reseeding every branch with independent `fast,<hex>` PRNG streams), evaluates
-  each `K_me × K_opp` payoff matrix in parallel on one persistent `ppk_py.VecEnv` + batched GPU value
-  pass (with optional mid-turn `forceSwitch` resolution and zero-sum symmetrization), and solves the
-  incomplete-information game $\max_p \frac{1}{W} \sum_w \min_{q_w} p^\top M_w q_w$ via Regret Matching+.
+  `Env.set_spreads`, and reseeding every branch with independent `fast,<hex>` PRNG streams / CRN),
+  evaluates each `K_me × K_opp` payoff matrix in parallel on one persistent `ppk_py.VecEnv` + batched
+  GPU value pass (with optional mid-turn `forceSwitch` resolution, zero-sum symmetrization, PiKL
+  log-prior regularization, and decoupled `--search-value-ckpt`), and solves the incomplete-information
+  game $\max_p \frac{1}{W} \sum_w \min_{q_w} p^\top M_w q_w$ via Regret Matching+.
+- `value_ft.py`: `ppk-value-ft`, calibrates a Transformer's value head (or dedicated search critic
+  via `--mode head|trunk-kl|critic-only`) on three streams: fast off-policy `VecEnv` battles
+  (exploiters, heuristics, cross-arch checkpoints, exploratory perturbations), full `MatrixSearcher`
+  trajectories (`z` + `v_search` + `v_td(λ)`), and unbiased multi-rollout MC-R labels on exact search
+  `(a_i, b_j)` child states, with paired zero-sum antisymmetry loss.
 - `evaluate.py`: `ppk-eval`, benchmarks a checkpoint against `all` (or one of `random`,
   `maxbp`/`max_base_power`, `heuristic`/`simple_heuristics`) or another checkpoint, on
   `--teams random|meta|mix|<path>`, with optional `--search` (`--search-k`, `--search-seeds`,

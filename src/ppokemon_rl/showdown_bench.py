@@ -256,13 +256,17 @@ def policy_decider(
     loops: int | None = None,
     search_cfg: SearchConfig | None = None,
     seed: int = 1,
+    value_checkpoint: str = "",
 ) -> tuple[Decide, dict]:
     check_engine()
     agent, info = load_agent(checkpoint, device)
-    if getattr(agent, "needs_structured", False):
+    val_agent = load_agent(value_checkpoint, device)[0] if value_checkpoint else None
+    if getattr(agent, "needs_structured", False) or getattr(val_agent, "needs_structured", False):
         check_structured_engine()
     if search_cfg is not None:
-        searcher = MatrixSearcher(agent, device, search_cfg, rng=random.Random(seed + 777))
+        searcher = MatrixSearcher(
+            agent, device, search_cfg, rng=random.Random(seed + 777), value_agent=val_agent,
+        )
         stats = {"ms": 0.0, "decisions": 0, "leaves": 0}
 
         def decide_search(env: ppk_py.Env, side: int, choices: list[str]) -> str:
@@ -403,6 +407,7 @@ def main() -> None:
     ap.add_argument("--search-prior-bonus", type=float, default=0.0, help="PiKL log-prior bonus on our payoff rows (e.g. 0.03)")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
+    ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", help="results folder (default runs/showdown-<checkpoint run>-<opponent>-<time>)")
@@ -439,7 +444,8 @@ def main() -> None:
         decide, info, name = random_decider(rng), {}, "random"
     else:
         decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None,
-                                      search_cfg=search_cfg, seed=args.seed)
+                                      search_cfg=search_cfg, seed=args.seed,
+                                      value_checkpoint=args.search_value_ckpt)
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
@@ -453,6 +459,7 @@ def main() -> None:
             "determinize": search_cfg.determinize, "determinize_spreads": search_cfg.determinize_spreads,
             "opp_prior_weight": search_cfg.opp_prior_weight, "prior_bonus": search_cfg.prior_bonus,
             "opp_source": search_cfg.opp_source, "search_preview": search_cfg.search_preview,
+            "value_checkpoint": args.search_value_ckpt,
         }
     (out / "config.json").write_text(json.dumps(config, indent=1))
     print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}", flush=True)
