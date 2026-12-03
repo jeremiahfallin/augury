@@ -414,11 +414,16 @@ def main() -> None:
     ap.add_argument("--search-seeds", type=int, default=16, help="total reseeded RNG rollouts per (a, b) cell")
     ap.add_argument("--search-worlds", type=int, default=2, help="honest OTS determinized hidden-info worlds")
     ap.add_argument("--search-crn", action=argparse.BooleanOptionalAction, default=True, help="share RNG seeds across cells (CRN)")
+    ap.add_argument("--search-diverse", action=argparse.BooleanOptionalAction, default=True, help="reserve candidate slots for switch/protect/support/non-Mega")
     ap.add_argument("--search-det", action=argparse.BooleanOptionalAction, default=True, help="re-sample unrevealed opponent reserves")
     ap.add_argument("--search-spreads", action=argparse.BooleanOptionalAction, default=True, help="re-roll hidden opponent EV spreads")
     ap.add_argument("--search-opp-prior", type=float, default=0.0, help="blend weight toward opponent prior EV (0 = pure Nash)")
-    ap.add_argument("--search-prior-bonus", type=float, default=0.0, help="PiKL log-prior bonus on our payoff rows (e.g. 0.03)")
+    ap.add_argument("--search-prior-bonus", type=float, default=0.0, help="PiKL log-prior bonus on our payoff rows (e.g. 0.04)")
+    ap.add_argument("--search-prior-floor", type=float, default=0.01, help="minimum prior floor inside log() for PiKL")
+    ap.add_argument("--search-min-prob", type=float, default=0.12, help="prune RM+ tail probabilities below this")
+    ap.add_argument("--search-temp", type=float, default=0.5, help="equilibrium sampling temperature")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
+    ap.add_argument("--search-depth2-alive", type=int, default=2, help="trigger selective depth-2 when both sides have <= N alive (0=off)")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
@@ -444,11 +449,16 @@ def main() -> None:
             seeds=args.search_seeds,
             worlds=args.search_worlds,
             crn=args.search_crn,
+            diverse_candidates=args.search_diverse,
             determinize=args.search_det,
             determinize_spreads=args.search_spreads,
             opp_prior_weight=args.search_opp_prior,
             prior_bonus=args.search_prior_bonus,
+            prior_floor=args.search_prior_floor,
+            min_prob=args.search_min_prob,
+            temp=args.search_temp,
             opp_source=args.search_opp_source,
+            depth2_max_alive=args.search_depth2_alive,
             search_preview=args.search_preview,
             greedy=args.greedy,
             threads=args.search_threads,
@@ -471,9 +481,12 @@ def main() -> None:
         config["search_cfg"] = {
             "top_k": search_cfg.top_k, "opp_top_k": search_cfg.opp_top_k,
             "seeds": search_cfg.seeds, "worlds": search_cfg.worlds, "crn": search_cfg.crn,
+            "diverse_candidates": search_cfg.diverse_candidates,
             "determinize": search_cfg.determinize, "determinize_spreads": search_cfg.determinize_spreads,
             "opp_prior_weight": search_cfg.opp_prior_weight, "prior_bonus": search_cfg.prior_bonus,
-            "opp_source": search_cfg.opp_source, "search_preview": search_cfg.search_preview,
+            "prior_floor": search_cfg.prior_floor, "min_prob": search_cfg.min_prob, "temp": search_cfg.temp,
+            "opp_source": search_cfg.opp_source, "depth2_max_alive": search_cfg.depth2_max_alive,
+            "search_preview": search_cfg.search_preview,
             "value_checkpoint": args.search_value_ckpt,
         }
     (out / "config.json").write_text(json.dumps(config, indent=1))

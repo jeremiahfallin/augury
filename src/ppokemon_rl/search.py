@@ -55,6 +55,97 @@ _COMPETITIVE_SPREADS = (
 )
 
 
+_PROTECT_MOVES = (
+    "protect", "detect", "kingsshield", "spikyshield", "banefulbunker",
+    "wideguard", "quickguard", "silktrap", "burningbulwark", "obstruct", "endure",
+)
+_SUPPORT_MOVES = (
+    "encore", "fakeout", "tailwind", "trickroom", "followme", "ragepowder",
+    "helpinghand", "partingshot", "allyswitch", "sleeppowder", "spore",
+    "taunt", "willowisp", "thunderwave", "icywind", "snarl",
+)
+
+
+def _select_diverse_candidates(
+    choices: list[str],
+    probs: np.ndarray,
+    k: int,
+    *,
+    is_opp: bool = False,
+    diverse: bool = True,
+) -> np.ndarray:
+    """Select up to `k` legal action indices, preserving high-prior moves while guaranteeing
+    category coverage for switches, Protects, key support/disruption moves, and non-Mega lines."""
+    n = len(choices)
+    order = np.argsort(-probs)
+    if n <= k or not diverse or k <= 3:
+        return order[: min(k, n)].astype(np.int32)
+
+    sw0: list[int] = []
+    sw1: list[int] = []
+    prot: list[int] = []
+    supp: list[int] = []
+    no_mega: list[int] = []
+
+    for idx in order:
+        i = int(idx)
+        c = choices[i]
+        parts = c.split(", ")
+        if parts[0].startswith("switch "):
+            sw0.append(i)
+        if len(parts) > 1 and parts[1].startswith("switch "):
+            sw1.append(i)
+        if any(m in c for m in _PROTECT_MOVES):
+            prot.append(i)
+        if any(m in c for m in _SUPPORT_MOVES):
+            supp.append(i)
+        if " mega" not in c:
+            no_mega.append(i)
+
+    top3_has_mega = any(" mega" in choices[int(i)] for i in order[: min(3, n)])
+    top3_all_mega = all(" mega" in choices[int(i)] for i in order[: min(3, n)])
+
+    quotas: list[int] = []
+    if is_opp:
+        k_base = max(2, k - 6)
+        quotas.extend(sw0[:1])
+        quotas.extend(sw1[:1])
+        quotas.extend(prot[:2])
+        quotas.extend(supp[:1])
+        if top3_all_mega:
+            quotas.extend(no_mega[:2])
+        elif top3_has_mega:
+            quotas.extend(no_mega[:1])
+    else:
+        k_base = max(2, k - 4)
+        quotas.extend(sw0[:1])
+        quotas.extend(sw1[:1])
+        quotas.extend(prot[:1])
+        if top3_all_mega:
+            quotas.extend(no_mega[:1])
+        else:
+            quotas.extend(supp[:1])
+
+    selected: list[int] = [int(i) for i in order[:k_base]]
+    seen = set(selected)
+    for q in quotas:
+        if len(selected) >= k:
+            break
+        if q not in seen:
+            selected.append(q)
+            seen.add(q)
+    for idx in order[k_base:]:
+        if len(selected) >= k:
+            break
+        i = int(idx)
+        if i not in seen:
+            selected.append(i)
+            seen.add(i)
+
+    selected.sort(key=lambda i: float(probs[i]), reverse=True)
+    return np.asarray(selected, dtype=np.int32)
+
+
 @dataclass
 class SearchConfig:
     top_k: int = 10  # max candidate joint actions for `side` in the payoff matrix
@@ -62,18 +153,24 @@ class SearchConfig:
     seeds: int = 16  # total reseeded RNG rollouts per (my_action, opp_action) cell across worlds
     worlds: int = 2  # determinized hidden-info worlds (tiled across seeds: seeds_per_world >= 1)
     crn: bool = True  # Common Random Numbers: reuse the same S fast,<hex> seeds across all (i, j) cells
+    diverse_candidates: bool = True  # reserve candidate slots for switch/protect/support/non-Mega lines
     determinize: bool = True  # re-sample unrevealed opponent brought reserves from public OTS roster
     determinize_spreads: bool = True  # re-roll opponent hidden EV spreads / nature per world
     resolve_switches: bool = True  # resolve mid-turn KO forceSwitch sub-steps before leaf eval
     sym_value: bool = True  # zero-sum symmetrize leaf values: 0.5 * (V_me - V_opp)
     rm_iters: int = 300  # Regret Matching+ iterations for Bayesian Nash solve
     opp_prior_weight: float = 0.0  # blend weight toward EV vs opponent prior (0.0 = pure Nash)
-    prior_bonus: float = 0.0  # PiKL-style log-prior regularizer on our payoff rows (e.g. 0.03)
-    min_prob: float = 0.03  # prune tiny RM+ residual probabilities below this before sampling
-    temp: float = 1.0  # sampling temperature on equilibrium probabilities (greedy overrides)
+    prior_bonus: float = 0.0  # PiKL-style log-prior regularizer on our payoff rows (e.g. 0.04)
+    prior_floor: float = 0.01  # minimum prior floor inside log() so diverse escape moves aren't crushed
+    min_prob: float = 0.12  # prune tiny/risky RM+ tail probabilities below this before sampling
+    temp: float = 0.5  # sharpened equilibrium sampling temperature (greedy overrides)
     greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
     search_preview: bool = False  # also run matrix search at Team Preview (default: trust trained policy)
     opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
+    depth2_max_alive: int = 2  # trigger selective ply-2 refinement when both sides have <= this many alive (0=off)
+    depth2_cells: int = 4  # top `d2 × d2` active cells refined to depth 2 in endgame
+    depth2_k: int = 6  # max candidate actions per side at ply 2
+    depth2_seeds: int = 4  # CRN seeds per cell at ply 2
     threads: int = 8  # Rust VecEnv worker threads for parallel search stepping
     loops: int | None = None  # optional LoopedEntityTransformer loop override
     amp: bool = True  # BF16 autocast on CUDA
@@ -259,8 +356,22 @@ def _sample_plausible_spread(mon: dict[str, Any], rng: random.Random) -> dict[st
     return {"evs": evs, "plus": splus, "minus": sminus}
 
 
+@dataclass
+class _VecPool:
+    """Reusable `ppk_py.VecEnv` + pre-bound zero-copy numpy/structured buffers."""
+    venv: ppk_py.VecEnv
+    cap: int
+    obs: np.ndarray
+    rows: np.ndarray
+    offsets: np.ndarray
+    ended: np.ndarray
+    winners: np.ndarray
+    turns: np.ndarray
+    sbuf: StructuredBuffers | None
+
+
 class MatrixSearcher:
-    """Reusable simultaneous-move Bayesian Nash searcher backed by one persistent `ppk_py.VecEnv`."""
+    """Reusable simultaneous-move Bayesian Nash searcher backed by persistent `ppk_py.VecEnv`s."""
 
     def __init__(
         self,
@@ -280,21 +391,10 @@ class MatrixSearcher:
         self.amp = bool(self.cfg.amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
         self.loops = self.cfg.loops
 
-        self._venv: ppk_py.VecEnv | None = None
-        self._cap = 0
-        self._obs: np.ndarray | None = None
-        self._rows: np.ndarray | None = None
-        self._offsets: np.ndarray | None = None
-        self._ended: np.ndarray | None = None
-        self._winners: np.ndarray | None = None
-        self._turns: np.ndarray | None = None
-        self._sbuf: StructuredBuffers | None = None
+        self._pool: _VecPool | None = None
+        self._pool2: _VecPool | None = None
 
-    def _ensure_venv(self, env: ppk_py.Env, needed: int) -> ppk_py.VecEnv:
-        """Lazily create (or grow) the persistent Rust `VecEnv` + pre-bound zero-copy buffers."""
-        if self._venv is not None and self._cap >= needed:
-            return self._venv
-        cap = max(needed, self._cap)
+    def _make_pool(self, env: ppk_py.Env, cap: int) -> _VecPool:
         venv = ppk_py.VecEnv.from_env(env, cap, threads=self.cfg.threads or None)
         obs = np.zeros((2 * cap, OBS_LEN), dtype=np.float32)
         rows = np.zeros((2 * cap * MAX_ROWS_PER_SIDE, COMPONENTS), dtype=np.int16)
@@ -303,16 +403,21 @@ class MatrixSearcher:
         winners = np.zeros(cap, dtype=np.int8)
         turns = np.zeros(cap, dtype=np.int32)
         venv.bind(obs=obs, rows=rows, offsets=offsets, ended=ended, winners=winners, turns=turns)
-        self._venv = venv
-        self._cap = cap
-        self._obs = obs
-        self._rows = rows
-        self._offsets = offsets
-        self._ended = ended
-        self._winners = winners
-        self._turns = turns
-        self._sbuf = StructuredBuffers(cap) if (self.needs_structured or self.value_needs_structured) else None
-        return venv
+        sbuf = StructuredBuffers(cap) if (self.needs_structured or self.value_needs_structured) else None
+        return _VecPool(venv, cap, obs, rows, offsets, ended, winners, turns, sbuf)
+
+    def _ensure_pool(self, env: ppk_py.Env, needed: int, *, ply2: bool = False) -> _VecPool:
+        """Lazily create (or grow) the persistent Rust `VecEnv` + pre-bound zero-copy buffers."""
+        cur = self._pool2 if ply2 else self._pool
+        if cur is not None and cur.cap >= needed:
+            return cur
+        cap = max(needed, cur.cap if cur is not None else 0)
+        pool = self._make_pool(env, cap)
+        if ply2:
+            self._pool2 = pool
+        else:
+            self._pool = pool
+        return pool
 
     @torch.no_grad()
     def _forward(
@@ -363,19 +468,18 @@ class MatrixSearcher:
         return probs, float(value[0].item()), opp_logits
 
     @torch.no_grad()
-    def _batch_values_from_bound(self, slot_indices: np.ndarray, side: int) -> np.ndarray:
-        """Evaluate value head for `slot_indices` (0..cap-1) from current bound `self._obs` / `_sbuf`."""
+    def _batch_values_from_pool(self, pool: _VecPool, slot_indices: np.ndarray, side: int) -> np.ndarray:
+        """Evaluate value head for `slot_indices` (0..cap-1) from current bound `pool` buffers."""
         if len(slot_indices) == 0:
             return np.zeros(0, dtype=np.float32)
-        assert self._obs is not None and self._venv is not None
         opp_side = 1 - side
         me_rows = 2 * slot_indices + side
         opp_rows = 2 * slot_indices + opp_side
 
         if self.cfg.sym_value:
             # Only symmetrize slots where BOTH sides have a valid observation (Move turn).
-            req_me = self._obs[me_rows, REQUEST_STATE]
-            req_opp = self._obs[opp_rows, REQUEST_STATE]
+            req_me = pool.obs[me_rows, REQUEST_STATE]
+            req_opp = pool.obs[opp_rows, REQUEST_STATE]
             both_move = (req_me == 3.0) & (req_opp == 3.0)
             all_rows = np.concatenate([me_rows, opp_rows[both_move]])
         else:
@@ -383,11 +487,11 @@ class MatrixSearcher:
             all_rows = me_rows
 
         if self.value_needs_structured:
-            assert self._sbuf is not None
-            s_all = self._sbuf.observe(self._venv, self._obs)
+            assert pool.sbuf is not None
+            s_all = pool.sbuf.observe(pool.venv, pool.obs)
             obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(all_rows).to(self.device)
         else:
-            obs_t = torch.from_numpy(np.ascontiguousarray(self._obs[all_rows])).to(self.device)
+            obs_t = torch.from_numpy(np.ascontiguousarray(pool.obs[all_rows])).to(self.device)
 
         vals = self._forward(obs_t, model=self.value_agent)[1].cpu().numpy()
         v_me = vals[: len(slot_indices)]
@@ -400,21 +504,20 @@ class MatrixSearcher:
         return np.clip(v_me, -0.98, 0.98)
 
     @torch.no_grad()
-    def _batch_greedy_actions(self, side_rows: np.ndarray) -> np.ndarray:
-        """Pick greedy legal action index for each `side_row` (0..2*cap-1) in bound buffers."""
-        assert self._obs is not None and self._rows is not None and self._offsets is not None and self._venv is not None
+    def _batch_greedy_actions_from_pool(self, pool: _VecPool, side_rows: np.ndarray) -> np.ndarray:
+        """Pick greedy legal action index for each `side_row` (0..2*cap-1) in bound `pool` buffers."""
         if len(side_rows) == 0:
             return np.zeros(0, dtype=np.int32)
         if self.needs_structured:
-            assert self._sbuf is not None
-            s_all = self._sbuf.observe(self._venv, self._obs)
+            assert pool.sbuf is not None
+            s_all = pool.sbuf.observe(pool.venv, pool.obs)
             obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(side_rows).to(self.device)
         else:
-            obs_t = torch.from_numpy(np.ascontiguousarray(self._obs[side_rows])).to(self.device)
+            obs_t = torch.from_numpy(np.ascontiguousarray(pool.obs[side_rows])).to(self.device)
         logits, _, pair = self._forward(obs_t)
-        is_preview = self._obs[:, REQUEST_STATE] == TEAM_PREVIEW
-        flat_comps = encode_vec_rows(self._rows, self._offsets, is_preview)
-        comps, n = pad_flat_choices(flat_comps, self._offsets, side_rows)
+        is_preview = pool.obs[:, REQUEST_STATE] == TEAM_PREVIEW
+        flat_comps = encode_vec_rows(pool.rows, pool.offsets, is_preview)
+        comps, n = pad_flat_choices(flat_comps, pool.offsets, side_rows)
         scores = choice_logits(
             logits,
             torch.from_numpy(comps).to(self.device),
@@ -568,10 +671,15 @@ class MatrixSearcher:
         eff_k = max(1, min(k_opp, min_l))
         opp_idx = np.zeros((w_cnt, eff_k), dtype=np.int32)
         opp_pr = np.zeros((w_cnt, eff_k), dtype=np.float64)
+        use_div = bool(self.cfg.diverse_candidates and world_envs[0].request_state(opp_side) != "teampreview")
         for w in range(w_cnt):
             lw = int(n_np[w])
             p_w = probs_np[w, :lw]
-            top = np.argsort(-p_w)[:eff_k]
+            if use_div and lw > eff_k:
+                w_choices = world_envs[w].legal_choices(opp_side)
+                top = _select_diverse_candidates(w_choices, p_w, eff_k, is_opp=True, diverse=True)
+            else:
+                top = np.argsort(-p_w)[:eff_k].astype(np.int32)
             opp_idx[w] = top
             pr = p_w[top].astype(np.float64)
             s = float(pr.sum())
@@ -580,22 +688,24 @@ class MatrixSearcher:
 
     def _rollout_world(
         self,
-        venv: ppk_py.VecEnv,
+        pool: _VecPool,
         w_env: ppk_py.Env,
         side: int,
         my_cands: np.ndarray,
         opp_cands_w: np.ndarray,
         opp_waiting: bool,
         seeds_per_world: int,
-    ) -> np.ndarray:
+        *,
+        capture_cells: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, list[list[ppk_py.Env | None]] | None]:
         """Fork `w_env` into `k_me * k_opp * seeds_per_world` reseeded branches, step 1 turn,
-        optionally resolve mid-turn KO `forceSwitch`es, and return `[k_me, k_opp]` mean values."""
-        assert self._obs is not None and self._ended is not None and self._winners is not None
-        assert self._rows is not None and self._offsets is not None
+        optionally resolve mid-turn KO `forceSwitch`es, and return `(M_w [k_me, k_opp],
+        term_sum, term_cnt, saved_next_envs)`."""
         opp_side = 1 - side
         k_me = len(my_cands)
         k_opp = len(opp_cands_w)
         n_used = k_me * k_opp * seeds_per_world
+        venv = pool.venv
 
         # Fork & reseed every slot with independent fast,<hex> PRNG streams (zero RNG leakage!).
         # With CRN enabled, every (my_action, opp_action) cell shares the exact same `seeds_per_world`
@@ -604,14 +714,14 @@ class MatrixSearcher:
             base_seeds = [f"fast,{self.rng.getrandbits(64):016x}" for _ in range(seeds_per_world)]
             n_cells = k_me * k_opp
             slot_seeds = base_seeds * n_cells
-            if self._cap > n_used:
-                slot_seeds.extend([base_seeds[0]] * (self._cap - n_used))
+            if pool.cap > n_used:
+                slot_seeds.extend([base_seeds[0]] * (pool.cap - n_used))
             venv.fork_from(w_env, seeds=slot_seeds)
         else:
             venv.fork_from(w_env, seeds=random_seed(self.rng), fast_rng=True)
-        venv.legal_actions_into(self._rows, self._offsets)
+        venv.legal_actions_into(pool.rows, pool.offsets)
 
-        actions = np.zeros(2 * self._cap, dtype=np.int32)
+        actions = np.zeros(2 * pool.cap, dtype=np.int32)
         act_view = actions[: 2 * n_used].reshape(k_me, k_opp, seeds_per_world, 2)
         act_view[..., side] = my_cands[:, None, None]
         if opp_waiting:
@@ -619,9 +729,9 @@ class MatrixSearcher:
         else:
             act_view[..., opp_side] = opp_cands_w[None, :, None]
 
-        if n_used < self._cap:
-            counts = np.diff(self._offsets)
-            tail_rows = np.arange(2 * n_used, 2 * self._cap)
+        if n_used < pool.cap:
+            counts = np.diff(pool.offsets)
+            tail_rows = np.arange(2 * n_used, 2 * pool.cap)
             actions[tail_rows] = np.where(counts[tail_rows] > 0, 0, -1)
 
         venv.step_bound(actions)
@@ -629,22 +739,37 @@ class MatrixSearcher:
         used = np.arange(n_used, dtype=np.int64)
         leaf_val = np.zeros(n_used, dtype=np.float32)
         resolved = np.zeros(n_used, dtype=bool)
+        is_terminal = np.zeros(n_used, dtype=bool)
+        saved_envs: list[list[ppk_py.Env | None]] | None = (
+            [[None] * k_opp for _ in range(k_me)] if capture_cells else None
+        )
+
+        def _capture_move_slots(mask: np.ndarray) -> None:
+            if saved_envs is None or not mask.any():
+                return
+            for slot in np.where(mask)[0]:
+                cell = int(slot) // seeds_per_world
+                ci, cj = divmod(cell, k_opp)
+                if saved_envs[ci][cj] is None:
+                    saved_envs[ci][cj] = venv.env(int(slot))
 
         def _score_terminals() -> None:
-            done_now = (~resolved) & (self._ended[:n_used] != 0)
+            done_now = (~resolved) & (pool.ended[:n_used] != 0)
             if not done_now.any():
                 return
-            w_arr = self._winners[:n_used][done_now]
+            w_arr = pool.winners[:n_used][done_now]
             leaf_val[done_now] = np.where(w_arr == side, 1.0, np.where(w_arr == opp_side, -1.0, 0.0))
             resolved[done_now] = True
+            is_terminal[done_now] = True
 
         _score_terminals()
 
-        req_s0 = self._obs[0 : 2 * n_used : 2, REQUEST_STATE]
-        req_s1 = self._obs[1 : 2 * n_used : 2, REQUEST_STATE]
+        req_s0 = pool.obs[0 : 2 * n_used : 2, REQUEST_STATE]
+        req_s1 = pool.obs[1 : 2 * n_used : 2, REQUEST_STATE]
         at_move = (~resolved) & (req_s0 == 3.0) & (req_s1 == 3.0)
         if at_move.any():
-            leaf_val[at_move] = self._batch_values_from_bound(used[at_move], side)
+            _capture_move_slots(at_move)
+            leaf_val[at_move] = self._batch_values_from_pool(pool, used[at_move], side)
             resolved[at_move] = True
 
         if self.cfg.resolve_switches:
@@ -652,37 +777,90 @@ class MatrixSearcher:
                 pending = ~resolved
                 if not pending.any():
                     break
-                counts = np.diff(self._offsets)
+                counts = np.diff(pool.offsets)
                 sub_act = np.where(counts > 0, 0, -1).astype(np.int32)
                 p_slots = used[pending]
                 p_rows = np.concatenate([2 * p_slots, 2 * p_slots + 1])
                 # Skip GPU forward whenever a forceSwitch has only 1 legal choice (`sub_act` is already 0).
                 active_p_rows = p_rows[counts[p_rows] > 1]
                 if len(active_p_rows) > 0:
-                    sub_act[active_p_rows] = self._batch_greedy_actions(active_p_rows)
-                ended_all = self._ended != 0
+                    sub_act[active_p_rows] = self._batch_greedy_actions_from_pool(pool, active_p_rows)
+                ended_all = pool.ended != 0
                 sub_act[0::2][ended_all] = -1
                 sub_act[1::2][ended_all] = -1
                 venv.step_bound(sub_act)
                 _score_terminals()
-                req_s0 = self._obs[0 : 2 * n_used : 2, REQUEST_STATE]
-                req_s1 = self._obs[1 : 2 * n_used : 2, REQUEST_STATE]
+                req_s0 = pool.obs[0 : 2 * n_used : 2, REQUEST_STATE]
+                req_s1 = pool.obs[1 : 2 * n_used : 2, REQUEST_STATE]
                 newly_move = (~resolved) & (req_s0 == 3.0) & (req_s1 == 3.0)
                 if newly_move.any():
-                    leaf_val[newly_move] = self._batch_values_from_bound(used[newly_move], side)
+                    _capture_move_slots(newly_move)
+                    leaf_val[newly_move] = self._batch_values_from_pool(pool, used[newly_move], side)
                     resolved[newly_move] = True
 
         still = ~resolved
         if still.any():
-            counts = np.diff(self._offsets[: 2 * n_used + 1])
+            counts = np.diff(pool.offsets[: 2 * n_used + 1])
             s_idx = used[still]
             me_dec = counts[2 * s_idx + side] > 0
             if me_dec.any():
-                leaf_val[s_idx[me_dec]] = self._batch_values_from_bound(s_idx[me_dec], side)
+                leaf_val[s_idx[me_dec]] = self._batch_values_from_pool(pool, s_idx[me_dec], side)
             if (~me_dec).any():
-                leaf_val[s_idx[~me_dec]] = -self._batch_values_from_bound(s_idx[~me_dec], opp_side)
+                leaf_val[s_idx[~me_dec]] = -self._batch_values_from_pool(pool, s_idx[~me_dec], opp_side)
 
-        return leaf_val.reshape(k_me, k_opp, seeds_per_world).mean(axis=-1).astype(np.float64)
+        M_w = leaf_val.reshape(k_me, k_opp, seeds_per_world).mean(axis=-1).astype(np.float64)
+        if not capture_cells:
+            return M_w, None, None, None
+        t_mask = is_terminal.reshape(k_me, k_opp, seeds_per_world)
+        t_vals = np.where(t_mask, leaf_val.reshape(k_me, k_opp, seeds_per_world), 0.0)
+        term_sum = t_vals.sum(axis=-1).astype(np.float64)
+        term_cnt = t_mask.sum(axis=-1).astype(np.int32)
+        return M_w, term_sum, term_cnt, saved_envs
+
+    @torch.no_grad()
+    def _eval_ply2_node(self, child_env: ppk_py.Env, side: int) -> tuple[float, int]:
+        """Solve one ply-2 endgame Move node via a compact `depth2_k × depth2_k` CRN matrix."""
+        opp_side = 1 - side
+        ch_me = child_env.legal_choices(side)
+        ch_opp = child_env.legal_choices(opp_side)
+        if not ch_me or not ch_opp:
+            return 0.0, 0
+
+        # Batch both sides' policy proposals in ONE B=2 GPU forward
+        f_me = np.frombuffer(child_env.observation_array(side), dtype=np.float32).copy()
+        f_opp = np.frombuffer(child_env.observation_array(opp_side), dtype=np.float32).copy()
+        comps_np, n_np = pad_choices([
+            encode_env_actions(child_env, side, f_me),
+            encode_env_actions(child_env, opp_side, f_opp),
+        ])
+        if self.needs_structured:
+            obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([
+                observe_env_structured(child_env, side, f_me),
+                observe_env_structured(child_env, opp_side, f_opp),
+            ]).to(self.device)
+        else:
+            obs_t = torch.from_numpy(np.stack([f_me, f_opp])).to(self.device)
+        logits, _, pair = self._forward(obs_t)
+        scores = choice_logits(
+            logits,
+            torch.from_numpy(comps_np).to(self.device),
+            torch.from_numpy(n_np).to(self.device),
+            pair,
+            self.agent.pair_emb,
+        )
+        probs_both = torch.softmax(scores, dim=1).cpu().numpy()
+        p_me = probs_both[0, : int(n_np[0])]
+        p_opp = probs_both[1, : int(n_np[1])]
+
+        k2 = max(2, self.cfg.depth2_k)
+        c_me = _select_diverse_candidates(ch_me, p_me, min(k2, len(ch_me)), is_opp=False, diverse=self.cfg.diverse_candidates)
+        c_opp = _select_diverse_candidates(ch_opp, p_opp, min(k2, len(ch_opp)), is_opp=True, diverse=self.cfg.diverse_candidates)
+        s2 = max(1, self.cfg.depth2_seeds)
+        n_leaves = len(c_me) * len(c_opp) * s2
+        pool2 = self._ensure_pool(child_env, n_leaves, ply2=True)
+        M2, _, _, _ = self._rollout_world(pool2, child_env, side, c_me, c_opp, False, s2, capture_cells=False)
+        _, _, val2, _ = solve_bayesian_nash_rm_plus(M2[None, :, :], iters=150)
+        return float(np.clip(val2, -1.0, 1.0)), n_leaves
 
     def decide(
         self, env: ppk_py.Env, side: int, choices: list[str] | None = None
@@ -720,14 +898,27 @@ class MatrixSearcher:
             )
 
         k_me = min(cfg.top_k, n_choices)
-        my_cands = np.argsort(-my_probs_all)[:k_me].astype(np.int32)
+        my_cands = _select_diverse_candidates(
+            choices, my_probs_all, k_me, is_opp=False,
+            diverse=(cfg.diverse_candidates and req_me != "teampreview"),
+        )
         my_prior = my_probs_all[my_cands].astype(np.float64)
         my_prior /= max(float(my_prior.sum()), 1e-12)
 
         opp_choices = env.legal_choices(opp_side)
         opp_waiting = len(opp_choices) == 0
 
-        # 2. Build W honest OTS determinized world clones (O(W) ~ 0.2 ms)
+        # Check public alive counts for selective endgame depth-2 deepening
+        do_depth2 = False
+        if cfg.depth2_max_alive > 0 and not opp_waiting and req_me == "move":
+            obs_pub = env.observation(side)
+            if (
+                int(obs_pub["self"].get("pokemonLeft", 4)) <= cfg.depth2_max_alive
+                and int(obs_pub["foe"].get("pokemonLeft", 4)) <= cfg.depth2_max_alive
+            ):
+                do_depth2 = True
+
+        # 2. Build W honest OTS determinized world clones (O(W) ~ 1 ms/world)
         req_worlds = max(1, min(cfg.worlds, cfg.seeds))
         world_envs = self._build_world_envs(env, opp_side, req_worlds)
         n_worlds = len(world_envs)
@@ -748,17 +939,66 @@ class MatrixSearcher:
 
         # 4. Evaluate each world's K_me × K_opp payoff matrix in parallel on one persistent VecEnv
         per_world = k_me * k_opp * seeds_per_world
-        venv = self._ensure_venv(world_envs[0], per_world)
+        pool = self._ensure_pool(world_envs[0], per_world, ply2=False)
         M = np.zeros((n_worlds, k_me, k_opp), dtype=np.float64)
+        term_sums: list[np.ndarray | None] = []
+        term_cnts: list[np.ndarray | None] = []
+        saved_envs_all: list[list[list[ppk_py.Env | None]] | None] = []
         for w, w_env in enumerate(world_envs):
-            M[w] = self._rollout_world(venv, w_env, side, my_cands, opp_cands[w], opp_waiting, seeds_per_world)
+            M_w, ts_w, tc_w, se_w = self._rollout_world(
+                pool, w_env, side, my_cands, opp_cands[w], opp_waiting, seeds_per_world,
+                capture_cells=do_depth2,
+            )
+            M[w] = M_w
+            term_sums.append(ts_w)
+            term_cnts.append(tc_w)
+            saved_envs_all.append(se_w)
 
-        if cfg.prior_bonus > 0.0:
-            M = M + cfg.prior_bonus * np.log(np.maximum(my_prior, 1e-6))[None, :, None]
+        total_leaves = n_worlds * per_world
+        pikl_term = (
+            cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
+            if cfg.prior_bonus > 0.0
+            else 0.0
+        )
+
+        # 4b. Selective Endgame Depth-2 Deepening: refine top `d2 × d2` active cells using
+        # exact ply-1 terminal expectation + ply-2 Nash continuation value on saved child envs!
+        if do_depth2 and k_me >= 2 and k_opp >= 2:
+            p1, q1, _, _ = solve_bayesian_nash_rm_plus(
+                M + pikl_term,
+                iters=150,
+                opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
+                opp_prior_weight=cfg.opp_prior_weight,
+            )
+            d2_me = min(cfg.depth2_cells, k_me)
+            d2_opp = min(cfg.depth2_cells, k_opp)
+            row_score = p1 + 1e-3 * M.mean(axis=(0, 2))
+            top_rows = np.argsort(-row_score)[:d2_me]
+            for w in range(n_worlds):
+                ts_w, tc_w, se_w = term_sums[w], term_cnts[w], saved_envs_all[w]
+                if ts_w is None or tc_w is None or se_w is None:
+                    continue
+                col_score = q1[w] + 1e-3 * (-M[w].mean(axis=0))
+                top_cols = np.argsort(-col_score)[:d2_opp]
+                for i in top_rows:
+                    ii = int(i)
+                    for j in top_cols:
+                        jj = int(j)
+                        tc = int(tc_w[ii, jj])
+                        if tc >= seeds_per_world:
+                            continue  # 100% terminal at ply 1 -> already exact!
+                        ch_env = se_w[ii][jj]
+                        if ch_env is None:
+                            continue
+                        v_cont, d2_l = self._eval_ply2_node(ch_env, side)
+                        total_leaves += d2_l
+                        M[w, ii, jj] = (float(ts_w[ii, jj]) + (seeds_per_world - tc) * v_cont) / seeds_per_world
+
+        M_solved = M + pikl_term
 
         # 5. Solve exact Bayesian Nash Equilibrium via Regret Matching+
         p_nash, _, game_val, expl = solve_bayesian_nash_rm_plus(
-            M,
+            M_solved,
             iters=cfg.rm_iters,
             opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
             opp_prior_weight=cfg.opp_prior_weight,
@@ -777,9 +1017,9 @@ class MatrixSearcher:
             value=game_val,
             exploitability=expl,
             candidates=my_cands,
-            payoff_matrix=M,
+            payoff_matrix=M_solved,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            leaves=n_worlds * per_world,
+            leaves=total_leaves,
         )
 
 

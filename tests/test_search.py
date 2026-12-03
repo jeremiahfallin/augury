@@ -16,6 +16,7 @@ from ppokemon_rl.search import (
     MatrixSearcher,
     SearchConfig,
     _clean_probs,
+    _select_diverse_candidates,
     eval_search_match,
     solve_bayesian_nash_rm_plus,
 )
@@ -83,10 +84,63 @@ def test_bayesian_nash_prevents_pimc_strategy_fusion():
     assert abs(val - 0.25) < 1e-2
     assert expl < 5e-3
 
-    # Also check probability cleaner
-    cleaned = _clean_probs(np.array([0.01, 0.60, 0.39]), min_prob=0.03, temp=1.0)
-    assert cleaned[0] == 0.0
-    assert np.isclose(cleaned.sum(), 1.0)
+    # Also check sharpened probability cleaner: prunes risky 13.6% tail while preserving close mixes
+    cleaned = _clean_probs(np.array([0.864, 0.136]), min_prob=0.15, temp=0.5)
+    assert np.allclose(cleaned, [1.0, 0.0])
+    mixed = _clean_probs(np.array([0.55, 0.45]), min_prob=0.15, temp=0.5)
+    assert 0.58 < mixed[0] < 0.62 and np.isclose(mixed.sum(), 1.0)
+
+
+def test_diverse_candidate_proposal_guarantees_switch_protect_and_non_mega():
+    # Simulate an overconfident policy whose top-10 are all Mega attack variants
+    choices = [
+        f"move powergem +1 mega, move darkestlariat +{i % 2 + 1}" for i in range(10)
+    ] + [
+        "move powergem +1, switch 3",
+        "switch 4, move partingshot +1",
+        "move protect, move partingshot +2",
+        "move protect, move encore +2",
+        "move dragonpulse +1, move flareblitz +2",
+    ]
+    probs = np.array([0.50, 0.20, 0.10, 0.08, 0.05, 0.03, 0.02, 0.01, 0.005, 0.004,
+                      0.0005, 0.0004, 0.0003, 0.0002, 0.0001], dtype=np.float64)
+    c_me = _select_diverse_candidates(choices, probs, 8, is_opp=False, diverse=True)
+    picked_me = [choices[i] for i in c_me]
+    assert len(c_me) == 8
+    assert choices[0] in picked_me
+    assert any(c.endswith("switch 3") for c in picked_me)
+    assert any(c.startswith("switch 4") for c in picked_me)
+    assert any("protect" in c for c in picked_me)
+    assert any(" mega" not in c for c in picked_me)
+
+    c_opp = _select_diverse_candidates(choices, probs, 12, is_opp=True, diverse=True)
+    picked_opp = [choices[i] for i in c_opp]
+    assert len(c_opp) == 12
+    assert sum("protect" in c for c in picked_opp) >= 2
+    assert any("encore" in c for c in picked_opp)
+    assert any("switch 3" in c for c in picked_opp)
+
+
+def test_endgame_depth2_refinement_transformer_and_mlp():
+    rng = random.Random(51)
+    pool, _ = build_team_pool("meta", rng)
+    env = ppk_py.Env("7,8,9,10", pool.team(0), pool.team(1))
+    env.step(env.legal_choices(0)[0], env.legal_choices(1)[0])
+    st_before = env.omniscient_state()
+
+    for agent in (_tiny_transformer(), _tiny_mlp()):
+        cfg = SearchConfig(
+            top_k=4, opp_top_k=4, seeds=4, worlds=1, crn=True,
+            diverse_candidates=True, depth2_max_alive=4, depth2_cells=2,
+            depth2_k=3, depth2_seeds=2, threads=2, amp=False,
+        )
+        searcher = MatrixSearcher(agent, "cpu", cfg, rng=random.Random(52))
+        res = searcher.decide(env, side=0)
+        assert res.choice in env.legal_choices(0)
+        assert np.isfinite(res.value)
+        # Depth-2 expanded leaves beyond the 1-ply grid (4 * 4 * 4 = 64)
+        assert res.leaves > 64
+        assert env.omniscient_state() == st_before
 
 
 def test_ots_determinization_true_back_mon_resampling_and_immutability():
