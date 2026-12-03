@@ -211,10 +211,14 @@ def test_matrix_searcher_cuda_bf16():
     rng = random.Random(31)
     pool, _ = build_team_pool("meta", rng)
     agent = _tiny_transformer().to("cuda")
-    cfg = SearchConfig(top_k=4, seeds=4, worlds=2, threads=2, amp=True)
+    cfg = SearchConfig(
+        top_k=4, opp_top_k=6, seeds=8, worlds=2, crn=True,
+        prior_bonus=0.03, threads=2, amp=True,
+    )
     searcher = MatrixSearcher(agent, "cuda", cfg, rng=random.Random(32))
     env = ppk_py.Env("5,6,7,8", pool.team(0), pool.team(1))
     env.step(env.legal_choices(0)[0], env.legal_choices(1)[0])
     res = searcher.decide(env, side=0)
     assert res.choice in env.legal_choices(0)
+    assert res.payoff_matrix.shape == (2, 4, 6)
     assert np.isfinite(res.value)

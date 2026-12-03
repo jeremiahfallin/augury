@@ -57,20 +57,22 @@ _COMPETITIVE_SPREADS = (
 
 @dataclass
 class SearchConfig:
-    top_k: int = 10  # max candidate joint actions per side in the payoff matrix
-    seeds: int = 8  # total reseeded RNG rollouts per (my_action, opp_action) cell across worlds
-    worlds: int = 4  # determinized hidden-info worlds (tiled across seeds: seeds_per_world >= 1)
-    determinize: bool = True  # shuffle unrevealed opponent bench slots among public OTS roster
+    top_k: int = 10  # max candidate joint actions for `side` in the payoff matrix
+    opp_top_k: int = 0  # max opponent candidate replies (0 = same as `top_k`)
+    seeds: int = 16  # total reseeded RNG rollouts per (my_action, opp_action) cell across worlds
+    worlds: int = 2  # determinized hidden-info worlds (tiled across seeds: seeds_per_world >= 1)
+    crn: bool = True  # Common Random Numbers: reuse the same S fast,<hex> seeds across all (i, j) cells
+    determinize: bool = True  # re-sample unrevealed opponent brought reserves from public OTS roster
     determinize_spreads: bool = True  # re-roll opponent hidden EV spreads / nature per world
     resolve_switches: bool = True  # resolve mid-turn KO forceSwitch sub-steps before leaf eval
     sym_value: bool = True  # zero-sum symmetrize leaf values: 0.5 * (V_me - V_opp)
     rm_iters: int = 300  # Regret Matching+ iterations for Bayesian Nash solve
     opp_prior_weight: float = 0.0  # blend weight toward EV vs opponent prior (0.0 = pure Nash)
-    prior_bonus: float = 0.0  # tiny log-prior tie-break added to payoff rows (e.g. 0.01)
+    prior_bonus: float = 0.0  # PiKL-style log-prior regularizer on our payoff rows (e.g. 0.03)
     min_prob: float = 0.03  # prune tiny RM+ residual probabilities below this before sampling
     temp: float = 1.0  # sampling temperature on equilibrium probabilities (greedy overrides)
     greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
-    search_preview: bool = True  # also run matrix search at Team Preview
+    search_preview: bool = False  # also run matrix search at Team Preview (default: trust trained policy)
     opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
     threads: int = 8  # Rust VecEnv worker threads for parallel search stepping
     loops: int | None = None  # optional LoopedEntityTransformer loop override
@@ -582,8 +584,18 @@ class MatrixSearcher:
         k_opp = len(opp_cands_w)
         n_used = k_me * k_opp * seeds_per_world
 
-        # Fork & reseed every slot with independent fast,<hex> PRNG streams (zero RNG leakage!)
-        venv.fork_from(w_env, seeds=random_seed(self.rng), fast_rng=True)
+        # Fork & reseed every slot with independent fast,<hex> PRNG streams (zero RNG leakage!).
+        # With CRN enabled, every (my_action, opp_action) cell shares the exact same `seeds_per_world`
+        # PRNG streams so pairwise payoff differences have dramatically lower Monte Carlo variance.
+        if self.cfg.crn:
+            base_seeds = [f"fast,{self.rng.getrandbits(64):016x}" for _ in range(seeds_per_world)]
+            n_cells = k_me * k_opp
+            slot_seeds = base_seeds * n_cells
+            if self._cap > n_used:
+                slot_seeds.extend([base_seeds[0]] * (self._cap - n_used))
+            venv.fork_from(w_env, seeds=slot_seeds)
+        else:
+            venv.fork_from(w_env, seeds=random_seed(self.rng), fast_rng=True)
         venv.legal_actions_into(self._rows, self._offsets)
 
         actions = np.zeros(2 * self._cap, dtype=np.int32)
@@ -714,7 +726,8 @@ class MatrixSearcher:
             opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
             k_opp = 1
         else:
-            est_k_opp = min(cfg.top_k, len(opp_choices))
+            opp_k_cfg = cfg.opp_top_k if cfg.opp_top_k > 0 else cfg.top_k
+            est_k_opp = min(opp_k_cfg, len(opp_choices))
             opp_cands, opp_priors = self._propose_opp_for_worlds(
                 world_envs, opp_side, aux_opp_logits, est_k_opp
             )

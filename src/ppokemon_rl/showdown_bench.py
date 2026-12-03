@@ -392,14 +392,17 @@ def main() -> None:
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = default)")
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
-    ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions per side in matrix search")
-    ap.add_argument("--search-seeds", type=int, default=8, help="reseeded RNG rollouts per (a, b) cell")
-    ap.add_argument("--search-worlds", type=int, default=4, help="honest OTS determinized hidden-info worlds")
-    ap.add_argument("--search-det", action=argparse.BooleanOptionalAction, default=True, help="shuffle unrevealed opponent bench")
+    ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions for `side` in matrix search")
+    ap.add_argument("--search-opp-k", type=int, default=0, help="top-K opponent replies (0 = same as --search-k)")
+    ap.add_argument("--search-seeds", type=int, default=16, help="total reseeded RNG rollouts per (a, b) cell")
+    ap.add_argument("--search-worlds", type=int, default=2, help="honest OTS determinized hidden-info worlds")
+    ap.add_argument("--search-crn", action=argparse.BooleanOptionalAction, default=True, help="share RNG seeds across cells (CRN)")
+    ap.add_argument("--search-det", action=argparse.BooleanOptionalAction, default=True, help="re-sample unrevealed opponent reserves")
     ap.add_argument("--search-spreads", action=argparse.BooleanOptionalAction, default=True, help="re-roll hidden opponent EV spreads")
     ap.add_argument("--search-opp-prior", type=float, default=0.0, help="blend weight toward opponent prior EV (0 = pure Nash)")
+    ap.add_argument("--search-prior-bonus", type=float, default=0.0, help="PiKL log-prior bonus on our payoff rows (e.g. 0.03)")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
-    ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=True, help="also search Team Preview")
+    ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", help="results folder (default runs/showdown-<checkpoint run>-<opponent>-<time>)")
@@ -417,11 +420,14 @@ def main() -> None:
     if args.search:
         search_cfg = SearchConfig(
             top_k=args.search_k,
+            opp_top_k=args.search_opp_k,
             seeds=args.search_seeds,
             worlds=args.search_worlds,
+            crn=args.search_crn,
             determinize=args.search_det,
             determinize_spreads=args.search_spreads,
             opp_prior_weight=args.search_opp_prior,
+            prior_bonus=args.search_prior_bonus,
             opp_source=args.search_opp_source,
             search_preview=args.search_preview,
             greedy=args.greedy,
@@ -442,10 +448,11 @@ def main() -> None:
               "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
     if search_cfg is not None:
         config["search_cfg"] = {
-            "top_k": search_cfg.top_k, "seeds": search_cfg.seeds, "worlds": search_cfg.worlds,
+            "top_k": search_cfg.top_k, "opp_top_k": search_cfg.opp_top_k,
+            "seeds": search_cfg.seeds, "worlds": search_cfg.worlds, "crn": search_cfg.crn,
             "determinize": search_cfg.determinize, "determinize_spreads": search_cfg.determinize_spreads,
-            "opp_prior_weight": search_cfg.opp_prior_weight, "opp_source": search_cfg.opp_source,
-            "search_preview": search_cfg.search_preview,
+            "opp_prior_weight": search_cfg.opp_prior_weight, "prior_bonus": search_cfg.prior_bonus,
+            "opp_source": search_cfg.opp_source, "search_preview": search_cfg.search_preview,
         }
     (out / "config.json").write_text(json.dumps(config, indent=1))
     print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}", flush=True)
