@@ -134,13 +134,18 @@ _TYPE_BOOST_ITEM_MAP: dict[str, str] = {
 }
 _WEIRD_SPEED_ITEMS = {"quickclaw", "custapberry", "laggingtail", "fullincense"}
 _WEIRD_SPEED_ABILITIES = {"stall", "myceliummight", "dancer", "protosynthesis", "quarkdrive"}
-_SPEED_DISRUPT_MOVES = {
+# Moves that alter OTHER mons' turn order mid-turn (subsequent move pairs in the same turn are dirty).
+# Self-speed boosts (Quiver Dance, Dragon Dance, etc.) execute at the user's start-of-turn speed and
+# only affect subsequent turns, so they do NOT invalidate the current turn's move-order comparison!
+_TURN_ORDER_DISRUPT_MOVES = {
     "afteryou", "quash", "trickroom", "tailwind", "icywind", "electroweb",
     "rocktomb", "bulldoze", "stringshot", "scaryface", "cottonspore",
-    "thunderwave", "glare", "stunspore", "nuzzle", "quiverdance", "dragondance",
-    "agility", "rockpolish", "autotomize", "shellsmash", "shiftgear",
-    "flamecharge", "scaleshot", "trailblaze", "rapidspin", "esperwing",
-    "aurawheel", "victorydance", "tidyup", "stickyweb", "pledge",
+    "thunderwave", "glare", "stunspore", "nuzzle", "stickyweb", "pledge",
+}
+_SPEED_DISRUPT_MOVES = _TURN_ORDER_DISRUPT_MOVES | {
+    "quiverdance", "dragondance", "agility", "rockpolish", "autotomize",
+    "shellsmash", "shiftgear", "flamecharge", "scaleshot", "trailblaze",
+    "rapidspin", "esperwing", "aurawheel", "victorydance", "tidyup",
 }
 _SUPPORT_MOVES = {
     "fakeout", "partingshot", "followme", "ragepowder", "reflect", "lightscreen",
@@ -1277,10 +1282,11 @@ class SpreadBeliefTracker:
                     # Mon switched in mid-turn (e.g. after faint? shouldn't move) -> skip
                     continue
                 prio = self._effective_priority(info, mon_d, terrain_now)
-                clean = (not speed_dirty) and (prio is not None) and (info.name not in _SPEED_DISRUPT_MOVES)
+                # The move itself executes at start-of-turn speed (unless `afteryou`/`quash` already shifted order).
+                clean = (not speed_dirty) and (prio is not None) and (info.name not in ("afteryou", "quash"))
                 moves_exec.append((side_rel, actor_ti, target_ti, info, prio if prio is not None else -99, clean))
-                # If this move disrupts speed/TR/Tailwind/stats, subsequent moves in this turn are dirty
-                if info.name in _SPEED_DISRUPT_MOVES:
+                # Only moves that alter OTHER active mons' speed/order mid-turn dirty subsequent pairs this turn.
+                if info.name in _TURN_ORDER_DISRUPT_MOVES:
                     speed_dirty = True
 
         # 2. Exact Move-Order Speed Updates
@@ -1432,6 +1438,11 @@ class SpreadBeliefTracker:
                 protected.add((side_rel, actor_ti))
             if info.recoil > 0 or info.drain > 0 or info.heal > 0:
                 self_hp_changed.add((side_rel, actor_ti))
+            # If the actor holds Life Orb and executed a damaging move, it took 10% Life Orb self-recoil
+            if info.bp > 0 and info.cat in (0, 1):
+                actor_m = (prev.own_mons if side_rel == 0 else prev.foe_mons).get(actor_ti, {})
+                if not actor_m.get("itemGone") and _norm(actor_m.get("item")) == "lifeorb":
+                    self_hp_changed.add((side_rel, actor_ti))
             if info.bp <= 0 or info.cat not in (0, 1):
                 continue
             opp_side = 1 - side_rel
@@ -1496,11 +1507,13 @@ class SpreadBeliefTracker:
             if not def_curr["active"] or def_curr["fainted"]:
                 continue
 
-            # Skip residual-HP items/statuses/terrain/weather (check both prev & curr item)
+            # Skip residual-HP items (Leftovers/Black Sludge heal every turn); Sitrus Berry & Focus Sash
+            # only alter HP when consumed, which is already guarded by `items_consumed` and `itemGone`!
             def_item = "" if def_curr["itemGone"] else _norm(def_curr["item"])
             def_prev_item = "" if def_prev["itemGone"] else _norm(def_prev["item"])
-            skip_items = ("leftovers", "blacksludge", "lifeorb", "sitrusberry", "focussash")
-            if def_item in skip_items or def_prev_item in skip_items:
+            if def_item in ("leftovers", "blacksludge") or def_prev_item in ("leftovers", "blacksludge"):
+                continue
+            if def_curr["itemGone"] and not def_prev["itemGone"]:
                 continue
             if _norm(def_curr["status"]) in ("brn", "psn", "tox") or _norm(def_prev["status"]) in ("brn", "psn", "tox"):
                 continue
