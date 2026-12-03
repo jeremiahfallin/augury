@@ -1,0 +1,889 @@
+"""Neural-guided simultaneous-move Bayesian Nash search (`MatrixSearcher`).
+
+Combines our `LoopedEntityTransformer` (or legacy flat-MLP `Agent`) with `ppk_py`'s R11/R18
+parallel cloning (`fork_from` + `fast,<hex>` xoshiro256++ reseeding + `Env.from_state` +
+`set_spreads`) to solve each turn as a 1-ply incomplete-information zero-sum matrix game:
+
+1. Root proposal: evaluate the neural policy on `(env, side)` to pick our top `K` joint actions.
+2. Honest OTS determinization (`worlds` sampled worlds):
+   - Never peeks at future RNG: every branch is reseeded with an independent `fast,<hex>` seed.
+   - Never peeks at unrevealed opponent reserves: re-samples WHICH unrevealed OTS mons were
+     brought into `sides[opp_side]['pokemon']` via `Env.from_state` (sampling distinct
+     combinations without replacement, Illusion-safe via `hidden_bench`).
+   - Optionally re-rolls hidden opponent EV spreads / natures via `Env.set_spreads` from
+     plausible competitive Champions SP spreads inferred strictly from public base stats.
+3. Parallel batched lookahead: fork `W × K_me × K_opp × seeds_per_world` clones in one `VecEnv`,
+   step all simultaneous-move cells in parallel on Rust worker threads (`step_bound`), resolve
+   any mid-turn KO `forceSwitch` sub-steps (`resolve_switches`), and evaluate every non-terminal
+   leaf in ONE batched GPU forward pass (optionally zero-sum symmetrized `0.5 * (V_me - V_opp)`).
+4. Exact Bayesian Nash Equilibrium via Regret Matching+:
+       max_{p in Δ(K_me)}  (1 / W) * sum_w  min_{q_w in Δ(K_opp)}  p^T M_w q_w
+   so our single mixed strategy `p` hedges simultaneously across all `W` hidden-info worlds
+   (avoiding naive PIMC strategy-fusion leakage), with optional opponent-prior EV blending.
+"""
+
+from __future__ import annotations
+
+import copy
+import itertools
+import math
+import random
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import ppk_py
+import torch
+
+from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_rows
+from .agent import choice_logits, pad_choices, pad_flat_choices
+from .arena import PolicyPlayer, normalize_builtin_opponent
+from .engine import random_seed
+from .features import OBS_LEN, REQUEST_STATE
+from .structured import StructuredBuffers, StructuredObs, observe_env_structured
+
+MAX_ROWS_PER_SIDE = 1024
+_STATS = ("hp", "atk", "def", "spa", "spd", "spe")
+_COMPETITIVE_SPREADS = (
+    # (primary_a, primary_b, nature_plus_role) — Champions SPs sum to 66 (max 32 per stat)
+    ("off", "spe", "spe"),
+    ("off", "spe", "off"),
+    ("hp", "off", "off"),
+    ("hp", "def", "def"),
+    ("hp", "spd", "spd"),
+    ("hp", "spe", "spe"),
+)
+
+
+@dataclass
+class SearchConfig:
+    top_k: int = 10  # max candidate joint actions per side in the payoff matrix
+    seeds: int = 8  # total reseeded RNG rollouts per (my_action, opp_action) cell across worlds
+    worlds: int = 4  # determinized hidden-info worlds (tiled across seeds: seeds_per_world >= 1)
+    determinize: bool = True  # shuffle unrevealed opponent bench slots among public OTS roster
+    determinize_spreads: bool = True  # re-roll opponent hidden EV spreads / nature per world
+    resolve_switches: bool = True  # resolve mid-turn KO forceSwitch sub-steps before leaf eval
+    sym_value: bool = True  # zero-sum symmetrize leaf values: 0.5 * (V_me - V_opp)
+    rm_iters: int = 300  # Regret Matching+ iterations for Bayesian Nash solve
+    opp_prior_weight: float = 0.0  # blend weight toward EV vs opponent prior (0.0 = pure Nash)
+    prior_bonus: float = 0.0  # tiny log-prior tie-break added to payoff rows (e.g. 0.01)
+    min_prob: float = 0.03  # prune tiny RM+ residual probabilities below this before sampling
+    temp: float = 1.0  # sampling temperature on equilibrium probabilities (greedy overrides)
+    greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
+    search_preview: bool = True  # also run matrix search at Team Preview
+    opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
+    threads: int = 8  # Rust VecEnv worker threads for parallel search stepping
+    loops: int | None = None  # optional LoopedEntityTransformer loop override
+    amp: bool = True  # BF16 autocast on CUDA
+
+
+@dataclass
+class SearchResult:
+    index: int
+    choice: str
+    probs: np.ndarray  # [K_me] equilibrium probabilities over `candidates`
+    value: float  # estimated Bayesian Nash game value in [-1, 1]
+    exploitability: float  # RM+ Nash gap (0 = exact equilibrium)
+    candidates: np.ndarray  # [K_me] legal action indices considered for `side`
+    payoff_matrix: np.ndarray  # [W, K_me, K_opp] expected payoff matrices
+    elapsed_ms: float
+    leaves: int
+
+
+def solve_bayesian_nash_rm_plus(
+    payoffs: np.ndarray,
+    *,
+    iters: int = 300,
+    opp_priors: np.ndarray | None = None,
+    opp_prior_weight: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Solve the 1-turn incomplete-information zero-sum Bayesian game via Regret Matching+.
+
+    Args:
+        payoffs: `[W, K_me, K_opp]` float64 expected payoffs for `me` in world `w`.
+        iters: number of RM+ iterations with linear averaging (`t = 1..iters`).
+        opp_priors: optional `[W, K_opp]` prior reply probabilities for blending.
+        opp_prior_weight: in `[0, 1]`; when `> 0` and `opp_priors` is given, constrains opponent
+            in each world to play `(1 - alpha) * q_w + alpha * opp_prior_w` (bounded-rationality
+            / Quantal-Nash blend that smoothly interpolates from pure Nash at 0 to pure EV at 1).
+
+    Returns:
+        `(p_avg [K_me], q_avg [W, K_opp], game_value, exploitability)`.
+    """
+    M = np.asarray(payoffs, dtype=np.float64)
+    if M.ndim == 2:
+        M = M[None, :, :]
+    w_cnt, k_me, k_opp = M.shape
+
+    if k_me == 1:
+        q = np.full((w_cnt, k_opp), 1.0 / max(k_opp, 1), dtype=np.float64)
+        val = float(np.mean(np.min(M[:, 0, :], axis=1))) if k_opp > 0 else 0.0
+        return np.array([1.0], dtype=np.float64), q, val, 0.0
+
+    if k_opp == 1:
+        col = M[:, :, 0].mean(axis=0)  # [K_me]
+        best = int(np.argmax(col))
+        p = np.zeros(k_me, dtype=np.float64)
+        p[best] = 1.0
+        return p, np.ones((w_cnt, 1), dtype=np.float64), float(col[best]), 0.0
+
+    # Pure EV maximization against opponent prior when alpha >= 1
+    alpha = float(min(1.0, max(0.0, opp_prior_weight)))
+    if opp_priors is not None and alpha >= 0.999:
+        qp = np.asarray(opp_priors, dtype=np.float64)
+        ev = np.einsum("wij,wj->i", M, qp) / w_cnt
+        best = int(np.argmax(ev))
+        p = np.zeros(k_me, dtype=np.float64)
+        p[best] = 1.0
+        return p, qp, float(ev[best]), 0.0
+
+    # If blending with opponent prior (0 < alpha < 1), fold the fixed prior mixture into
+    # an effective payoff matrix M_eff[w, i, j] = (1 - alpha) * M[w, i, j] + alpha * (M[w] @ qp[w])[i].
+    if opp_priors is not None and alpha > 0.0:
+        qp = np.asarray(opp_priors, dtype=np.float64)
+        prior_ev = np.einsum("wij,wj->wi", M, qp)[:, :, None]  # [W, K_me, 1]
+        M_eff = (1.0 - alpha) * M + alpha * prior_ev
+    else:
+        M_eff = M
+
+    r_me = np.zeros(k_me, dtype=np.float64)
+    r_opp = np.zeros((w_cnt, k_opp), dtype=np.float64)
+    p = np.full(k_me, 1.0 / k_me, dtype=np.float64)
+    q = np.full((w_cnt, k_opp), 1.0 / k_opp, dtype=np.float64)
+
+    p_sum = np.zeros(k_me, dtype=np.float64)
+    q_sum = np.zeros((w_cnt, k_opp), dtype=np.float64)
+    w_total = 0.0
+
+    for t in range(1, iters + 1):
+        # Payoff vector for `me` across worlds: mean_w (M_eff[w] @ q[w])
+        u_me = np.einsum("wij,wj->i", M_eff, q) / w_cnt  # [K_me]
+        v_me = float(p @ u_me)
+        np.maximum(0.0, r_me + (u_me - v_me), out=r_me)
+        s_me = float(r_me.sum())
+        p = (r_me / s_me) if s_me > 1e-12 else np.full(k_me, 1.0 / k_me, dtype=np.float64)
+
+        # Payoff vector for opponent in each world w: M_eff[w]^T @ p (opponent minimizes `me`'s payoff)
+        u_opp = np.einsum("wij,i->wj", M_eff, p)  # [W, K_opp]
+        v_opp = np.einsum("wj,wj->w", u_opp, q)[:, None]  # [W, 1]
+        np.maximum(0.0, r_opp + (v_opp - u_opp), out=r_opp)
+        s_opp = r_opp.sum(axis=1, keepdims=True)  # [W, 1]
+        q = np.where(s_opp > 1e-12, r_opp / np.maximum(s_opp, 1e-12), 1.0 / k_opp)
+
+        wt = float(t)
+        p_sum += wt * p
+        q_sum += wt * q
+        w_total += wt
+
+    p_avg = p_sum / w_total
+    q_avg = q_sum / w_total
+    # Exact exploitability of the average strategy profile in M_eff
+    u_me_final = np.einsum("wij,wj->i", M_eff, q_avg) / w_cnt
+    u_opp_final = np.einsum("wij,i->wj", M_eff, p_avg)
+    val = float(p_avg @ u_me_final)
+    br_me = float(np.max(u_me_final))
+    br_opp = float(np.mean(np.min(u_opp_final, axis=1)))
+    exploitability = max(0.0, (br_me - val) + (val - br_opp))
+    return p_avg, q_avg, val, exploitability
+
+
+def _clean_probs(probs: np.ndarray, *, min_prob: float = 0.03, temp: float = 1.0) -> np.ndarray:
+    """Prune tiny RM+ residual noise probabilities and apply sampling temperature."""
+    p = np.asarray(probs, dtype=np.float64).copy()
+    if p.size <= 1:
+        return np.ones_like(p)
+    if min_prob > 0.0:
+        keep = p >= min_prob
+        if keep.any():
+            p = np.where(keep, p, 0.0)
+    s = float(p.sum())
+    if s <= 1e-12:
+        best = int(np.argmax(probs))
+        p = np.zeros_like(probs, dtype=np.float64)
+        p[best] = 1.0
+        return p
+    p /= s
+    if temp != 1.0 and temp > 0.0:
+        p = np.where(p > 0.0, np.power(p, 1.0 / temp), 0.0)
+        p /= float(p.sum())
+    return p
+
+
+def _mon_public_ots_set(mon: dict[str, Any]) -> dict[str, Any]:
+    """Convert one `omniscient_state` mon entry into a `TeamPool` set dict using public OTS fields."""
+    moves = [m["id"] for m in (mon.get("baseMoves") or []) if m.get("id")]
+    d: dict[str, Any] = {
+        "species": mon["baseSpecies"],
+        "item": mon.get("item") or mon.get("lastItem") or "",
+        "ability": mon.get("baseAbility") or "",
+        "moves": moves,
+        "level": int(mon.get("level") or 50),
+    }
+    gender = mon.get("gender")
+    if gender in ("M", "F"):
+        d["gender"] = gender
+    return d
+
+
+def _sample_plausible_spread(mon: dict[str, Any], rng: random.Random) -> dict[str, Any]:
+    """Sample a plausible competitive Champions SP spread (`<= 66` SPs, max `32`/stat) using
+    ONLY public OTS base stats (never reading the opponent's hidden EVs/nature)."""
+    bs = mon.get("baseStats") or {}
+    atk = int(bs.get("atk", 80))
+    spa = int(bs.get("spa", 80))
+    spe = int(bs.get("spe", 80))
+    off_stat = "atk" if atk >= spa else "spa"
+    dump_stat = "spa" if off_stat == "atk" else "atk"
+
+    # Fast attackers skew toward max-speed/offense; slower mons skew toward HP/bulk/offense.
+    if spe >= 90:
+        weights = (0.35, 0.30, 0.15, 0.05, 0.05, 0.10)
+    elif spe <= 55:
+        weights = (0.05, 0.05, 0.45, 0.20, 0.20, 0.05)
+    else:
+        weights = (0.20, 0.20, 0.30, 0.10, 0.10, 0.10)
+
+    a_role, b_role, plus_role = rng.choices(_COMPETITIVE_SPREADS, weights=weights, k=1)[0]
+    role_map = {"hp": "hp", "off": off_stat, "def": "def", "spd": "spd", "spe": "spe"}
+    sa, sb, splus = role_map[a_role], role_map[b_role], role_map[plus_role]
+    evs = [0, 0, 0, 0, 0, 0]
+    ia, ib = _STATS.index(sa), _STATS.index(sb)
+    evs[ia] = 32
+    evs[ib] = 32
+    # Allocate remaining 2 SPs to hp/def/spd (indices 0, 2, 4) not already maxed
+    rem_choices = [i for i in (0, 2, 4) if i != ia and i != ib]
+    evs[rng.choice(rem_choices)] = 2
+    sminus = dump_stat if splus != dump_stat else ("spe" if spe <= 55 else "def")
+    return {"evs": evs, "plus": splus, "minus": sminus}
+
+
+class MatrixSearcher:
+    """Reusable simultaneous-move Bayesian Nash searcher backed by one persistent `ppk_py.VecEnv`."""
+
+    def __init__(
+        self,
+        agent: torch.nn.Module,
+        device: str | torch.device,
+        cfg: SearchConfig | None = None,
+        rng: random.Random | None = None,
+    ):
+        self.agent = agent.eval()
+        self.device = torch.device(device)
+        self.cfg = cfg or SearchConfig()
+        self.rng = rng or random.Random(1)
+        self.needs_structured = bool(getattr(agent, "needs_structured", False))
+        self.amp = bool(self.cfg.amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
+        self.loops = self.cfg.loops
+
+        self._venv: ppk_py.VecEnv | None = None
+        self._cap = 0
+        self._obs: np.ndarray | None = None
+        self._rows: np.ndarray | None = None
+        self._offsets: np.ndarray | None = None
+        self._ended: np.ndarray | None = None
+        self._winners: np.ndarray | None = None
+        self._turns: np.ndarray | None = None
+        self._sbuf: StructuredBuffers | None = None
+
+    def _ensure_venv(self, env: ppk_py.Env, needed: int) -> ppk_py.VecEnv:
+        """Lazily create (or grow) the persistent Rust `VecEnv` + pre-bound zero-copy buffers."""
+        if self._venv is not None and self._cap >= needed:
+            return self._venv
+        cap = max(needed, self._cap)
+        venv = ppk_py.VecEnv.from_env(env, cap, threads=self.cfg.threads or None)
+        obs = np.zeros((2 * cap, OBS_LEN), dtype=np.float32)
+        rows = np.zeros((2 * cap * MAX_ROWS_PER_SIDE, COMPONENTS), dtype=np.int16)
+        offsets = np.zeros(2 * cap + 1, dtype=np.int32)
+        ended = np.zeros(cap, dtype=np.uint8)
+        winners = np.zeros(cap, dtype=np.int8)
+        turns = np.zeros(cap, dtype=np.int32)
+        venv.bind(obs=obs, rows=rows, offsets=offsets, ended=ended, winners=winners, turns=turns)
+        self._venv = venv
+        self._cap = cap
+        self._obs = obs
+        self._rows = rows
+        self._offsets = offsets
+        self._ended = ended
+        self._winners = winners
+        self._turns = turns
+        self._sbuf = StructuredBuffers(cap) if self.needs_structured else None
+        return venv
+
+    @torch.no_grad()
+    def _forward(self, obs_t: torch.Tensor | StructuredObs, *, aux: bool = False):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+            if self.needs_structured:
+                out = self.agent(obs_t, aux=aux, loops=self.loops)
+            else:
+                out = self.agent(obs_t, aux=aux)
+        if aux:
+            logits, value, pair, aux_out = out
+            return logits.float(), value.float(), pair.float(), {k: v.float() for k, v in aux_out.items()}
+        logits, value, pair = out
+        return logits.float(), value.float(), pair.float()
+
+    @torch.no_grad()
+    def _single_policy(
+        self, env: ppk_py.Env, side: int, *, need_aux: bool = False
+    ) -> tuple[np.ndarray, float, torch.Tensor | None]:
+        """Policy probabilities `[L]` and value scalar for `(env, side)` (plus optional `aux['opp']`)."""
+        obs_flat = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
+        comps = encode_env_actions(env, side, obs_flat)
+        if self.needs_structured:
+            s_obs = observe_env_structured(env, side, obs_flat)
+            obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([s_obs]).to(self.device)
+        else:
+            obs_t = torch.from_numpy(obs_flat[None]).to(self.device)
+
+        want_aux = bool(need_aux and getattr(self.agent, "aux", None) and "opp" in self.agent.aux)
+        if want_aux:
+            logits, value, pair, aux_out = self._forward(obs_t, aux=True)
+            opp_logits = aux_out["opp"]
+        else:
+            logits, value, pair = self._forward(obs_t, aux=False)
+            opp_logits = None
+
+        comps_t = torch.from_numpy(comps[None]).to(self.device)
+        n_t = torch.tensor([len(comps)], device=self.device)
+        scores = choice_logits(logits, comps_t, n_t, pair, self.agent.pair_emb)
+        probs = torch.softmax(scores, dim=1)[0].cpu().numpy()
+        return probs, float(value[0].item()), opp_logits
+
+    @torch.no_grad()
+    def _batch_values_from_bound(self, slot_indices: np.ndarray, side: int) -> np.ndarray:
+        """Evaluate value head for `slot_indices` (0..cap-1) from current bound `self._obs` / `_sbuf`."""
+        if len(slot_indices) == 0:
+            return np.zeros(0, dtype=np.float32)
+        assert self._obs is not None and self._venv is not None
+        opp_side = 1 - side
+        me_rows = 2 * slot_indices + side
+        opp_rows = 2 * slot_indices + opp_side
+
+        if self.cfg.sym_value:
+            # Only symmetrize slots where BOTH sides have a valid observation (Move turn).
+            req_me = self._obs[me_rows, REQUEST_STATE]
+            req_opp = self._obs[opp_rows, REQUEST_STATE]
+            both_move = (req_me == 3.0) & (req_opp == 3.0)
+            all_rows = np.concatenate([me_rows, opp_rows[both_move]])
+        else:
+            both_move = np.zeros(len(slot_indices), dtype=bool)
+            all_rows = me_rows
+
+        if self.needs_structured:
+            assert self._sbuf is not None
+            s_all = self._sbuf.observe(self._venv, self._obs)
+            obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(all_rows).to(self.device)
+        else:
+            obs_t = torch.from_numpy(np.ascontiguousarray(self._obs[all_rows])).to(self.device)
+
+        vals = self._forward(obs_t)[1].cpu().numpy()
+        v_me = vals[: len(slot_indices)]
+        if both_move.any():
+            v_opp = vals[len(slot_indices) :]
+            v_me = v_me.copy()
+            v_me[both_move] = 0.5 * (v_me[both_move] - v_opp)
+        return v_me
+
+    @torch.no_grad()
+    def _batch_greedy_actions(self, side_rows: np.ndarray) -> np.ndarray:
+        """Pick greedy legal action index for each `side_row` (0..2*cap-1) in bound buffers."""
+        assert self._obs is not None and self._rows is not None and self._offsets is not None and self._venv is not None
+        if len(side_rows) == 0:
+            return np.zeros(0, dtype=np.int32)
+        if self.needs_structured:
+            assert self._sbuf is not None
+            s_all = self._sbuf.observe(self._venv, self._obs)
+            obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(side_rows).to(self.device)
+        else:
+            obs_t = torch.from_numpy(np.ascontiguousarray(self._obs[side_rows])).to(self.device)
+        logits, _, pair = self._forward(obs_t)
+        is_preview = self._obs[:, REQUEST_STATE] == TEAM_PREVIEW
+        flat_comps = encode_vec_rows(self._rows, self._offsets, is_preview)
+        comps, n = pad_flat_choices(flat_comps, self._offsets, side_rows)
+        scores = choice_logits(
+            logits,
+            torch.from_numpy(comps).to(self.device),
+            torch.from_numpy(n).to(self.device),
+            pair,
+            self.agent.pair_emb,
+        )
+        return scores.argmax(dim=1).cpu().numpy().astype(np.int32)
+
+    def _build_world_envs(self, env: ppk_py.Env, opp_side: int, n_worlds: int) -> list[ppk_py.Env]:
+        """Build `n_worlds` honest OTS determinized clones of `env`:
+
+        1. True Bring-6-Pick-4 unrevealed back-mon determinization: re-samples WHICH unrevealed
+           opponent OTS mons were brought into the hidden bench slots of `sides[opp_side]['pokemon']`
+           (via `Env.from_state`, sampling distinct combinations without replacement so e.g. 4 worlds
+           cover 4/6 of Turn 1 back-pairs and 3 worlds cover 100% of the 3 remaining mons once 3
+           have been revealed!).
+        2. Optional hidden EV spread / nature re-rolling via `Env.set_spreads` using only public
+           base stats.
+
+        Runs in O(n_worlds) (~1 ms per world)."""
+        cfg = self.cfg
+        req = env.request_state(opp_side)
+        hb_set = set(env.hidden_bench(opp_side)) if (cfg.determinize and req != "teampreview") else set()
+        need_spreads = bool(cfg.determinize_spreads)
+        if not hb_set and not need_spreads:
+            return [env.clone()]
+
+        st = env.omniscient_state()
+        opp_st = st["sides"][opp_side]
+        opp_mons = opp_st["mons"]
+        brought = list(opp_st["pokemon"])
+        active_set = {a for a in opp_st["active"] if a is not None}
+
+        # Truly unrevealed opponent OTS mons: never switched in, not active, not fainted,
+        # no revealed item gone, full HP, and cleared by Rust `hidden_bench` (Illusion-safe).
+        unrevealed = [
+            i for i, m in enumerate(opp_mons)
+            if i in hb_set
+            and i not in active_set
+            and not m.get("fainted", False)
+            and int(m.get("previouslySwitchedIn") or 0) == 0
+            and not m.get("revealedItemGone", False)
+            and m.get("hp") == m.get("maxhp")
+        ]
+        unrevealed_set = set(unrevealed)
+        hidden_brought_pos = [p for p, idx in enumerate(brought) if idx in unrevealed_set]
+        k_hidden = len(hidden_brought_pos)
+        need_bench = k_hidden >= 1 and len(unrevealed) > k_hidden
+
+        if not need_bench and not need_spreads:
+            return [env.clone()]
+
+        sampled_combos: list[tuple[int, ...]] = []
+        t0_sets = t1_sets = None
+        if need_bench:
+            all_combos = list(itertools.combinations(unrevealed, k_hidden))
+            self.rng.shuffle(all_combos)
+            if not need_spreads and len(all_combos) < n_worlds:
+                n_worlds = len(all_combos)
+            for w in range(n_worlds):
+                sampled_combos.append(all_combos[w % len(all_combos)])
+            t0_sets = [_mon_public_ots_set(m) for m in st["sides"][0]["mons"]]
+            t1_sets = [_mon_public_ots_set(m) for m in st["sides"][1]["mons"]]
+
+        world_envs: list[ppk_py.Env] = []
+        for w in range(n_worlds):
+            if need_bench:
+                assert t0_sets is not None and t1_sets is not None
+                st_mod = copy.deepcopy(st)
+                new_brought = list(brought)
+                for pos, mon_idx in zip(hidden_brought_pos, sampled_combos[w]):
+                    new_brought[pos] = mon_idx
+                st_mod["sides"][opp_side]["pokemon"] = new_brought
+                # Sync each mon's `position` to its live slot in `new_brought` (unbrought mons
+                # get positions `len(new_brought)..len-1`), required by `actions.rs` switch swaps.
+                opp_mons_mod = st_mod["sides"][opp_side]["mons"]
+                brought_set = set(new_brought)
+                for pos, mon_idx in enumerate(new_brought):
+                    opp_mons_mod[mon_idx]["position"] = pos
+                next_pos = len(new_brought)
+                for mon_idx in range(len(opp_mons_mod)):
+                    if mon_idx not in brought_set:
+                        opp_mons_mod[mon_idx]["position"] = next_pos
+                        next_pos += 1
+                w_env = ppk_py.Env.from_state(random_seed(self.rng), t0_sets, t1_sets, st_mod)
+            else:
+                w_env = env.clone()
+            if need_spreads:
+                sp = [_sample_plausible_spread(m, self.rng) for m in opp_mons]
+                w_env.set_spreads(opp_side, sp)
+            world_envs.append(w_env)
+        return world_envs
+
+    @torch.no_grad()
+    def _propose_opp_for_worlds(
+        self,
+        world_envs: list[ppk_py.Env],
+        opp_side: int,
+        aux_opp_logits: torch.Tensor | None,
+        k_opp: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Propose top `k_opp` opponent legal action indices `[W, eff_k]` and normalized prior
+        probabilities `[W, eff_k]` across all `W` determinized worlds in ONE batched GPU forward."""
+        w_cnt = len(world_envs)
+        flat_list = []
+        struct_list = []
+        comps_list = []
+        for w_env in world_envs:
+            o_flat = np.frombuffer(w_env.observation_array(opp_side), dtype=np.float32).copy()
+            flat_list.append(o_flat)
+            comps_list.append(encode_env_actions(w_env, opp_side, o_flat))
+            if self.needs_structured:
+                struct_list.append(observe_env_structured(w_env, opp_side, o_flat))
+
+        comps_np, n_np = pad_choices(comps_list)
+        comps_t = torch.from_numpy(comps_np).to(self.device)
+        n_t = torch.from_numpy(n_np).to(self.device)
+
+        src = self.cfg.opp_source
+        scores_pol = None
+        scores_aux = None
+        if src in ("policy", "blend") or aux_opp_logits is None:
+            if self.needs_structured:
+                obs_t: torch.Tensor | StructuredObs = StructuredObs.stack(struct_list).to(self.device)
+            else:
+                obs_t = torch.from_numpy(np.stack(flat_list)).to(self.device)
+            logits, _, pair = self._forward(obs_t)
+            scores_pol = choice_logits(logits, comps_t, n_t, pair, self.agent.pair_emb)
+
+        if src in ("aux", "blend") and aux_opp_logits is not None:
+            aux_pad = torch.nn.functional.pad(aux_opp_logits, (0, 1)).expand(w_cnt, -1)
+            scores_aux = choice_logits(aux_pad, comps_t, n_t)
+
+        if src == "blend" and scores_pol is not None and scores_aux is not None:
+            logp = 0.7 * torch.log_softmax(scores_pol, dim=1) + 0.3 * torch.log_softmax(scores_aux, dim=1)
+            probs_t = torch.softmax(logp, dim=1)
+        elif src == "aux" and scores_aux is not None:
+            probs_t = torch.softmax(scores_aux, dim=1)
+        else:
+            assert scores_pol is not None
+            probs_t = torch.softmax(scores_pol, dim=1)
+
+        probs_np = probs_t.cpu().numpy()  # [W, max_L]
+        min_l = int(n_np.min())
+        eff_k = max(1, min(k_opp, min_l))
+        opp_idx = np.zeros((w_cnt, eff_k), dtype=np.int32)
+        opp_pr = np.zeros((w_cnt, eff_k), dtype=np.float64)
+        for w in range(w_cnt):
+            lw = int(n_np[w])
+            p_w = probs_np[w, :lw]
+            top = np.argsort(-p_w)[:eff_k]
+            opp_idx[w] = top
+            pr = p_w[top].astype(np.float64)
+            s = float(pr.sum())
+            opp_pr[w] = pr / s if s > 1e-12 else np.full(eff_k, 1.0 / eff_k)
+        return opp_idx, opp_pr
+
+    def _rollout_world(
+        self,
+        venv: ppk_py.VecEnv,
+        w_env: ppk_py.Env,
+        side: int,
+        my_cands: np.ndarray,
+        opp_cands_w: np.ndarray,
+        opp_waiting: bool,
+        seeds_per_world: int,
+    ) -> np.ndarray:
+        """Fork `w_env` into `k_me * k_opp * seeds_per_world` reseeded branches, step 1 turn,
+        optionally resolve mid-turn KO `forceSwitch`es, and return `[k_me, k_opp]` mean values."""
+        assert self._obs is not None and self._ended is not None and self._winners is not None
+        assert self._rows is not None and self._offsets is not None
+        opp_side = 1 - side
+        k_me = len(my_cands)
+        k_opp = len(opp_cands_w)
+        n_used = k_me * k_opp * seeds_per_world
+
+        # Fork & reseed every slot with independent fast,<hex> PRNG streams (zero RNG leakage!)
+        venv.fork_from(w_env, seeds=random_seed(self.rng), fast_rng=True)
+        venv.legal_actions_into(self._rows, self._offsets)
+
+        actions = np.zeros(2 * self._cap, dtype=np.int32)
+        act_view = actions[: 2 * n_used].reshape(k_me, k_opp, seeds_per_world, 2)
+        act_view[..., side] = my_cands[:, None, None]
+        if opp_waiting:
+            act_view[..., opp_side] = -1
+        else:
+            act_view[..., opp_side] = opp_cands_w[None, :, None]
+
+        if n_used < self._cap:
+            counts = np.diff(self._offsets)
+            tail_rows = np.arange(2 * n_used, 2 * self._cap)
+            actions[tail_rows] = np.where(counts[tail_rows] > 0, 0, -1)
+
+        venv.step_bound(actions)
+
+        used = np.arange(n_used, dtype=np.int64)
+        leaf_val = np.zeros(n_used, dtype=np.float32)
+        resolved = np.zeros(n_used, dtype=bool)
+
+        def _score_terminals() -> None:
+            done_now = (~resolved) & (self._ended[:n_used] != 0)
+            if not done_now.any():
+                return
+            w_arr = self._winners[:n_used][done_now]
+            leaf_val[done_now] = np.where(w_arr == side, 1.0, np.where(w_arr == opp_side, -1.0, 0.0))
+            resolved[done_now] = True
+
+        _score_terminals()
+
+        req_s0 = self._obs[0 : 2 * n_used : 2, REQUEST_STATE]
+        req_s1 = self._obs[1 : 2 * n_used : 2, REQUEST_STATE]
+        at_move = (~resolved) & (req_s0 == 3.0) & (req_s1 == 3.0)
+        if at_move.any():
+            leaf_val[at_move] = self._batch_values_from_bound(used[at_move], side)
+            resolved[at_move] = True
+
+        if self.cfg.resolve_switches:
+            for _ in range(2):
+                pending = ~resolved
+                if not pending.any():
+                    break
+                counts = np.diff(self._offsets)
+                sub_act = np.where(counts > 0, 0, -1).astype(np.int32)
+                p_slots = used[pending]
+                p_rows = np.concatenate([2 * p_slots, 2 * p_slots + 1])
+                active_p_rows = p_rows[counts[p_rows] > 0]
+                if len(active_p_rows) > 0:
+                    sub_act[active_p_rows] = self._batch_greedy_actions(active_p_rows)
+                ended_all = self._ended != 0
+                sub_act[0::2][ended_all] = -1
+                sub_act[1::2][ended_all] = -1
+                venv.step_bound(sub_act)
+                _score_terminals()
+                req_s0 = self._obs[0 : 2 * n_used : 2, REQUEST_STATE]
+                req_s1 = self._obs[1 : 2 * n_used : 2, REQUEST_STATE]
+                newly_move = (~resolved) & (req_s0 == 3.0) & (req_s1 == 3.0)
+                if newly_move.any():
+                    leaf_val[newly_move] = self._batch_values_from_bound(used[newly_move], side)
+                    resolved[newly_move] = True
+
+        still = ~resolved
+        if still.any():
+            counts = np.diff(self._offsets[: 2 * n_used + 1])
+            s_idx = used[still]
+            me_dec = counts[2 * s_idx + side] > 0
+            if me_dec.any():
+                leaf_val[s_idx[me_dec]] = self._batch_values_from_bound(s_idx[me_dec], side)
+            if (~me_dec).any():
+                leaf_val[s_idx[~me_dec]] = -self._batch_values_from_bound(s_idx[~me_dec], opp_side)
+
+        return leaf_val.reshape(k_me, k_opp, seeds_per_world).mean(axis=-1).astype(np.float64)
+
+    def decide(
+        self, env: ppk_py.Env, side: int, choices: list[str] | None = None
+    ) -> SearchResult:
+        """Run Bayesian Nash matrix search on `(env, side)` and return the chosen legal action."""
+        t0 = time.perf_counter()
+        choices = env.legal_choices(side) if choices is None else choices
+        n_choices = len(choices)
+        if n_choices <= 1:
+            return SearchResult(
+                index=0, choice=choices[0] if choices else "",
+                probs=np.array([1.0]), value=0.0, exploitability=0.0,
+                candidates=np.array([0], dtype=np.int32),
+                payoff_matrix=np.zeros((1, 1, 1), dtype=np.float64),
+                elapsed_ms=0.0, leaves=0,
+            )
+
+        cfg = self.cfg
+        opp_side = 1 - side
+        req_me = env.request_state(side)
+
+        # 1. Root neural policy proposal for `side`
+        need_aux = cfg.opp_source in ("aux", "blend")
+        my_probs_all, root_val, aux_opp_logits = self._single_policy(env, side, need_aux=need_aux)
+
+        if req_me == "teampreview" and not cfg.search_preview:
+            idx = int(np.argmax(my_probs_all)) if cfg.greedy else int(
+                self.rng.choices(range(n_choices), weights=my_probs_all, k=1)[0]
+            )
+            return SearchResult(
+                index=idx, choice=choices[idx], probs=my_probs_all, value=root_val, exploitability=0.0,
+                candidates=np.arange(n_choices, dtype=np.int32),
+                payoff_matrix=np.zeros((1, n_choices, 1), dtype=np.float64),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0, leaves=0,
+            )
+
+        k_me = min(cfg.top_k, n_choices)
+        my_cands = np.argsort(-my_probs_all)[:k_me].astype(np.int32)
+        my_prior = my_probs_all[my_cands].astype(np.float64)
+        my_prior /= max(float(my_prior.sum()), 1e-12)
+
+        opp_choices = env.legal_choices(opp_side)
+        opp_waiting = len(opp_choices) == 0
+
+        # 2. Build W honest OTS determinized world clones (O(W) ~ 0.2 ms)
+        req_worlds = max(1, min(cfg.worlds, cfg.seeds))
+        world_envs = self._build_world_envs(env, opp_side, req_worlds)
+        n_worlds = len(world_envs)
+        seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))
+
+        # 3. Propose world-specific opponent candidate replies in ONE batched GPU forward (B = W)
+        if opp_waiting:
+            opp_cands = np.full((n_worlds, 1), -1, dtype=np.int32)
+            opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
+            k_opp = 1
+        else:
+            est_k_opp = min(cfg.top_k, len(opp_choices))
+            opp_cands, opp_priors = self._propose_opp_for_worlds(
+                world_envs, opp_side, aux_opp_logits, est_k_opp
+            )
+            k_opp = opp_cands.shape[1]
+
+        # 4. Evaluate each world's K_me × K_opp payoff matrix in parallel on one persistent VecEnv
+        per_world = k_me * k_opp * seeds_per_world
+        venv = self._ensure_venv(world_envs[0], per_world)
+        M = np.zeros((n_worlds, k_me, k_opp), dtype=np.float64)
+        for w, w_env in enumerate(world_envs):
+            M[w] = self._rollout_world(venv, w_env, side, my_cands, opp_cands[w], opp_waiting, seeds_per_world)
+
+        if cfg.prior_bonus > 0.0:
+            M = M + cfg.prior_bonus * np.log(np.maximum(my_prior, 1e-6))[None, :, None]
+
+        # 5. Solve exact Bayesian Nash Equilibrium via Regret Matching+
+        p_nash, _, game_val, expl = solve_bayesian_nash_rm_plus(
+            M,
+            iters=cfg.rm_iters,
+            opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
+            opp_prior_weight=cfg.opp_prior_weight,
+        )
+        probs = _clean_probs(p_nash, min_prob=cfg.min_prob, temp=cfg.temp)
+        if cfg.greedy:
+            pick_local = int(np.argmax(probs))
+        else:
+            pick_local = int(self.rng.choices(range(k_me), weights=probs, k=1)[0])
+        chosen_idx = int(my_cands[pick_local])
+
+        return SearchResult(
+            index=chosen_idx,
+            choice=choices[chosen_idx],
+            probs=probs,
+            value=game_val,
+            exploitability=expl,
+            candidates=my_cands,
+            payoff_matrix=M,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            leaves=n_worlds * per_world,
+        )
+
+
+def eval_search_match(
+    searcher: MatrixSearcher,
+    opponent: PolicyPlayer | str,
+    battles: int,
+    rng: random.Random,
+    *,
+    team_pool: ppk_py.TeamPool | None = None,
+    max_decisions: int = 400,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Play `battles` mirrored battles between `searcher` and `opponent` (a `PolicyPlayer` or a
+    built-in Rust baseline name). Returns win rate + search timing stats."""
+    builtin = normalize_builtin_opponent(opponent) if isinstance(opponent, str) else None
+
+    wins = losses = draws = panics = 0
+    total_ms = 0.0
+    total_decisions = 0
+    total_leaves = 0
+    t_match = time.perf_counter()
+
+    if builtin is not None:
+        # Drive a 1-slot VecEnv with Rust's exact built-in opponent + randomized seats!
+        master = random_seed(rng)
+        common = dict(threads=1, record=False, fast_rng=True, autoreset="off",
+                      opponent=builtin, side_randomize=True, observe_builtin=False)
+        host = (ppk_py.VecEnv.from_pool(1, team_pool, master, **common)
+                if team_pool is not None else ppk_py.VecEnv.from_random(1, master, fast=True, **common))
+        for b in range(battles):
+            if b > 0:
+                seed_b = random_seed(rng)
+                if team_pool is not None:
+                    i1, i2 = rng.randrange(len(team_pool)), rng.randrange(len(team_pool))
+                    host.reset_done_pool(team_pool, [seed_b], [i1], [i2], fast_rng=True)
+                else:
+                    host.reset_done_random([seed_b], fast=True, fast_rng=True)
+            bot_side = int(host.builtin_sides()[0])
+            my_side = 1 - bot_side
+            step = 0
+            while not int(host.ended()[0]) and step < max_decisions:
+                env = host.env(0)
+                my_choices = env.legal_choices(my_side)
+                if my_choices:
+                    res = searcher.decide(env, my_side, my_choices)
+                    act = np.array([res.index], dtype=np.int32)
+                    if res.leaves > 0:
+                        total_ms += res.elapsed_ms
+                        total_decisions += 1
+                        total_leaves += res.leaves
+                else:
+                    act = np.array([-1], dtype=np.int32)
+                host.step(act)
+                step += 1
+            if int(host.failed()[0]):
+                host.take_errors()
+                panics += 1
+                draws += 1
+            elif not int(host.ended()[0]):
+                draws += 1
+            else:
+                w = int(np.frombuffer(host.winners(), dtype=np.int8)[0])
+                if w == my_side:
+                    wins += 1
+                elif w == bot_side:
+                    losses += 1
+                else:
+                    draws += 1
+            if verbose and ((b + 1) % max(1, battles // 10) == 0 or b + 1 == battles):
+                wr = (wins + 0.5 * draws) / (b + 1)
+                print(f"  [{b + 1}/{battles}] {wins}W-{losses}L-{draws}D ({wr:.1%})  "
+                      f"{total_ms / max(total_decisions, 1):.1f} ms/dec", flush=True)
+    else:
+        assert isinstance(opponent, PolicyPlayer)
+        for b in range(battles):
+            if team_pool is not None:
+                t1 = team_pool.team(rng.randrange(len(team_pool)))
+                t2 = team_pool.team(rng.randrange(len(team_pool)))
+            else:
+                t1 = ppk_py.random_team(random_seed(rng), fast=True)
+                t2 = ppk_py.random_team(random_seed(rng), fast=True)
+            env = ppk_py.Env(random_seed(rng), t1, t2)
+            my_side = b % 2
+            opp_side = 1 - my_side
+            step = 0
+            panicked = False
+            while not env.done and step < max_decisions:
+                my_choices = env.legal_choices(my_side)
+                opp_choices = env.legal_choices(opp_side)
+                c_me = None
+                c_opp = None
+                if my_choices:
+                    res = searcher.decide(env, my_side, my_choices)
+                    c_me = res.choice
+                    if res.leaves > 0:
+                        total_ms += res.elapsed_ms
+                        total_decisions += 1
+                        total_leaves += res.leaves
+                if opp_choices:
+                    o_flat = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
+                    o_comps = encode_env_actions(env, opp_side, o_flat)
+                    o_in = observe_env_structured(env, opp_side, o_flat) if opponent.needs_structured else o_flat
+                    oidx, _, _ = opponent.act_single(o_in, o_comps)
+                    c_opp = opp_choices[oidx]
+                try:
+                    env.step(c_me, c_opp) if my_side == 0 else env.step(c_opp, c_me)
+                except Exception:
+                    panicked = True
+                    break
+                step += 1
+
+            if panicked:
+                panics += 1
+                draws += 1
+            elif not env.done or env.winner is None:
+                draws += 1
+            elif (env.winner == "p1" and my_side == 0) or (env.winner == "p2" and my_side == 1):
+                wins += 1
+            else:
+                losses += 1
+            if verbose and ((b + 1) % max(1, battles // 10) == 0 or b + 1 == battles):
+                wr = (wins + 0.5 * draws) / (b + 1)
+                print(f"  [{b + 1}/{battles}] {wins}W-{losses}L-{draws}D ({wr:.1%})  "
+                      f"{total_ms / max(total_decisions, 1):.1f} ms/dec", flush=True)
+
+    return {
+        "battles": battles,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "panics": panics,
+        "win_rate": (wins + 0.5 * draws) / max(battles, 1),
+        "avg_ms_per_decision": round(total_ms / max(total_decisions, 1), 2),
+        "avg_leaves_per_decision": round(total_leaves / max(total_decisions, 1), 1),
+        "decisions": total_decisions,
+        "seconds": round(time.perf_counter() - t_match, 1),
+    }

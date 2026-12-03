@@ -22,6 +22,7 @@ from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent
 from .engine import engine_commit
 from .features import check_engine
 from .samples import SampleWriter
+from .search import MatrixSearcher, SearchConfig, eval_search_match
 from .teams import build_team_pool
 
 ALL_BASELINES = ("random", "max_base_power", "simple_heuristics")
@@ -100,6 +101,15 @@ def main() -> None:
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = checkpoint default)")
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True, help="BF16 mixed precision on CUDA")
+    ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
+    ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions per side in matrix search")
+    ap.add_argument("--search-seeds", type=int, default=8, help="reseeded RNG rollouts per (a, b) cell")
+    ap.add_argument("--search-worlds", type=int, default=4, help="honest OTS determinized hidden-info worlds")
+    ap.add_argument("--search-det", action=argparse.BooleanOptionalAction, default=True, help="shuffle unrevealed opponent bench")
+    ap.add_argument("--search-spreads", action=argparse.BooleanOptionalAction, default=True, help="re-roll hidden opponent EV spreads")
+    ap.add_argument("--search-opp-prior", type=float, default=0.0, help="blend weight toward opponent prior EV (0 = pure Nash)")
+    ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
+    ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=True, help="also search Team Preview")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -109,7 +119,6 @@ def main() -> None:
 
     agent, info = load_agent(args.checkpoint, args.device)
     print(f"Engine now {engine_commit()}; {args.checkpoint} was trained on {info.get('engine_commit')}")
-    player = PolicyPlayer(agent, args.device, args.greedy, amp=args.amp, loops=args.loops or None)
     team_pool, _ = build_team_pool(args.teams, rng)
 
     if args.opponent == "all":
@@ -120,6 +129,31 @@ def main() -> None:
         opp = PolicyPlayer(load_agent(args.opponent, args.device)[0], args.device, args.greedy, amp=args.amp)
         targets = [(args.opponent, opp)]
 
+    if args.search:
+        scfg = SearchConfig(
+            top_k=args.search_k,
+            seeds=args.search_seeds,
+            worlds=args.search_worlds,
+            determinize=args.search_det,
+            determinize_spreads=args.search_spreads,
+            opp_prior_weight=args.search_opp_prior,
+            opp_source=args.search_opp_source,
+            search_preview=args.search_preview,
+            greedy=args.greedy,
+            threads=args.threads or 8,
+            loops=args.loops or None,
+            amp=args.amp,
+        )
+        searcher = MatrixSearcher(agent, args.device, scfg, rng=random.Random(args.seed + 777))
+        for label, opp in targets:
+            t0 = time.perf_counter()
+            match_rng = random.Random(f"{args.seed}-{label}")
+            r = eval_search_match(searcher, opp, args.battles, match_rng, team_pool=team_pool, verbose=True)
+            print(_format_result(f"{args.checkpoint}[search] vs {label} ({args.teams})", r, time.perf_counter() - t0)
+                  + f"  [{r['avg_ms_per_decision']:.1f} ms/dec, {r['avg_leaves_per_decision']:.0f} leaves]")
+        return
+
+    player = PolicyPlayer(agent, args.device, args.greedy, amp=args.amp, loops=args.loops or None)
     for label, opp in targets:
         t0 = time.perf_counter()
         match_rng = random.Random(f"{args.seed}-{label}")

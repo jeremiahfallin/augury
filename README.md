@@ -95,14 +95,23 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `auxiliary.py`: six trunk heads predict the opponent's choice in the same round, each visible
   Pokémon's HP change and faint by the next decision (masking unseen R07 foes and Illusion
   ambiguities), turns left, and next weather and terrain (`--aux all` by default, `--aux-coef 0.1`).
+- `search.py`: neural-guided 1-turn **Bayesian Nash matrix search** (`MatrixSearcher`, enabled via
+  `--search` on `ppk-eval` and `ppk-showdown`): samples `W` honest OTS determinized worlds (re-sampling
+  which unrevealed opponent OTS mons were brought via `Env.from_state` plus hidden EV spreads via
+  `Env.set_spreads`, and reseeding every branch with independent `fast,<hex>` PRNG streams), evaluates
+  each `K_me × K_opp` payoff matrix in parallel on one persistent `ppk_py.VecEnv` + batched GPU value
+  pass (with optional mid-turn `forceSwitch` resolution and zero-sum symmetrization), and solves the
+  incomplete-information game $\max_p \frac{1}{W} \sum_w \min_{q_w} p^\top M_w q_w$ via Regret Matching+.
 - `evaluate.py`: `ppk-eval`, benchmarks a checkpoint against `all` (or one of `random`,
   `maxbp`/`max_base_power`, `heuristic`/`simple_heuristics`) or another checkpoint, on
-  `--teams random|meta|mix|<path>`.
+  `--teams random|meta|mix|<path>`, with optional `--search` (`--search-k`, `--search-seeds`,
+  `--search-worlds`, `--search-opp-prior`, `--search-opp-source`).
 - `dashboard.py`, `dashboard.html`: `ppk-dash`, a zero-dependency read-only web dashboard
   (`runs/*/metrics.jsonl`, `config.json`, `train.log`, Showdown benchmarks, and `nvidia-smi`
   GPU telemetry). On `tower`, `sh server/dashboard.sh start` serves it at `http://192.168.1.49:8019`.
 - `showdown.py`, `showdown_bench.py`: `ppk-showdown`, a checkpoint against poke-env Showdown
-  bots on a local server (next section; supports `--teams`).
+  bots or external challengers (`--challenge`, e.g. Foul Play Doubles) on a local server (supports
+  `--teams` and `--search`).
 
 A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `metrics.jsonl`,
 checkpoints (`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if any `VecEnv` slot panicked.

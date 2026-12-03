@@ -40,6 +40,7 @@ from .agent import load_agent
 from .arena import PolicyPlayer
 from .engine import engine_commit, random_seed
 from .features import check_engine
+from .search import MatrixSearcher, SearchConfig
 from .showdown import Mirror, MirrorError, canonical_request, pack_team, parse_mirror_line, validator_refuses
 from .structured import check_structured_engine, observe_env_structured
 from .teams import build_team_pool
@@ -248,11 +249,33 @@ def without_default(base: type[Player]) -> type[Player]:
     return NoDefault
 
 
-def policy_decider(checkpoint: str, device: str, greedy: bool, loops: int | None = None) -> tuple[Decide, dict]:
+def policy_decider(
+    checkpoint: str,
+    device: str,
+    greedy: bool,
+    loops: int | None = None,
+    search_cfg: SearchConfig | None = None,
+    seed: int = 1,
+) -> tuple[Decide, dict]:
     check_engine()
     agent, info = load_agent(checkpoint, device)
     if getattr(agent, "needs_structured", False):
         check_structured_engine()
+    if search_cfg is not None:
+        searcher = MatrixSearcher(agent, device, search_cfg, rng=random.Random(seed + 777))
+        stats = {"ms": 0.0, "decisions": 0, "leaves": 0}
+
+        def decide_search(env: ppk_py.Env, side: int, choices: list[str]) -> str:
+            res = searcher.decide(env, side, choices)
+            if res.leaves > 0:
+                stats["ms"] += res.elapsed_ms
+                stats["decisions"] += 1
+                stats["leaves"] += res.leaves
+            return res.choice
+
+        info["_search_stats"] = stats
+        return decide_search, info
+
     player = PolicyPlayer(agent, device, greedy, amp=True, loops=loops)
 
     def decide(env: ppk_py.Env, side: int, choices: list[str]) -> str:
@@ -368,6 +391,16 @@ def main() -> None:
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = default)")
+    ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
+    ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions per side in matrix search")
+    ap.add_argument("--search-seeds", type=int, default=8, help="reseeded RNG rollouts per (a, b) cell")
+    ap.add_argument("--search-worlds", type=int, default=4, help="honest OTS determinized hidden-info worlds")
+    ap.add_argument("--search-det", action=argparse.BooleanOptionalAction, default=True, help="shuffle unrevealed opponent bench")
+    ap.add_argument("--search-spreads", action=argparse.BooleanOptionalAction, default=True, help="re-roll hidden opponent EV spreads")
+    ap.add_argument("--search-opp-prior", type=float, default=0.0, help="blend weight toward opponent prior EV (0 = pure Nash)")
+    ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
+    ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=True, help="also search Team Preview")
+    ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", help="results folder (default runs/showdown-<checkpoint run>-<opponent>-<time>)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -375,21 +408,45 @@ def main() -> None:
     args = ap.parse_args()
     if args.username and not args.username.lower().startswith("ppk"):
         ap.error("--username must start with 'ppk' so the local server emits |ppkmirror| lines")
-    concurrent = args.concurrent or (1 if args.challenge else 8)
+    concurrent = args.concurrent or (1 if (args.challenge or args.search) else 8)
     opp_label = args.challenge or args.opponent
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
 
+    search_cfg = None
+    if args.search:
+        search_cfg = SearchConfig(
+            top_k=args.search_k,
+            seeds=args.search_seeds,
+            worlds=args.search_worlds,
+            determinize=args.search_det,
+            determinize_spreads=args.search_spreads,
+            opp_prior_weight=args.search_opp_prior,
+            opp_source=args.search_opp_source,
+            search_preview=args.search_preview,
+            greedy=args.greedy,
+            threads=args.search_threads,
+            loops=args.loops or None,
+        )
+
     if args.checkpoint == "random":
         decide, info, name = random_decider(rng), {}, "random"
     else:
-        decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None)
+        decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None,
+                                      search_cfg=search_cfg, seed=args.seed)
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
     config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "battles": args.battles,
-              "greedy": args.greedy, "seed": args.seed, "server": args.server, "engine_commit": engine_commit(),
-              "trained_on": info.get("engine_commit")}
+              "greedy": args.greedy, "search": args.search, "seed": args.seed, "server": args.server,
+              "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
+    if search_cfg is not None:
+        config["search_cfg"] = {
+            "top_k": search_cfg.top_k, "seeds": search_cfg.seeds, "worlds": search_cfg.worlds,
+            "determinize": search_cfg.determinize, "determinize_spreads": search_cfg.determinize_spreads,
+            "opp_prior_weight": search_cfg.opp_prior_weight, "opp_source": search_cfg.opp_source,
+            "search_preview": search_cfg.search_preview,
+        }
     (out / "config.json").write_text(json.dumps(config, indent=1))
     print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}", flush=True)
 
@@ -409,16 +466,22 @@ def main() -> None:
                                             battle_format=args.format))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
+    if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:
+        ss = info["_search_stats"]
+        s["avg_search_ms"] = round(ss["ms"] / ss["decisions"], 2)
+        s["avg_search_leaves"] = round(ss["leaves"] / ss["decisions"], 1)
     if opponent is not None:
         s["opponent_defaults_replaced"] = opponent.substitutions
         s["poke_env_parse_errors"] = {"ours": player.parse_errors, "opponent": opponent.parse_errors}
     else:
         s["poke_env_parse_errors"] = {"ours": player.parse_errors}
     (out / "summary.json").write_text(json.dumps(s, indent=1))
+    search_info = (f"; search {s['avg_search_ms']:.1f} ms/dec ({s['avg_search_leaves']:.0f} leaves)"
+                   if "avg_search_ms" in s else "")
     print(f"{args.checkpoint} vs {opp_label}: {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
           f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}; "
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
-          f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; {s['seconds']} s")
+          f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; {s['seconds']} s{search_info}")
 
 
 if __name__ == "__main__":
