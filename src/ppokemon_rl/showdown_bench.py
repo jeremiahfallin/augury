@@ -102,9 +102,9 @@ class MirrorPlayer(TolerantParsing, Player):
 
     DEFAULT_CHOICE_CHANCE = 0.0  # never let poke-env send "default" in our name
 
-    def __init__(self, decide: Decide, out: Path, **kwargs):
+    def __init__(self, decide: Decide, out: Path, save_replays: str = "none", **kwargs):
         super().__init__(**kwargs)
-        self.decide, self.out = decide, out
+        self.decide, self.out, self.save_replays = decide, out, save_replays
         self.mirrors: dict[str, Mirror] = {}
         self.failures: dict[str, str] = {}
         self.sent: dict[str, str] = {}  # the last choice we sent, per battle
@@ -191,6 +191,17 @@ class MirrorPlayer(TolerantParsing, Player):
                 result["failure"] = (f"end differs: server says won={battle.won}, engine done={mirror.env.done} "
                                      f"winner={winner!r}")
                 self.fail(tag, result["failure"], mirror=mirror)
+            elif self.save_replays == "all" or (self.save_replays == "losses" and battle.won is False):
+                rdir = self.out / "replays"
+                rdir.mkdir(parents=True, exist_ok=True)
+                try:
+                    rec = mirror.record()
+                except Exception as e:
+                    rec = {"error": str(e)}
+                (rdir / f"{tag}.json").write_text(json.dumps({
+                    "battle": tag, "our_side": side, "won": battle.won,
+                    "turns": battle.turn, "record": rec,
+                }, indent=1))
         self.sent.pop(tag, None)
         self.results.append(result)
         with open(self.out / "battles.jsonl", "a") as f:
@@ -337,12 +348,13 @@ async def _wait_with_stall_guard(task: asyncio.Task, ours: MirrorPlayer, them: P
 async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
                rng: random.Random, log_level: int, stall_seconds: float = 180,
                team_pool: ppk_py.TeamPool | None = None, username: str = "",
-               battle_format: str = FORMAT) -> tuple[MirrorPlayer, Player]:
+               battle_format: str = FORMAT, save_replays: str = "none") -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
               "accept_open_team_sheet": True, "log_level": log_level}
-    ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
+    ours = MirrorPlayer(decide, out, save_replays=save_replays,
+                        account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     them = without_default(OPPONENTS[opponent])(
         ours.mirrors.get, random.Random(rng.random()),
@@ -356,13 +368,14 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
 async def play_external(decide: Decide, opponent_user: str, battles: int, server: str, concurrent: int, out: Path,
                         rng: random.Random, log_level: int, stall_seconds: float = 300,
                         team_pool: ppk_py.TeamPool | None = None, username: str = "",
-                        battle_format: str = FORMAT) -> MirrorPlayer:
+                        battle_format: str = FORMAT, save_replays: str = "none") -> MirrorPlayer:
     """Challenge an external Showdown bot (e.g. foul-play-doubles) already logged in on `server`."""
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
               "accept_open_team_sheet": True, "log_level": log_level}
-    ours = MirrorPlayer(decide, out, account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
+    ours = MirrorPlayer(decide, out, save_replays=save_replays,
+                        account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=PoolTeams(random.Random(rng.random()), team_pool), **common)
     task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))
     await _wait_with_stall_guard(task, ours, None, out, stall_seconds, log_progress=True, total=battles)
@@ -410,6 +423,8 @@ def main() -> None:
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--save-replays", choices=("none", "losses", "all"), default="none",
+                    help="save deterministic mirror.record() JSON replays under <out>/replays/")
     ap.add_argument("--out", help="results folder (default runs/showdown-<checkpoint run>-<opponent>-<time>)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--verbose", action="store_true", help="log the protocol")
@@ -471,13 +486,13 @@ def main() -> None:
         player = asyncio.run(play_external(decide, args.challenge, args.battles, args.server, concurrent, out,
                                            rng, log_level, stall_seconds=args.stall_seconds,
                                            team_pool=team_pool, username=args.username,
-                                           battle_format=args.format))
+                                           battle_format=args.format, save_replays=args.save_replays))
         opponent = None
     else:
         player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
                                             rng, log_level, stall_seconds=args.stall_seconds,
                                             team_pool=team_pool, username=args.username,
-                                            battle_format=args.format))
+                                            battle_format=args.format, save_replays=args.save_replays))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:
