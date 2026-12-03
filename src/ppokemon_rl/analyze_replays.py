@@ -203,9 +203,11 @@ def analyze_dir(
         opp_side = 1 - our_side
         won = bool(blob["won"])
 
-        env = ppk_py.Env(rec["seed"], rec["p1"], rec["p2"])
-        our_team = [m["species"] for m in (rec["p1"] if our_side == 0 else rec["p2"])]
-        opp_team = [m["species"] for m in (rec["p2"] if our_side == 0 else rec["p1"])]
+        p1_team = rec["p1"]["team"] if isinstance(rec["p1"], dict) else rec["p1"]
+        p2_team = rec["p2"]["team"] if isinstance(rec["p2"], dict) else rec["p2"]
+        env = ppk_py.Env(rec["seed"], p1_team, p2_team)
+        our_team = [m["species"] for m in (p1_team if our_side == 0 else p2_team)]
+        opp_team = [m["species"] for m in (p2_team if our_side == 0 else p1_team)]
 
         turns_log: list[dict[str, Any]] = []
         our_tp = opp_tp = ""
