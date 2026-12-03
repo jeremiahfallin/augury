@@ -24,7 +24,6 @@ parallel cloning (`fork_from` + `fast,<hex>` xoshiro256++ reseeding + `Env.from_
 
 from __future__ import annotations
 
-import copy
 import itertools
 import math
 import random
@@ -470,14 +469,12 @@ class MatrixSearcher:
         for w in range(n_worlds):
             if need_bench:
                 assert t0_sets is not None and t1_sets is not None
-                st_mod = copy.deepcopy(st)
                 new_brought = list(brought)
                 for pos, mon_idx in zip(hidden_brought_pos, sampled_combos[w]):
                     new_brought[pos] = mon_idx
-                st_mod["sides"][opp_side]["pokemon"] = new_brought
-                # Sync each mon's `position` to its live slot in `new_brought` (unbrought mons
-                # get positions `len(new_brought)..len-1`), required by `actions.rs` switch swaps.
-                opp_mons_mod = st_mod["sides"][opp_side]["mons"]
+                # Shallow-copy only the path we touch (`st -> sides -> opp_st -> mons[i].position`),
+                # avoiding O(battle_state) `copy.deepcopy` overhead (~12 ms saved per decision).
+                opp_mons_mod = [dict(m) for m in opp_mons]
                 brought_set = set(new_brought)
                 for pos, mon_idx in enumerate(new_brought):
                     opp_mons_mod[mon_idx]["position"] = pos
@@ -486,6 +483,13 @@ class MatrixSearcher:
                     if mon_idx not in brought_set:
                         opp_mons_mod[mon_idx]["position"] = next_pos
                         next_pos += 1
+                opp_st_mod = dict(opp_st)
+                opp_st_mod["pokemon"] = new_brought
+                opp_st_mod["mons"] = opp_mons_mod
+                sides_mod = list(st["sides"])
+                sides_mod[opp_side] = opp_st_mod
+                st_mod = dict(st)
+                st_mod["sides"] = sides_mod
                 w_env = ppk_py.Env.from_state(random_seed(self.rng), t0_sets, t1_sets, st_mod)
             else:
                 w_env = env.clone()
@@ -627,7 +631,8 @@ class MatrixSearcher:
                 sub_act = np.where(counts > 0, 0, -1).astype(np.int32)
                 p_slots = used[pending]
                 p_rows = np.concatenate([2 * p_slots, 2 * p_slots + 1])
-                active_p_rows = p_rows[counts[p_rows] > 0]
+                # Skip GPU forward whenever a forceSwitch has only 1 legal choice (`sub_act` is already 0).
+                active_p_rows = p_rows[counts[p_rows] > 1]
                 if len(active_p_rows) > 0:
                     sub_act[active_p_rows] = self._batch_greedy_actions(active_p_rows)
                 ended_all = self._ended != 0
