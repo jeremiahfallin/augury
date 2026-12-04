@@ -1,0 +1,397 @@
+"""Online DAgger knowledge distillation (`ppk-distill`) for architecture scaling.
+
+Transfers a strong trained teacher (e.g. `d=256` `xformer-exp-002`, 2,002 Elo) into a larger
+student architecture (e.g. `d=384, h=12, pair_dim=48`, 7.96M params) in ~15–20 minutes on a
+single GPU before launching PPO + Exploiter RL (`ppk-train --resume runs/<kd>/best.pt`).
+
+Why online DAgger instead of offline static datasets?
+  - Zero disk bloat: streams fresh `VecEnv` rollouts (~32k decisions/chunk) directly to GPU.
+  - First `--dagger-start` chunks roll out with the teacher (plus optional archived exploiters
+    from `--teacher-league`) for fast initial matching.
+  - Remaining chunks roll out with the student (DAgger: student plays against teacher, self,
+    and teacher-league while the frozen teacher labels every visited state with exact masked
+    `KL(π_teacher || π_student)` + value MSE + ground-truth auxiliary targets), eliminating
+    covariate shift before RL begins.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+import platform
+import random
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import auxiliary
+from .agent import AgentConfig, choice_logits, load_agent, make_agent, pad_choices, save_agent
+from .arena import Arena, PolicyPlayer
+from .engine import PROJECT_DIR, engine_commit
+from .evaluate import play_match
+from .features import check_engine
+from .league import League
+from .ppo import Config as PPOConfig
+from .ppo import Rollout, collect, resolve_amp
+from .structured import StructuredObs, check_structured_engine
+from .teams import build_species_overrides_list, build_team_pool
+from .tournament import discover_run_checkpoints
+
+
+@dataclass
+class DistillConfig:
+    teacher: str = ""
+    run: str = ""
+    teacher_league: str = ""  # optional prior run dir for extra exploiter/milestone opponents during rollouts
+    league_frac: float = 0.30  # fraction of rollout battles against frozen teacher-league snapshots
+    seed: int = 1
+    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    amp: bool = True
+    teams: str = "mix"
+    meta_frac: float = 0.75
+    mutate_frac: float = 0.40
+    pool_size: int = 2048
+    refresh_every: int = 25
+    eval_teams: str = "meta"
+    eval_every: int = 15
+    eval_battles: int = 400
+    chunks: int = 65  # ~2.1M decisions at envs=384, rounds=64
+    dagger_start: int = 40  # switch from pure teacher rollouts to student DAgger rollouts after this chunk
+    envs: int = 384
+    rounds: int = 64
+    threads: int = 0
+    fast_rng: bool = True
+    max_decisions: int = 400
+    epochs: int = 2
+    minibatch: int = 4096
+    lr: float = 6e-4
+    lr_end: float = 6e-5
+    weight_decay: float = 1e-4
+    max_grad_norm: float = 1.0
+    vf_coef: float = 1.0
+    aux_coef: float = 0.2
+    temp: float = 1.0
+    # Student architecture (default: 7.96M LoopedEntityTransformer)
+    arch: str = "transformer"
+    d_model: int = 384
+    n_heads: int = 12
+    prelude_layers: int = 1
+    core_layers: int = 2
+    loops: int = 3
+    pair_dim: int = 48
+    emb_dim: int = AgentConfig.emb_dim
+    pokemon_dim: int = AgentConfig.pokemon_dim
+    hidden: int = AgentConfig.hidden
+    aux: str = "all"
+
+
+def distill_update(
+    student: torch.nn.Module,
+    teacher: torch.nn.Module,
+    opt: torch.optim.Optimizer,
+    roll: Rollout,
+    cfg: DistillConfig,
+) -> dict[str, float]:
+    """Run `cfg.epochs` of exact masked policy KL + value MSE + ground-truth aux loss on `roll`."""
+    dev = cfg.device
+    use_amp = resolve_amp(dev, cfg.amp)
+    comps_np, n_np = pad_choices(roll.comps)
+    student_struct = bool(getattr(student, "needs_structured", False))
+    teacher_struct = bool(getattr(teacher, "needs_structured", False))
+    obs_flat_dev = torch.from_numpy(np.stack(roll.obs)).to(dev) if (not student_struct or not teacher_struct) else None
+    obs_struct_dev = StructuredObs.stack(roll.struct).to(dev) if (roll.struct and (student_struct or teacher_struct)) else None
+    comps = torch.from_numpy(comps_np).to(dev)
+    n_legal = torch.from_numpy(n_np).to(dev)
+    targets = roll.targets.to(dev) if roll.targets is not None else None
+
+    student.train()
+    teacher.eval()
+    stats: dict[str, list[float]] = {"kl": [], "val_mse": [], "top1_agree": [], "aux_loss": []}
+    n = len(roll)
+    chunks = max(1, round(n / cfg.minibatch))
+    inv_t = 1.0 / max(cfg.temp, 1e-3)
+
+    for _ in range(cfg.epochs):
+        for mb in torch.randperm(n, device=dev).tensor_split(chunks):
+            width = int(n_legal[mb].max())
+            comps_mb = comps[mb, :width]
+            n_mb = n_legal[mb]
+            valid = torch.arange(width, device=dev)[None, :] < n_mb[:, None]
+
+            t_obs = obs_struct_dev.index(mb) if teacher_struct else obs_flat_dev[mb]
+            s_obs = obs_struct_dev.index(mb) if student_struct else obs_flat_dev[mb]
+
+            with torch.no_grad():
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    t_logits, t_val, t_pair = teacher(t_obs, aux=False)
+                t_scores = choice_logits(t_logits.float(), comps_mb, n_mb, t_pair.float(), teacher.pair_emb)
+                t_logp = F.log_softmax(t_scores * inv_t, dim=1)
+                t_probs = torch.where(valid, t_logp.exp(), torch.zeros_like(t_logp))
+                t_val = t_val.float()
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                if targets is not None and student.aux:
+                    s_logits, s_val, s_pair, s_aux = student(s_obs, aux=True)
+                else:
+                    s_logits, s_val, s_pair = student(s_obs, aux=False)
+                    s_aux = None
+            s_scores = choice_logits(s_logits.float(), comps_mb, n_mb, s_pair.float(), student.pair_emb)
+            s_logp = F.log_softmax(s_scores * inv_t, dim=1)
+            s_val = s_val.float()
+
+            # Exact masked KL(π_teacher || π_student) — safe against 0 * (-inf) padding cells!
+            kl_terms = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(t_logp))
+            kl_loss = kl_terms.sum(dim=1).mean() * (cfg.temp ** 2)
+            val_loss = F.mse_loss(s_val, t_val)
+            loss = kl_loss + cfg.vf_coef * val_loss
+
+            aux_l_val = 0.0
+            if s_aux is not None and targets is not None:
+                s_aux_f = {k: v.float() for k, v in s_aux.items()}
+                mb_tg = {k: v[mb] for k, v in targets.items()}
+                aux_res = auxiliary.losses(s_aux_f, mb_tg)
+                if aux_res:
+                    a_tot = auxiliary.total(aux_res)
+                    loss = loss + cfg.aux_coef * a_tot
+                    aux_l_val = float(a_tot.item())
+                    if "opp_acc" in aux_res:
+                        stats.setdefault("opp_acc", []).append(float(aux_res["opp_acc"].item()))
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), cfg.max_grad_norm)
+            opt.step()
+
+            with torch.no_grad():
+                agree = (s_scores.argmax(dim=1) == t_scores.argmax(dim=1)).float().mean().item()
+            stats["kl"].append(float(kl_loss.item()))
+            stats["val_mse"].append(float(val_loss.item()))
+            stats["top1_agree"].append(float(agree))
+            stats["aux_loss"].append(aux_l_val)
+
+    student.eval()
+    return {k: float(np.mean(v)) for k, v in stats.items() if v}
+
+
+def _build_rollout_arena(
+    cfg: DistillConfig,
+    actor: PolicyPlayer,
+    teacher_player: PolicyPlayer,
+    dagger_mode: bool,
+    league: League | None,
+    rng: random.Random,
+    prev_field=None,
+) -> Arena:
+    pool, species = build_team_pool(
+        cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
+    )
+    overrides = build_species_overrides_list(cfg.envs, species, cfg.mutate_frac, rng)
+    if league is not None:
+        league.reset_in_play()
+
+    def pair_fn(_battle: int):
+        if league is not None and league.members and rng.random() < cfg.league_frac:
+            opp = league.sample(rng)
+        elif dagger_mode and rng.random() < 0.65:
+            opp = teacher_player
+        else:
+            opp = actor
+        return (actor, opp) if rng.random() < 0.5 else (opp, actor)
+
+    arena = Arena(
+        cfg.envs,
+        pair_fn,
+        rng,
+        cfg.max_decisions,
+        team_pool=pool,
+        species_overrides=overrides,
+        learner=actor,
+        threads=cfg.threads,
+        fast_rng=cfg.fast_rng,
+    )
+    if prev_field is not None:
+        arena.field = prev_field
+    return arena
+
+
+def parse_args() -> DistillConfig:
+    ap = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    for f in dataclasses.fields(DistillConfig):
+        flag = "--" + f.name.replace("_", "-")
+        if f.type is bool:
+            ap.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default)
+        else:
+            ap.add_argument(flag, type=type(f.default), default=f.default)
+    cfg = DistillConfig(**vars(ap.parse_args()))
+    if not cfg.teacher or not Path(cfg.teacher).is_file():
+        ap.error(f"--teacher checkpoint not found: {cfg.teacher!r}")
+    if cfg.teacher_league and not Path(cfg.teacher_league).is_dir():
+        ap.error(f"--teacher-league directory not found: {cfg.teacher_league!r}")
+    cfg.run = cfg.run or time.strftime("distill-%Y%m%d-%H%M%S")
+    return cfg
+
+
+def main() -> None:
+    cfg = parse_args()
+    check_engine()
+    if cfg.arch == "transformer":
+        check_structured_engine()
+    run_dir = PROJECT_DIR / "runs" / cfg.run
+    if run_dir.exists():
+        raise SystemExit(f"{run_dir} exists; pick another --run")
+    run_dir.mkdir(parents=True)
+
+    def log(line: str) -> None:
+        print(line, flush=True)
+        with open(run_dir / "distill.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    if torch.device(cfg.device).type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    use_amp = resolve_amp(cfg.device, cfg.amp)
+    commit = engine_commit()
+
+    rng = random.Random(cfg.seed)
+    torch.manual_seed(cfg.seed)
+
+    teacher, t_info = load_agent(cfg.teacher, cfg.device)
+    teacher.eval().requires_grad_(False)
+    student = make_agent(AgentConfig(
+        emb_dim=cfg.emb_dim,
+        pokemon_dim=cfg.pokemon_dim,
+        hidden=cfg.hidden,
+        pair_dim=cfg.pair_dim,
+        aux=auxiliary.parse_heads(cfg.aux),
+        arch=cfg.arch,
+        d_model=cfg.d_model,
+        n_heads=cfg.n_heads,
+        prelude_layers=cfg.prelude_layers,
+        core_layers=cfg.core_layers,
+        loops=cfg.loops,
+    )).to(cfg.device).eval()
+    opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5)
+
+    (run_dir / "config.json").write_text(json.dumps({
+        "config": dataclasses.asdict(cfg),
+        "teacher_info": {k: t_info.get(k) for k in ("run", "update", "engine_commit")},
+        "engine_commit": commit,
+        "torch": torch.__version__,
+        "amp_active": use_amp,
+        "host": platform.node(),
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }, indent=2))
+
+    log(f"Distill {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'})")
+    log(f"Teacher: {cfg.teacher} ({sum(p.numel() for p in teacher.parameters()):,} params)")
+    log(f"Student: {cfg.arch} d={cfg.d_model} h={cfg.n_heads} core={cfg.core_layers}x{cfg.loops} "
+        f"pair_dim={cfg.pair_dim} ({sum(p.numel() for p in student.parameters()):,} params)")
+
+    teacher_player = PolicyPlayer(teacher, cfg.device, amp=use_amp)
+    student_player = PolicyPlayer(student, cfg.device, amp=use_amp)
+
+    league = None
+    if cfg.teacher_league:
+        league = League(cfg.device, size=12, amp=use_amp, exploiter_size=12)
+        n_m = n_e = 0
+        for label, ckpt_path, kind in discover_run_checkpoints(
+            Path(cfg.teacher_league), max_milestones=6, max_exploiters=12,
+        ):
+            if label.endswith(":latest"):
+                continue
+            sa, _ = load_agent(ckpt_path, "cpu")
+            if bool(getattr(sa, "needs_structured", False)) != bool(getattr(student, "needs_structured", False)):
+                continue
+            role = "exploiter" if kind == "exploiter" else "main"
+            league.add(sa, f"t_{label}", role=role)
+            n_e += (role == "exploiter")
+            n_m += (role != "exploiter")
+        log(f"Loaded teacher league from {cfg.teacher_league}: {n_m} milestones, {n_e} exploiters")
+
+    eval_pool, _ = build_team_pool(
+        cfg.eval_teams, random.Random(cfg.seed + 99991),
+        mutate_frac=0.0, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
+    )
+    collect_cfg = PPOConfig(
+        device=cfg.device, amp=cfg.amp, envs=cfg.envs, rounds=cfg.rounds,
+        threads=cfg.threads, fast_rng=cfg.fast_rng, max_decisions=cfg.max_decisions,
+    )
+
+    dagger_active = False
+    arena = _build_rollout_arena(cfg, teacher_player, teacher_player, False, league, rng)
+    total_dec = 0
+    best_vs_teacher = -1.0
+    t_start = time.perf_counter()
+
+    for ch in range(1, cfg.chunks + 1):
+        # Cosine LR decay from `lr` to `lr_end`
+        frac = (ch - 1) / max(cfg.chunks - 1, 1)
+        lr = cfg.lr_end + 0.5 * (cfg.lr - cfg.lr_end) * (1.0 + math.cos(math.pi * frac))
+        for g in opt.param_groups:
+            g["lr"] = lr
+
+        want_dagger = ch > cfg.dagger_start
+        need_rebuild = (want_dagger != dagger_active) or (cfg.refresh_every > 0 and ch > 1 and (ch - 1) % cfg.refresh_every == 0)
+        if need_rebuild:
+            dagger_active = want_dagger
+            actor = student_player if dagger_active else teacher_player
+            arena = _build_rollout_arena(cfg, actor, teacher_player, dagger_active, league, rng, prev_field=arena.field)
+            if want_dagger and ch == cfg.dagger_start + 1:
+                log(f"--- Switching to DAgger student rollouts at chunk {ch} ---")
+
+        actor = student_player if dagger_active else teacher_player
+        t0 = time.perf_counter()
+        roll, c_stats = collect(arena, actor, collect_cfg, update_league_stats=False)
+        t1 = time.perf_counter()
+        u_stats = distill_update(student, teacher, opt, roll, cfg)
+        t2 = time.perf_counter()
+        total_dec += len(roll)
+
+        mode_tag = "DAgger" if dagger_active else "Teach "
+        opp_str = f"  opp {u_stats['opp_acc']:.0%}" if "opp_acc" in u_stats else ""
+        msg = (
+            f"chunk {ch:3d}/{cfg.chunks} [{mode_tag}]  {len(roll):6,d} dec ({total_dec/1e6:4.2f}M)  "
+            f"lr {lr:.1e}  kl {u_stats['kl']:.4f}  vmse {u_stats['val_mse']:.4f}  "
+            f"top1 {u_stats['top1_agree']:.1%}{opp_str}  "
+            f"({t1-t0:.1f}s col + {t2-t1:.1f}s trn)"
+        )
+
+        row = {
+            "chunk": ch, "mode": mode_tag.strip(), "decisions": len(roll), "total_decisions": total_dec,
+            "lr": lr, "collect_s": t1 - t0, "train_s": t2 - t1, "elapsed_s": t2 - t_start, **u_stats,
+        }
+        if ch % cfg.eval_every == 0 or ch == cfg.chunks:
+            e_rng = random.Random(cfg.seed + 1000 + ch)
+            vs_t = play_match(student_player, teacher_player, cfg.eval_battles, e_rng,
+                              envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads)
+            vs_h = play_match(student_player, "simple_heuristics", cfg.eval_battles, random.Random(cfg.seed + 2000 + ch),
+                              envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads)
+            wr_t, wr_h = vs_t["win_rate"], vs_h["win_rate"]
+            msg += f"  | vs_teacher {wr_t:.1%}  vs_heur {wr_h:.1%}"
+            row["vs_teacher"] = wr_t
+            row["vs_heur"] = wr_h
+            # Save weights-only checkpoints (no optimizer state) so `ppk-train --resume` starts PPO fresh!
+            if wr_t >= best_vs_teacher:
+                best_vs_teacher = wr_t
+                save_agent(run_dir / "best.pt", student, engine_commit=commit, run=cfg.run, update=0)
+                msg += "  [best]"
+            save_agent(run_dir / "latest.pt", student, engine_commit=commit, run=cfg.run, update=0)
+
+        log(msg)
+        with open(run_dir / "metrics.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+
+    log(f"Done: {total_dec:,} decisions in {time.perf_counter() - t_start:.1f} s; "
+        f"best vs_teacher={best_vs_teacher:.1%}; checkpoint in {run_dir / 'best.pt'}")
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,7 @@ ppk-train = "ppokemon_rl.ppo:main"
 ppk-eval = "ppokemon_rl.evaluate:main"
 ppk-tourney = "ppokemon_rl.tournament:main"
 ppk-value-ft = "ppokemon_rl.value_ft:main"
+ppk-distill = "ppokemon_rl.distill:main"
 ppk-dash = "ppokemon_rl.dashboard:main"
 ppk-showdown = "ppokemon_rl.showdown_bench:main"  # needs `uv run --group showdown`
 
