@@ -476,13 +476,18 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
     ours = MirrorPlayer(decide, out, save_replays=save_replays,
                         account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=ours_tb, **common)
-    await ours.ps_client.logged_in.wait()
+    # `poke-env` runs `ps_client` on its dedicated background `POKE_LOOP`; bridge safely across loops.
+    await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ours.ps_client.logged_in.wait(), ours.ps_client.loop))
     if paired and uses_json:
         # Coordinate paired team-swap schedule with `server/foulplay/run_bo1.py` (ignored by other bots).
-        await ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-pair {seed}", "")
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+            ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-pair {seed}", ""), ours.ps_client.loop,
+        ))
         await asyncio.sleep(0.5)
     elif not paired:
-        await ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-unpair", "")
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+            ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-unpair", ""), ours.ps_client.loop,
+        ))
         await asyncio.sleep(0.2)
     task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))
     await _wait_with_stall_guard(task, ours, None, out, stall_seconds, log_progress=True, total=battles)
