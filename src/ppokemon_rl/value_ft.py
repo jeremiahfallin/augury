@@ -45,6 +45,7 @@ import torch.nn.functional as F
 from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_rows
 from .agent import choice_logits, load_agent, pad_flat_choices, save_agent
 from .arena import PolicyPlayer, normalize_builtin_opponent
+from .belief import SpreadBeliefTracker
 from .engine import engine_commit, random_seed
 from .features import OBS_LEN, REQUEST_STATE, check_engine
 from .search import MAX_ROWS_PER_SIDE, MatrixSearcher, SearchConfig
@@ -58,6 +59,7 @@ from .structured import (
     StructuredBuffers,
     StructuredObs,
     check_structured_engine,
+    inject_world_stats,
     observe_env_structured,
 )
 from .teams import build_team_pool
@@ -579,6 +581,7 @@ def collect_offpolicy_mc(
     samples_per_battle: int = 4,
     weight: float = 3.0,
     max_decisions: int = 120,
+    spread_aug_prob: float = 0.0,
     verbose: bool = True,
 ) -> tuple[int, int]:
     """Stream C2: generate diverse off-policy & tactical child states from heuristics,
@@ -637,7 +640,9 @@ def collect_offpolicy_mc(
             opp_side = 1 - my_side
 
         opp_ckpt = rng.choice(opp_players) if (kind == "ckpt" and opp_players) else base_player
-        candidates: list[ppk_py.Env] = []
+        candidates: list[tuple[ppk_py.Env, list[dict[str, Any]] | None, list[dict[str, Any]] | None]] = []
+        tr0 = SpreadBeliefTracker() if spread_aug_prob > 0.0 else None
+        tr1 = SpreadBeliefTracker() if spread_aug_prob > 0.0 else None
 
         for _ in range(max_decisions):
             if host is not None:
@@ -647,12 +652,19 @@ def collect_offpolicy_mc(
             elif env.done:
                 break
 
+            if tr0 is not None and tr1 is not None:
+                tr0.observe(env, 0)
+                tr1.observe(env, 1)
+
             both_move = env.request_state(0) == "move" and env.request_state(1) == "move"
             my_choices = env.legal_choices(my_side)
             opp_choices = env.legal_choices(opp_side)
 
             if both_move and rng.random() < 0.65:
-                candidates.append(env.clone())
+                if tr0 is not None and tr1 is not None and rng.random() < spread_aug_prob:
+                    candidates.append((env.clone(), tr1.sample_posterior(rng), tr0.sample_posterior(rng)))
+                else:
+                    candidates.append((env.clone(), None, None))
 
             # Pick actions to advance this off-policy state generator battle
             idx_me = -1
@@ -684,7 +696,10 @@ def collect_offpolicy_mc(
                 cc0, cc1 = (alt_me, alt_opp) if my_side == 0 else (alt_opp, alt_me)
                 ch = _step_to_next_move(env, cc0, cc1, greedy_player)
                 if ch is not None:
-                    candidates.append(ch)
+                    if tr0 is not None and tr1 is not None and rng.random() < spread_aug_prob:
+                        candidates.append((ch, tr1.sample_posterior(rng), tr0.sample_posterior(rng)))
+                    else:
+                        candidates.append((ch, None, None))
 
             try:
                 if host is not None:
@@ -701,7 +716,10 @@ def collect_offpolicy_mc(
             continue
         k_take = min(len(candidates), samples_per_battle, positions - labeled)
         picked = rng.sample(candidates, k_take)
-        for st_env in picked:
+        for st_env, sp0, sp1 in picked:
+            if sp0 is not None and sp1 is not None:
+                st_env.set_spreads(0, sp0)
+                st_env.set_spreads(1, sp1)
             co0, co1 = _observe_pair(st_env)
             z_mc0 = mc_labeler.label(st_env)
             buf.add_pair(
@@ -965,6 +983,20 @@ def _slice_obs(data: dict[str, np.ndarray], idx: np.ndarray, device: torch.devic
     )
 
 
+def _inject_paired_world_stats(
+    obs_t: StructuredObs,
+    *,
+    jitter_std: float = 0.0,
+    generator: torch.Generator | None = None,
+) -> StructuredObs:
+    """Given an interleaved `(p0, p1)` paired batch `[2*P, ...]`, inject each row's partner's
+    own `stored_stats` into its `known == 1` foe rows."""
+    n_rows = len(obs_t)
+    assert n_rows % 2 == 0
+    swap_idx = torch.arange(n_rows, device=obs_t.field.device).view(-1, 2).flip(1).reshape(-1)
+    return inject_world_stats(obs_t, obs_t.index(swap_idx), jitter_std=jitter_std, generator=generator)
+
+
 def _explained_variance(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     var = float(np.var(y_true))
     if var < 1e-8:
@@ -983,6 +1015,7 @@ def evaluate_dataset(
     batch_pairs: int = 512,
     amp: bool = True,
     loops: int | None = None,
+    world_stats: bool = False,
 ) -> dict[str, Any]:
     """Evaluate value accuracy, zero-sum antisymmetry, OOB rate, and policy drift on `pair_starts`."""
     agent.eval()
@@ -1004,8 +1037,9 @@ def evaluate_dataset(
         rows[0::2] = ps
         rows[1::2] = ps + 1
         obs_t = _slice_obs(data, rows, device)
+        obs_in = _inject_paired_world_stats(obs_t) if world_stats else obs_t
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-            logits, vals, pair = agent(obs_t, loops=loops)
+            logits, vals, pair = agent(obs_in, loops=loops)
             if ref_agent is not None:
                 ref_logits, _, ref_pair = ref_agent(obs_t, loops=loops)
         vals_np = vals.float().cpu().numpy()
@@ -1076,6 +1110,8 @@ def train_value_ft(
     seed: int = 1,
     amp: bool = True,
     loops: int | None = None,
+    world_stats: bool = False,
+    world_stat_jitter: float = 0.0,
 ) -> dict[str, Any]:
     """Fine-tune `V_hat` on `data` in mode `'head'`, `'trunk-kl'`, or `'critic-only'`."""
     if mode not in ("head", "trunk-kl", "critic-only"):
@@ -1150,9 +1186,12 @@ def train_value_ft(
     use_amp = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
     need_aux = bool(eff_pol_coef > 0.0 and aux_anchor_coef > 0.0 and getattr(agent, "aux", None))
 
-    baseline = evaluate_dataset(agent, ref_agent, data, eval_ps, dev, amp=amp, loops=loops)
+    baseline = evaluate_dataset(
+        agent, ref_agent, data, eval_ps, dev, batch_pairs=batch_pairs, amp=amp, loops=loops, world_stats=world_stats,
+    )
+    tag = f"{mode}+world" if world_stats else mode
     print(
-        f"[{mode}] Epoch 0 (baseline): val_wmse={baseline['wmse_target']:.4f} "
+        f"[{tag}] Epoch 0 (baseline): val_wmse={baseline['wmse_target']:.4f} "
         f"val_evar_tgt={baseline['evar_target']:.4f} val_evar_z={baseline['evar_z']:.4f} "
         f"sym={baseline['sym_err']:.4f} oob={baseline['oob_frac']:.4f}",
         flush=True,
@@ -1173,10 +1212,18 @@ def train_value_ft(
         best_path, agent,
         engine_commit=ckpt_info.get("engine_commit") or engine_commit(),
         value_ft_mode=mode, value_ft_source=str(checkpoint), value_ft_epoch=0,
+        world_stats=bool(world_stats),
     )
 
     history: list[dict[str, Any]] = [{"epoch": 0, "val": baseline}]
     rng_np = np.random.default_rng(seed)
+    gen_dev = (
+        torch.device(f"cuda:{torch.cuda.current_device()}")
+        if dev.type == "cuda" and dev.index is None
+        else dev
+    )
+    gen_t = torch.Generator(device=gen_dev)
+    gen_t.manual_seed(seed + 1337)
 
     for ep in range(1, epochs + 1):
         agent.train()
@@ -1191,17 +1238,22 @@ def train_value_ft(
             rows[1::2] = ps + 1
 
             obs_t = _slice_obs(data, rows, dev)
+            obs_in = (
+                _inject_paired_world_stats(obs_t, jitter_std=world_stat_jitter, generator=gen_t)
+                if world_stats
+                else obs_t
+            )
             y_t = torch.from_numpy(np.ascontiguousarray(data["target"][rows])).to(dev)
             w_t = torch.from_numpy(np.ascontiguousarray(data["weight"][rows])).to(dev)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if need_aux:
-                    logits, vals, pair, aux_out = agent(obs_t, aux=True, loops=loops)
+                    logits, vals, pair, aux_out = agent(obs_in, aux=True, loops=loops)
                     with torch.no_grad():
                         ref_logits, _, ref_pair, ref_aux = ref_agent(obs_t, aux=True, loops=loops)
                 else:
-                    logits, vals, pair = agent(obs_t, aux=False, loops=loops)
+                    logits, vals, pair = agent(obs_in, aux=False, loops=loops)
                     if eff_pol_coef > 0.0:
                         with torch.no_grad():
                             ref_logits, _, ref_pair = ref_agent(obs_t, aux=False, loops=loops)
@@ -1230,7 +1282,9 @@ def train_value_ft(
             tr_loss_sum += float(loss.item())
             tr_steps += 1
 
-        val_m = evaluate_dataset(agent, ref_agent, data, eval_ps, dev, amp=amp, loops=loops)
+        val_m = evaluate_dataset(
+            agent, ref_agent, data, eval_ps, dev, batch_pairs=batch_pairs, amp=amp, loops=loops, world_stats=world_stats,
+        )
         history.append({"epoch": ep, "train_loss": tr_loss_sum / max(tr_steps, 1), "val": val_m})
         mark = ""
         cur_score = _select_score(val_m)
@@ -1242,10 +1296,11 @@ def train_value_ft(
                 best_path, agent,
                 engine_commit=ckpt_info.get("engine_commit") or engine_commit(),
                 value_ft_mode=mode, value_ft_source=str(checkpoint), value_ft_epoch=ep,
+                world_stats=bool(world_stats),
             )
             mark = " *BEST*"
         print(
-            f"[{mode}] Epoch {ep:2d}/{epochs}: train={tr_loss_sum / max(tr_steps, 1):.4f} "
+            f"[{tag}] Epoch {ep:2d}/{epochs}: train={tr_loss_sum / max(tr_steps, 1):.4f} "
             f"val_wmse={val_m['wmse_target']:.4f} val_evar_tgt={val_m['evar_target']:.4f} "
             f"val_evar_z={val_m['evar_z']:.4f} sym={val_m['sym_err']:.4f} "
             f"oob={val_m['oob_frac']:.4f} pol_mse={val_m['pol_mse']:.5f}{mark}",
@@ -1262,6 +1317,8 @@ def train_value_ft(
     summary = {
         "checkpoint": str(checkpoint),
         "mode": mode,
+        "world_stats": bool(world_stats),
+        "world_stat_jitter": float(world_stat_jitter),
         "train_pairs": int(len(train_ps)),
         "val_pairs": int(len(eval_ps)),
         "best_epoch": best_epoch,
@@ -1326,6 +1383,12 @@ def main() -> None:
     ap.add_argument("--val-focus", choices=("all", "search", "mc"), default="mc",
                     help="metric used to select best.pt checkpoint")
     ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--world-stats", action="store_true",
+                    help="inject opponent world stored_stats onto known foe rows to train V_world")
+    ap.add_argument("--world-stat-jitter", type=float, default=0.0,
+                    help="Gaussian std added to injected foe stats during V_world training (e.g. 3.0)")
+    ap.add_argument("--world-spread-aug", type=float, default=0.0,
+                    help="fraction of Stream C2 MC-R positions whose spreads are re-rolled from OTS belief")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -1407,6 +1470,7 @@ def main() -> None:
                 buf, base_player, mc_labeler,
                 positions=args.offpolicy_mc_positions, team_pool=team_pool,
                 opp_players=opp_players, rng=rng, next_battle_id=bid,
+                spread_aug_prob=args.world_spread_aug,
             )
             print(
                 f"  [Stream C2] complete in {time.perf_counter() - t_c2:.1f}s: "
@@ -1466,6 +1530,8 @@ def main() -> None:
         seed=args.seed,
         amp=args.amp,
         loops=loops,
+        world_stats=args.world_stats,
+        world_stat_jitter=args.world_stat_jitter,
     )
 
 

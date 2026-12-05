@@ -362,6 +362,8 @@ def policy_decider(
         searcher = MatrixSearcher(
             agent, device, search_cfg, rng=random.Random(seed + 777), value_agent=val_agent,
         )
+        if searcher.value_world_stats:
+            print(f"[search] V_world belief-conditioned leaf critic active ({value_checkpoint})", flush=True)
         stats = {"ms": 0.0, "decisions": 0, "leaves": 0}
 
         def decide_search(env: ppk_py.Env, side: int, choices: list[str]) -> str:

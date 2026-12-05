@@ -34,6 +34,15 @@ HISTORY_LEN = 16
 HISTORY_COLS = 5
 EXTRA_DIM = 6 + 8 + 16 + 12 * 6  # 102
 
+# Key `mon_feats` column indices from Rust `structured.rs` (`ANNOUNCED_N = 68`):
+MON_KNOWN_COL = 1
+MON_ACTIVE_A_COL = 2
+MON_ACTIVE_B_COL = 3
+MON_FAINTED_COL = 4
+MON_STAT_START = 24 + 3 * 68  # 228: [atk, def, spa, spd, spe] (own-only by default)
+MON_STAT_END = MON_STAT_START + 5  # 233
+MON_STAT_SLICE = slice(MON_STAT_START, MON_STAT_END)
+
 _SLOTS = np.arange(TEAM_SIZE)
 _OWN_TEAM_IDX = OWN_BASE + OWN_STRIDE * _SLOTS
 _OWN_OVR_SLICE = OVR_OWN_BASE + OVR_OWN_STRIDE * _SLOTS[:, None] + np.arange(6)
@@ -284,3 +293,119 @@ def observe_env_structured(env: ppk_py.Env, side: int, flat_obs: np.ndarray) -> 
         history.astype(np.int16),
         extra,
     )
+
+
+def inject_world_stats(
+    obs_me: StructuredObs,
+    obs_opp: StructuredObs,
+    *,
+    jitter_std: float = 0.0,
+    generator: torch.Generator | np.random.Generator | None = None,
+) -> StructuredObs:
+    """Inject opponent Level-50 `stored_stats` `(atk, def, spa, spd, spe)` from `obs_opp`'s own
+    rows `0..5` into `obs_me`'s `known == 1` foe rows `6..11` (columns `228..233`), returning a
+    non-mutating copy of `obs_me`.
+
+    Works on both batched (`[B, ...]`) and single-frame (`[...]`) NumPy or PyTorch `StructuredObs`.
+    Used ONLY for belief-conditioned world-state value critics (`V_world`) inside determinized
+    search worlds (where `obs_opp` contains spreads sampled honestly by `SpreadBeliefTracker`) and
+    offline `ppk-value-ft --world-stats` training. Never touches `known == 0` rows or policy inputs.
+    """
+    is_torch = isinstance(obs_me.mon_feats, torch.Tensor)
+    unbatched = obs_me.mon_ids.ndim == 2
+
+    if is_torch:
+        assert isinstance(obs_opp.mon_feats, torch.Tensor)
+        me_ids = obs_me.mon_ids.unsqueeze(0) if unbatched else obs_me.mon_ids
+        opp_ids = obs_opp.mon_ids.unsqueeze(0) if unbatched else obs_opp.mon_ids
+        me_feats = obs_me.mon_feats.unsqueeze(0) if unbatched else obs_me.mon_feats
+        opp_feats = obs_opp.mon_feats.unsqueeze(0) if unbatched else obs_opp.mon_feats
+
+        foe_id = me_ids[:, 6:12, 0:7]  # [B, 6, 7]: species, item, ability, move0..3
+        own_id = opp_ids[:, 0:6, 0:7]  # [B, 6, 7]
+        nz_eq = (foe_id[:, :, None, :] == own_id[:, None, :, :]) & (foe_id[:, :, None, :] > 0)
+        score = nz_eq[..., 0].to(torch.int32) * 3 + nz_eq[..., 1:7].to(torch.int32).sum(dim=-1) * 2
+
+        foe_aa = me_feats[:, 6:12, MON_ACTIVE_A_COL] > 0.5
+        own_aa = opp_feats[:, 0:6, MON_ACTIVE_A_COL] > 0.5
+        foe_ab = me_feats[:, 6:12, MON_ACTIVE_B_COL] > 0.5
+        own_ab = opp_feats[:, 0:6, MON_ACTIVE_B_COL] > 0.5
+        foe_fn = me_feats[:, 6:12, MON_FAINTED_COL] > 0.5
+        own_fn = opp_feats[:, 0:6, MON_FAINTED_COL] > 0.5
+        score = (
+            score
+            + (foe_aa[:, :, None] & own_aa[:, None, :]).to(torch.int32) * 4
+            + (foe_ab[:, :, None] & own_ab[:, None, :]).to(torch.int32) * 4
+            + (foe_fn[:, :, None] == own_fn[:, None, :]).to(torch.int32)
+        )
+
+        opp_known = opp_feats[:, 0:6, MON_KNOWN_COL] > 0.5
+        score = score.masked_fill(~opp_known[:, None, :], -1)
+        best_score, best_k = score.max(dim=-1)  # [B, 6]
+        foe_known = me_feats[:, 6:12, MON_KNOWN_COL] > 0.5
+        valid = foe_known & (best_score >= 3)
+
+        opp_stats = opp_feats[:, 0:6, MON_STAT_SLICE]  # [B, 6, 5]
+        gather_idx = best_k.unsqueeze(-1).expand(-1, -1, 5)
+        matched = torch.gather(opp_stats, 1, gather_idx)
+        if jitter_std > 0.0:
+            noise = torch.randn(
+                matched.shape, device=matched.device, dtype=matched.dtype,
+                generator=generator if isinstance(generator, torch.Generator) else None,
+            ) * float(jitter_std)
+            matched = (matched + noise).clamp(min=1.0)
+
+        out_feats = me_feats.clone()
+        out_feats[:, 6:12, MON_STAT_SLICE] = torch.where(
+            valid.unsqueeze(-1), matched, out_feats[:, 6:12, MON_STAT_SLICE]
+        )
+        if unbatched:
+            out_feats = out_feats[0]
+        return StructuredObs(obs_me.field, obs_me.mon_ids, out_feats, obs_me.history, obs_me.extra)
+
+    # NumPy path
+    me_ids_np = obs_me.mon_ids[None] if unbatched else obs_me.mon_ids
+    opp_ids_np = obs_opp.mon_ids[None] if unbatched else obs_opp.mon_ids
+    me_feats_np = obs_me.mon_feats[None] if unbatched else obs_me.mon_feats
+    opp_feats_np = obs_opp.mon_feats[None] if unbatched else obs_opp.mon_feats
+
+    foe_id = me_ids_np[:, 6:12, 0:7]
+    own_id = opp_ids_np[:, 0:6, 0:7]
+    nz_eq = (foe_id[:, :, None, :] == own_id[:, None, :, :]) & (foe_id[:, :, None, :] > 0)
+    score = nz_eq[..., 0].astype(np.int32) * 3 + nz_eq[..., 1:7].sum(axis=-1, dtype=np.int32) * 2
+
+    foe_aa = me_feats_np[:, 6:12, MON_ACTIVE_A_COL] > 0.5
+    own_aa = opp_feats_np[:, 0:6, MON_ACTIVE_A_COL] > 0.5
+    foe_ab = me_feats_np[:, 6:12, MON_ACTIVE_B_COL] > 0.5
+    own_ab = opp_feats_np[:, 0:6, MON_ACTIVE_B_COL] > 0.5
+    foe_fn = me_feats_np[:, 6:12, MON_FAINTED_COL] > 0.5
+    own_fn = opp_feats_np[:, 0:6, MON_FAINTED_COL] > 0.5
+    score = (
+        score
+        + (foe_aa[:, :, None] & own_aa[:, None, :]).astype(np.int32) * 4
+        + (foe_ab[:, :, None] & own_ab[:, None, :]).astype(np.int32) * 4
+        + (foe_fn[:, :, None] == own_fn[:, None, :]).astype(np.int32)
+    )
+
+    opp_known = opp_feats_np[:, 0:6, MON_KNOWN_COL] > 0.5
+    score = np.where(opp_known[:, None, :], score, -1)
+    best_k = np.argmax(score, axis=-1)  # [B, 6]
+    b_idx = np.arange(score.shape[0])[:, None]
+    j_idx = np.arange(6)[None, :]
+    best_score = score[b_idx, j_idx, best_k]
+    foe_known = me_feats_np[:, 6:12, MON_KNOWN_COL] > 0.5
+    valid = foe_known & (best_score >= 3)
+
+    opp_stats = opp_feats_np[:, 0:6, MON_STAT_SLICE]  # [B, 6, 5]
+    matched = opp_stats[b_idx, best_k]  # [B, 6, 5]
+    if jitter_std > 0.0:
+        rng_np = generator if isinstance(generator, np.random.Generator) else np.random.default_rng()
+        matched = np.maximum(1.0, matched + rng_np.normal(0.0, float(jitter_std), size=matched.shape).astype(np.float32))
+
+    out_feats_np = me_feats_np.copy()
+    out_feats_np[:, 6:12, MON_STAT_SLICE] = np.where(
+        valid[..., None], matched, out_feats_np[:, 6:12, MON_STAT_SLICE]
+    )
+    if unbatched:
+        out_feats_np = out_feats_np[0]
+    return StructuredObs(obs_me.field, obs_me.mon_ids, out_feats_np, obs_me.history, obs_me.extra)

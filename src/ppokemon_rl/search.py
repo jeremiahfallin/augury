@@ -41,7 +41,7 @@ from .arena import PolicyPlayer, normalize_builtin_opponent, summarize_match
 from .belief import SpreadBeliefTracker
 from .engine import random_seed
 from .features import OBS_LEN, REQUEST_STATE
-from .structured import StructuredBuffers, StructuredObs, observe_env_structured
+from .structured import StructuredBuffers, StructuredObs, inject_world_stats, observe_env_structured
 
 MAX_ROWS_PER_SIDE = 1024
 _STATS = ("hp", "atk", "def", "spa", "spd", "spe")
@@ -385,6 +385,7 @@ class MatrixSearcher:
         cfg: SearchConfig | None = None,
         rng: random.Random | None = None,
         value_agent: torch.nn.Module | None = None,
+        value_world_stats: bool | None = None,
     ):
         self.agent = agent.eval()
         self.value_agent = value_agent.eval() if value_agent is not None else self.agent
@@ -393,6 +394,11 @@ class MatrixSearcher:
         self.rng = rng or random.Random(1)
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
         self.value_needs_structured = bool(getattr(self.value_agent, "needs_structured", False))
+        self.value_world_stats = (
+            bool(getattr(self.value_agent, "world_stats", False))
+            if value_world_stats is None
+            else bool(value_world_stats)
+        )
         self.amp = bool(self.cfg.amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
         self.loops = self.cfg.loops
 
@@ -509,7 +515,16 @@ class MatrixSearcher:
         if self.value_needs_structured:
             assert pool.sbuf is not None
             s_all = pool.sbuf.observe(pool.venv, pool.obs)
-            obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(all_rows).to(self.device)
+            if self.value_world_stats:
+                # Inject opponent world stats from the paired perspective of `w_env`:
+                # `me_rows` gets `opp_rows` stats (belief-sampled); `opp_rows[both_move]` gets `me_rows` stats.
+                pair_rows = np.concatenate([opp_rows, me_rows[both_move]]) if both_move.any() else opp_rows
+                obs_t: torch.Tensor | StructuredObs = inject_world_stats(
+                    s_all.slice_rows(all_rows).to(self.device),
+                    s_all.slice_rows(pair_rows).to(self.device),
+                )
+            else:
+                obs_t = s_all.slice_rows(all_rows).to(self.device)
         else:
             obs_t = torch.from_numpy(np.ascontiguousarray(pool.obs[all_rows])).to(self.device)
 

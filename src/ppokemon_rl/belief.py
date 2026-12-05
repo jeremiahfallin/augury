@@ -1705,6 +1705,20 @@ class SpreadBeliefTracker:
                 worlds[1 + j].append(belief.candidates[pick].to_dict())
         return worlds
 
+    def sample_posterior(self, rng: random.Random, n_mons: int = 6) -> list[dict[str, Any]]:
+        """Draw one independent spread list (length `n_mons`) directly from each mon's posterior."""
+        out: list[dict[str, Any]] = []
+        for ti in range(n_mons):
+            belief = self._beliefs.get(ti)
+            if belief is None:
+                out.append({"evs": [2, 32, 0, 0, 0, 32], "plus": "spe", "minus": "spa"})
+                continue
+            cdf = np.cumsum(belief.probs)
+            cdf[-1] = 1.0
+            pick = min(int(np.searchsorted(cdf, rng.random(), side="right")), len(belief.candidates) - 1)
+            out.append(belief.candidates[pick].to_dict())
+        return out
+
     def summary(self) -> dict[int, dict[str, Any]]:
         """Diagnostic snapshot of current beliefs per opposing `teamIndex`."""
         out: dict[int, dict[str, Any]] = {}

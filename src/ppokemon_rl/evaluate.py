@@ -180,6 +180,8 @@ def main() -> None:
         searcher = MatrixSearcher(
             agent, args.device, scfg, rng=random.Random(args.seed + 777), value_agent=val_agent,
         )
+        if searcher.value_world_stats:
+            print(f"[search] V_world belief-conditioned leaf critic active ({args.search_value_ckpt})", flush=True)
         for label, opp in targets:
             t0 = time.perf_counter()
             match_rng = random.Random(f"{args.seed}-{label}")

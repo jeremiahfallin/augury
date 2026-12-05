@@ -193,5 +193,6 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg.setdefault("arch", "mlp")  # pre-R17 checkpoints were flat-obs MLPs
     agent = make_agent(AgentConfig(**cfg)).to(device)
     agent.load_state_dict(ckpt.pop("model"))
+    agent.world_stats = bool(ckpt.get("world_stats", False))
     agent.eval()
     return agent, ckpt
