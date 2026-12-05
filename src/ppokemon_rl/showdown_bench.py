@@ -481,12 +481,12 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
     if paired and uses_json:
         # Coordinate paired team-swap schedule with `server/foulplay/run_bo1.py` (ignored by other bots).
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-            ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-pair {seed}", ""), ours.ps_client.loop,
+            ours.ps_client.send_message(f"/pm {opponent_user}, ppk-pair {seed}", ""), ours.ps_client.loop,
         ))
         await asyncio.sleep(0.5)
     elif not paired:
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-            ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-unpair", ""), ours.ps_client.loop,
+            ours.ps_client.send_message(f"/pm {opponent_user}, ppk-unpair", ""), ours.ps_client.loop,
         ))
         await asyncio.sleep(0.2)
     task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))

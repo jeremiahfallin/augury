@@ -140,14 +140,14 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                         pending[sender] = fmt
                     else:
                         pending.pop(sender, None)
-                elif body.startswith("!ppk-pair "):
+                elif body.startswith("ppk-pair "):
                     try:
                         seed_val = int(body.split()[1])
                     except (IndexError, ValueError):
                         pass
                     else:
                         self._pending_pair_cmd = ("pair", seed_val, sender)
-                elif body == "!ppk-unpair":
+                elif body == "ppk-unpair":
                     self._pending_pair_cmd = ("unpair", 0, sender)
         return msg
 
@@ -172,7 +172,7 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                 new_packed = on_pair_cmd(cmd)
                 if new_packed is not None:
                     await self.update_team(battle_format, new_packed)
-            ack = f"!ppk-pair-ack {seed_val}" if kind == "pair" else "!ppk-unpair-ack"
+            ack = f"ppk-pair-ack {seed_val}" if kind == "pair" else "ppk-unpair-ack"
             await self.send_message("", [f"/pm {sender}, {ack}"])
 
         def _pop_pending() -> str | None:
@@ -457,7 +457,7 @@ def main() -> None:
     ap.add_argument("--smogon-stats", default="")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=False,
-                    help="start in paired team-swap mode (also auto-armed live via !ppk-pair <seed> PM)")
+                    help="start in paired team-swap mode (also auto-armed live via ppk-pair <seed> PM)")
     ap.add_argument("--log-level", default="WARNING")
     asyncio.run(main_async(ap.parse_args()))
 
