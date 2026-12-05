@@ -276,3 +276,43 @@ def test_matrix_searcher_cuda_bf16():
     assert res.choice in env.legal_choices(0)
     assert res.payoff_matrix.shape == (2, 4, 6)
     assert np.isfinite(res.value)
+
+
+def test_double_oracle_opponent_screening_multiworld_and_honest():
+    rng = random.Random(71)
+    pool, _ = build_team_pool("meta", rng)
+    agent = _tiny_transformer()
+    cfg = SearchConfig(
+        top_k=5, opp_top_k=8, opp_screen_k=24, opp_screen_seeds=2, opp_aux_weight=0.6,
+        seeds=8, worlds=4, crn=True, diverse_candidates=True,
+        determinize=True, determinize_spreads=True, belief_tracking=True,
+        prior_bonus=0.02, prior_floor=0.002, opp_source="blend",
+        depth2_max_alive=2, depth2_cells=3, depth2_k=5, depth2_seeds=2,
+        search_preview=False, threads=2, amp=False,
+    )
+    env_a = ppk_py.Env("21,22,23,24", pool.team(0), pool.team(1))
+    env_a.step(env_a.legal_choices(0)[0], env_a.legal_choices(1)[0])
+    st_before = env_a.omniscient_state()
+
+    # Exact honesty check: changing hidden opponent spreads on true env must give bit-identical output!
+    env_b = env_a.clone()
+    env_b.set_spreads(1, [{"evs": [32, 0, 32, 0, 2, 0], "plus": "def", "minus": "spe"} for _ in range(6)])
+
+    sa = MatrixSearcher(agent, "cpu", cfg, rng=random.Random(72))
+    sb = MatrixSearcher(agent, "cpu", cfg, rng=random.Random(72))
+    ra = sa.decide(env_a, side=0)
+    rb = sb.decide(env_b, side=0)
+
+    assert env_a.omniscient_state() == st_before
+    assert ra.choice in env_a.legal_choices(0)
+    assert ra.payoff_matrix.shape == (4, 5, 8)
+    # Leaves must include Stage-1 screening (5 * 24 * 2 = 240) + Stage-2 (4 * 5 * 8 * 2 = 320) = 560
+    assert ra.leaves >= 5 * min(24, len(env_a.legal_choices(1))) * 2 + 4 * 5 * 8 * 2
+    assert ra.choice == rb.choice
+    assert np.allclose(ra.probs, rb.probs, atol=1e-6)
+    assert np.allclose(ra.payoff_matrix, rb.payoff_matrix, atol=1e-6)
+
+    # End-to-end 2-battle match completes cleanly with 0 panics
+    res = eval_search_match(sa, "simple_heuristics", battles=2, rng=random.Random(73), team_pool=pool)
+    assert res["panics"] == 0
+    assert res["decisions"] > 0

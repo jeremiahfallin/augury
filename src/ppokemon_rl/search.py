@@ -151,6 +151,9 @@ def _select_diverse_candidates(
 class SearchConfig:
     top_k: int = 10  # max candidate joint actions for `side` in the payoff matrix
     opp_top_k: int = 0  # max opponent candidate replies (0 = same as `top_k`)
+    opp_screen_k: int = 0  # Stage-1 Double-Oracle screening pool (> opp_top_k enables coarse-to-fine screening)
+    opp_screen_seeds: int = 2  # CRN seeds per cell during Stage-1 opponent screening
+    opp_aux_weight: float = 0.3  # weight of `aux['opp']` in `opp_source='blend'` (e.g. 0.6 for wider recall)
     seeds: int = 16  # total reseeded RNG rollouts per (my_action, opp_action) cell across worlds
     worlds: int = 2  # determinized hidden-info worlds (tiled across seeds: seeds_per_world >= 1)
     crn: bool = True  # Common Random Numbers: reuse the same S fast,<hex> seeds across all (i, j) cells
@@ -734,7 +737,8 @@ class MatrixSearcher:
             scores_aux = choice_logits(aux_pad, comps_t, n_t)
 
         if src == "blend" and scores_pol is not None and scores_aux is not None:
-            logp = 0.7 * torch.log_softmax(scores_pol, dim=1) + 0.3 * torch.log_softmax(scores_aux, dim=1)
+            aw = float(min(1.0, max(0.0, self.cfg.opp_aux_weight)))
+            logp = (1.0 - aw) * torch.log_softmax(scores_pol, dim=1) + aw * torch.log_softmax(scores_aux, dim=1)
             probs_t = torch.softmax(logp, dim=1)
         elif src == "aux" and scores_aux is not None:
             probs_t = torch.softmax(scores_aux, dim=1)
@@ -761,6 +765,102 @@ class MatrixSearcher:
             s = float(pr.sum())
             opp_pr[w] = pr / s if s > 1e-12 else np.full(eff_k, 1.0 / eff_k)
         return opp_idx, opp_pr
+
+    def _screen_opp_candidates(
+        self,
+        world_envs: list[ppk_py.Env],
+        side: int,
+        my_cands: np.ndarray,
+        my_prior: np.ndarray,
+        scr_cands: np.ndarray,
+        scr_priors: np.ndarray,
+        k_opp: int,
+        pikl_term: np.ndarray | float,
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Stage-1 Double-Oracle opponent screening on World 0 (MAP belief):
+        evaluates `K_me × K_screen × scr_seeds` cheaply and promotes the `k_opp` deadliest
+        opponent replies (Nash-active threats + per-row worst-case best responses + top prior)
+        to Stage-2 multi-world CRN evaluation. Returns `(opp_cands, opp_priors, scr_leaves)`."""
+        n_worlds, eff_scr = scr_cands.shape
+        eff_k = max(1, min(k_opp, eff_scr))
+        if eff_scr <= eff_k:
+            return scr_cands, scr_priors, 0
+
+        opp_side = 1 - side
+        k_me = len(my_cands)
+        scr_seeds = max(1, int(self.cfg.opp_screen_seeds))
+        scr_leaves = k_me * eff_scr * scr_seeds
+        pool_scr = self._ensure_pool(world_envs[0], scr_leaves, ply2=False)
+        M_scr, _, _, _ = self._rollout_world(
+            pool_scr, world_envs[0], side, my_cands, scr_cands[0], False, scr_seeds, capture_cells=False,
+        )
+        p_s1, q_s1, _, _ = solve_bayesian_nash_rm_plus(
+            M_scr[None, :, :] + pikl_term,
+            iters=150,
+            opp_priors=scr_priors[:1] if self.cfg.opp_prior_weight > 0 else None,
+            opp_prior_weight=self.cfg.opp_prior_weight,
+        )
+
+        chosen_local: list[int] = []
+        seen: set[int] = set()
+
+        def _add(j: int) -> None:
+            if j not in seen and len(chosen_local) < eff_k:
+                seen.add(j)
+                chosen_local.append(j)
+
+        # 1. All Nash-active opponent replies in Stage-1 equilibrium
+        for j in np.argsort(-q_s1[0]):
+            if q_s1[0, int(j)] >= 0.015:
+                _add(int(j))
+        # 2. Worst-case best-response punish against every candidate row (and #2 punish vs top 4)
+        row_ord = np.argsort(-(p_s1 + 0.5 * my_prior))
+        for r in row_ord:
+            punish = np.argsort(M_scr[int(r)])
+            _add(int(punish[0]))
+        for r in row_ord[:4]:
+            punish = np.argsort(M_scr[int(r)])
+            if len(punish) > 1:
+                _add(int(punish[1]))
+        # 3. Fill remaining slots with highest opponent prior (`scr_cands[0]` is sorted descending)
+        for j in range(eff_scr):
+            _add(j)
+
+        chosen_arr = np.asarray(chosen_local, dtype=np.int32)
+        w0_choices = world_envs[0].legal_choices(opp_side)
+        promoted_strs = [w0_choices[int(scr_cands[0, j])] for j in chosen_arr]
+
+        opp_cands = np.zeros((n_worlds, eff_k), dtype=np.int32)
+        opp_priors = np.zeros((n_worlds, eff_k), dtype=np.float64)
+        opp_cands[0] = scr_cands[0, chosen_arr]
+        pr0 = scr_priors[0, chosen_arr]
+        s0 = float(pr0.sum())
+        opp_priors[0] = pr0 / s0 if s0 > 1e-12 else np.full(eff_k, 1.0 / eff_k)
+
+        for w in range(1, n_worlds):
+            w_choices = world_envs[w].legal_choices(opp_side)
+            str_to_idx = {c: idx for idx, c in enumerate(w_choices)}
+            scr_idx_to_pr = {int(c): float(p) for c, p in zip(scr_cands[w], scr_priors[w])}
+            mapped: list[int] = []
+            mapped_set: set[int] = set()
+            for s in promoted_strs:
+                idx = str_to_idx.get(s)
+                if idx is not None and idx not in mapped_set:
+                    mapped.append(idx)
+                    mapped_set.add(idx)
+            for c in scr_cands[w]:
+                if len(mapped) >= eff_k:
+                    break
+                ci = int(c)
+                if ci not in mapped_set:
+                    mapped.append(ci)
+                    mapped_set.add(ci)
+            opp_cands[w] = np.asarray(mapped[:eff_k], dtype=np.int32)
+            pr_w = np.asarray([scr_idx_to_pr.get(int(c), 1e-4) for c in opp_cands[w]], dtype=np.float64)
+            sw = float(pr_w.sum())
+            opp_priors[w] = pr_w / sw if sw > 1e-12 else np.full(eff_k, 1.0 / eff_k)
+
+        return opp_cands, opp_priors, scr_leaves
 
     def _rollout_world(
         self,
@@ -1004,7 +1104,15 @@ class MatrixSearcher:
         n_worlds = len(world_envs)
         seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))
 
-        # 3. Propose world-specific opponent candidate replies in ONE batched GPU forward (B = W)
+        pikl_term: np.ndarray | float = (
+            cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
+            if cfg.prior_bonus > 0.0
+            else 0.0
+        )
+
+        # 3. Propose world-specific opponent candidate replies in ONE batched GPU forward (B = W),
+        #    with optional Stage-1 Double-Oracle screening (`opp_screen_k > opp_top_k`) on World 0.
+        scr_leaves = 0
         if opp_waiting:
             opp_cands = np.full((n_worlds, 1), -1, dtype=np.int32)
             opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
@@ -1012,9 +1120,15 @@ class MatrixSearcher:
         else:
             opp_k_cfg = cfg.opp_top_k if cfg.opp_top_k > 0 else cfg.top_k
             est_k_opp = min(opp_k_cfg, len(opp_choices))
+            want_screen = bool(cfg.opp_screen_k > est_k_opp and req_me != "teampreview")
+            prop_k = min(cfg.opp_screen_k, len(opp_choices)) if want_screen else est_k_opp
             opp_cands, opp_priors = self._propose_opp_for_worlds(
-                world_envs, opp_side, aux_opp_logits, est_k_opp
+                world_envs, opp_side, aux_opp_logits, prop_k
             )
+            if want_screen and opp_cands.shape[1] > est_k_opp:
+                opp_cands, opp_priors, scr_leaves = self._screen_opp_candidates(
+                    world_envs, side, my_cands, my_prior, opp_cands, opp_priors, est_k_opp, pikl_term
+                )
             k_opp = opp_cands.shape[1]
 
         # 4. Evaluate each world's K_me × K_opp payoff matrix in parallel on one persistent VecEnv
@@ -1034,12 +1148,7 @@ class MatrixSearcher:
             term_cnts.append(tc_w)
             saved_envs_all.append(se_w)
 
-        total_leaves = n_worlds * per_world
-        pikl_term = (
-            cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
-            if cfg.prior_bonus > 0.0
-            else 0.0
-        )
+        total_leaves = scr_leaves + n_worlds * per_world
 
         # 4b. Selective Endgame Depth-2 Deepening: refine top `d2 × d2` active cells using
         # exact ply-1 terminal expectation + ply-2 Nash continuation value on saved child envs!

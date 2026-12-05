@@ -518,6 +518,9 @@ def main() -> None:
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
     ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions for `side` in matrix search")
     ap.add_argument("--search-opp-k", type=int, default=0, help="top-K opponent replies (0 = same as --search-k)")
+    ap.add_argument("--search-opp-screen-k", type=int, default=0, help="Stage-1 Double-Oracle opponent screening pool (0 = off)")
+    ap.add_argument("--search-opp-screen-seeds", type=int, default=2, help="CRN seeds per cell in Stage-1 opponent screening")
+    ap.add_argument("--search-opp-aux-weight", type=float, default=0.3, help="weight of aux['opp'] in --search-opp-source blend")
     ap.add_argument("--search-seeds", type=int, default=16, help="total reseeded RNG rollouts per (a, b) cell")
     ap.add_argument("--search-worlds", type=int, default=2, help="honest OTS determinized hidden-info worlds")
     ap.add_argument("--search-crn", action=argparse.BooleanOptionalAction, default=True, help="share RNG seeds across cells (CRN)")
@@ -532,6 +535,9 @@ def main() -> None:
     ap.add_argument("--search-temp", type=float, default=0.5, help="equilibrium sampling temperature")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
     ap.add_argument("--search-depth2-alive", type=int, default=2, help="trigger selective depth-2 when both sides have <= N alive (0=off)")
+    ap.add_argument("--search-depth2-cells", type=int, default=4, help="top d2 x d2 cells refined to depth 2")
+    ap.add_argument("--search-depth2-k", type=int, default=6, help="max candidate actions per side at ply 2")
+    ap.add_argument("--search-depth2-seeds", type=int, default=4, help="CRN seeds per cell at ply 2")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
@@ -554,6 +560,9 @@ def main() -> None:
         search_cfg = SearchConfig(
             top_k=args.search_k,
             opp_top_k=args.search_opp_k,
+            opp_screen_k=args.search_opp_screen_k,
+            opp_screen_seeds=args.search_opp_screen_seeds,
+            opp_aux_weight=args.search_opp_aux_weight,
             seeds=args.search_seeds,
             worlds=args.search_worlds,
             crn=args.search_crn,
@@ -568,6 +577,9 @@ def main() -> None:
             temp=args.search_temp,
             opp_source=args.search_opp_source,
             depth2_max_alive=args.search_depth2_alive,
+            depth2_cells=args.search_depth2_cells,
+            depth2_k=args.search_depth2_k,
+            depth2_seeds=args.search_depth2_seeds,
             search_preview=args.search_preview,
             greedy=args.greedy,
             threads=args.search_threads,
@@ -589,6 +601,8 @@ def main() -> None:
     if search_cfg is not None:
         config["search_cfg"] = {
             "top_k": search_cfg.top_k, "opp_top_k": search_cfg.opp_top_k,
+            "opp_screen_k": search_cfg.opp_screen_k, "opp_screen_seeds": search_cfg.opp_screen_seeds,
+            "opp_aux_weight": search_cfg.opp_aux_weight,
             "seeds": search_cfg.seeds, "worlds": search_cfg.worlds, "crn": search_cfg.crn,
             "diverse_candidates": search_cfg.diverse_candidates,
             "determinize": search_cfg.determinize, "determinize_spreads": search_cfg.determinize_spreads,
@@ -596,6 +610,8 @@ def main() -> None:
             "opp_prior_weight": search_cfg.opp_prior_weight, "prior_bonus": search_cfg.prior_bonus,
             "prior_floor": search_cfg.prior_floor, "min_prob": search_cfg.min_prob, "temp": search_cfg.temp,
             "opp_source": search_cfg.opp_source, "depth2_max_alive": search_cfg.depth2_max_alive,
+            "depth2_cells": search_cfg.depth2_cells, "depth2_k": search_cfg.depth2_k,
+            "depth2_seeds": search_cfg.depth2_seeds,
             "search_preview": search_cfg.search_preview,
             "value_checkpoint": args.search_value_ckpt,
         }
