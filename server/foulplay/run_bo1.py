@@ -8,6 +8,7 @@ Mounted into the `ppk-foul-play` Docker container so Foul Play Doubles can accep
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -37,6 +38,19 @@ STAT_LABELS = (("hp", "HP"), ("atk", "Atk"), ("def", "Def"), ("spa", "SpA"), ("s
 
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def paired_team_index(seed: int, pair_idx: int, slot: int, weights: list[float]) -> int:
+    """Version-independent deterministic weighted pool index matching `showdown.py`."""
+    total = sum(weights)
+    digest = hashlib.sha256(f"ppk-pair:{seed}:{pair_idx}:{slot}".encode()).digest()
+    target = (int.from_bytes(digest[:8], "big") / (1 << 64)) * total
+    acc = 0.0
+    for idx, w in enumerate(weights):
+        acc += w
+        if target < acc:
+            return idx
+    return len(weights) - 1
 
 
 def team_dicts_to_export(team: list[dict]) -> str:
@@ -126,17 +140,40 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                         pending[sender] = fmt
                     else:
                         pending.pop(sender, None)
+                elif body.startswith("!ppk-pair "):
+                    try:
+                        seed_val = int(body.split()[1])
+                    except (IndexError, ValueError):
+                        pass
+                    else:
+                        self._pending_pair_cmd = ("pair", seed_val, sender)
+                elif body == "!ppk-unpair":
+                    self._pending_pair_cmd = ("unpair", 0, sender)
         return msg
 
     PSWebsocketClient.receive_message = _tracking_recv
 
-    async def _accept_challenge(self: PSWebsocketClient, battle_format: str, team: str, room_name):
+    async def _accept_challenge(self: PSWebsocketClient, battle_format: str, team: str, room_name,
+                                on_pair_cmd=None):
         if room_name is not None:
             await self.join_room(room_name)
         await self.update_team(battle_format, team)
         logger.info("Waiting for %s challenge as %s", battle_format, self.username)
         want_user = _norm(self.username)
         want_fmt = _norm(battle_format.split("@@@")[0])
+
+        async def _apply_pair_cmd() -> None:
+            cmd = getattr(self, "_pending_pair_cmd", None)
+            if cmd is None:
+                return
+            self._pending_pair_cmd = None
+            kind, seed_val, sender = cmd
+            if on_pair_cmd is not None:
+                new_packed = on_pair_cmd(cmd)
+                if new_packed is not None:
+                    await self.update_team(battle_format, new_packed)
+            ack = f"!ppk-pair-ack {seed_val}" if kind == "pair" else "!ppk-unpair-ack"
+            await self.send_message("", [f"/pm {sender}, {ack}"])
 
         def _pop_pending() -> str | None:
             pending = getattr(self, "_pending_challenges", None) or {}
@@ -146,9 +183,11 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                     return user
             return None
 
+        await _apply_pair_cmd()
         challenger = _pop_pending()
         while challenger is None:
             msg = await self.receive_message()
+            await _apply_pair_cmd()
             challenger = _pop_pending()
             if challenger is not None:
                 break
@@ -313,11 +352,48 @@ async def main_async(args: argparse.Namespace) -> None:
 
     rng = random.Random(args.seed)
     pool, weights = load_json_pool(Path(args.team_pool)) if args.team_pool else (None, None)
+    pair_state = {"enabled": bool(args.paired and pool is not None), "seed": int(args.seed), "step": 0}
+    current_team: list = [None]
+
+    def _pick_team():
+        if pool is None:
+            tp, td, tl = load_team(args.team_name)
+            return tp, td, tl, ""
+        if pair_state["enabled"]:
+            pair_idx, leg = divmod(pair_state["step"], 2)
+            # Challenger (`ppk-showdown`) plays slot 0 then slot 1; acceptor plays slot 1 then slot 0.
+            slot = 1 - leg
+            idx_t = paired_team_index(pair_state["seed"], pair_idx, slot, weights)
+            pair_state["step"] += 1
+            tp, td, tl = pool[idx_t]
+            return tp, td, tl, f" pair={pair_idx}/L{leg}"
+        tp, td, tl = rng.choices(pool, weights=weights, k=1)[0]
+        return tp, td, tl, ""
+
+    def _on_pair_cmd(cmd):
+        if pool is None:
+            return None
+        kind, seed_val, sender = cmd
+        if kind == "pair":
+            pair_state["enabled"] = True
+            pair_state["seed"] = int(seed_val)
+            pair_state["step"] = 0
+            current_team[0] = _pick_team()
+            print(f"[FP] Paired schedule armed by {sender}: seed={seed_val} (next={current_team[0][2]}{current_team[0][3]})",
+                  flush=True)
+            return current_team[0][0]
+        if kind == "unpair":
+            pair_state["enabled"] = False
+            current_team[0] = _pick_team()
+            print(f"[FP] Paired schedule disabled by {sender}", flush=True)
+            return current_team[0][0]
+        return None
 
     print(
         f"foul-play-doubles Bo1 ready: user={args.ps_username} format={args.pokemon_format} "
         f"search={args.search_time_ms}ms tp={args.tp_time_ms or min(25000, args.search_time_ms * 2)}ms "
-        f"parallelism={FoulPlayConfig.parallelism} teams={len(pool) if pool else args.team_name}",
+        f"parallelism={FoulPlayConfig.parallelism} teams={len(pool) if pool else args.team_name} "
+        f"paired={pair_state['enabled']}",
         flush=True,
     )
 
@@ -328,12 +404,12 @@ async def main_async(args: argparse.Namespace) -> None:
 
     wins = losses = errors = 0
     for idx in range(1, args.run_count + 1):
-        if pool is not None:
-            team_packed, team_dict, team_label = rng.choices(pool, weights=weights, k=1)[0]
-        else:
-            team_packed, team_dict, team_label = load_team(args.team_name)
+        current_team[0] = _pick_team()
         try:
-            await ws.accept_challenge(FoulPlayConfig.pokemon_format, team_packed, None)
+            await ws.accept_challenge(
+                FoulPlayConfig.pokemon_format, current_team[0][0], None, on_pair_cmd=_on_pair_cmd,
+            )
+            team_packed, team_dict, team_label, pair_tag = current_team[0]
             winner, _, _ = await run_battle.pokemon_battle(
                 ws,
                 FoulPlayConfig.pokemon_format,
@@ -348,7 +424,7 @@ async def main_async(args: argparse.Namespace) -> None:
             else:
                 losses += 1
                 res = "LOSS"
-            print(f"[FP #{idx}] {res} (team={team_label}) total={wins}-{losses}", flush=True)
+            print(f"[FP #{idx}] {res} (team={team_label}{pair_tag}) total={wins}-{losses}", flush=True)
         except Exception as e:
             errors += 1
             print(f"[FP #{idx}] ERROR: {e}", file=sys.stderr, flush=True)
@@ -380,6 +456,8 @@ def main() -> None:
     ap.add_argument("--team-name", default=None)
     ap.add_argument("--smogon-stats", default="")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=False,
+                    help="start in paired team-swap mode (also auto-armed live via !ppk-pair <seed> PM)")
     ap.add_argument("--log-level", default="WARNING")
     asyncio.run(main_async(ap.parse_args()))
 

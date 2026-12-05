@@ -18,7 +18,9 @@ This module needs no poke-env: team packing, the mirror and its check against th
 requests. `showdown_bench.py` has the players and the command line.
 """
 
+import hashlib
 import json
+import math
 import re
 
 import ppk_py
@@ -69,6 +71,107 @@ def validator_refuses(team: list[dict]) -> bool:
     format doesn't have. About 1 team in 125 from `random_team`."""
     return any(pack_name(s["species"]).lower() == "greninja" and pack_name(s["ability"]).lower() == "battlebond"
                for s in team)
+
+
+def team_fingerprint(team: list[dict]) -> str:
+    """Canonical 16-hex-char fingerprint of a team's competitive specs for matching swapped pairs."""
+    mons = []
+    for s in team:
+        evs = s.get("evs") or {}
+        ivs = s.get("ivs") or {}
+        mons.append((
+            pack_name(s.get("species") or s.get("name")).lower(),
+            pack_name(s.get("item")).lower(),
+            pack_name(s.get("ability")).lower(),
+            tuple(pack_name(m).lower() for m in (s.get("moves") or ())),
+            pack_name(s.get("nature")).lower(),
+            tuple(int(evs.get(k) or 0) for k in STATS),
+            tuple(31 if ivs.get(k) is None else int(ivs[k]) for k in STATS),
+            int(s.get("level") or 50),
+            (s.get("gender") or "").upper(),
+        ))
+    payload = json.dumps(mons, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def paired_team_index(seed: int, pair_idx: int, slot: int, weights: list[float]) -> int:
+    """Version-independent deterministic weighted pool index for `(seed, pair_idx, slot)`.
+
+    Shared by `showdown_bench.py` and `server/foulplay/run_bo1.py` so both sides draw identical
+    `(team_a, team_b)` pairs across Python versions without sharing RNG state.
+    """
+    total = sum(weights)
+    digest = hashlib.sha256(f"ppk-pair:{seed}:{pair_idx}:{slot}".encode()).digest()
+    target = (int.from_bytes(digest[:8], "big") / (1 << 64)) * total
+    acc = 0.0
+    for idx, w in enumerate(weights):
+        acc += w
+        if target < acc:
+            return idx
+    return len(weights) - 1
+
+
+def summarize_showdown_results(results: list[dict]) -> dict:
+    """Summarize Showdown benchmark results, auto-detecting swapped team pairs via fingerprints."""
+    clean = [r for r in results if r["failure"] is None]
+    wins = sum(r["won"] is True for r in clean)
+    losses = sum(r["won"] is False for r in clean)
+    ties = len(clean) - wins - losses
+    n = len(clean)
+    p = (wins + 0.5 * ties) / n if n else float("nan")
+
+    unmatched: dict[tuple[str, str], list[float]] = {}
+    pair_means: list[float] = []
+    pair_wins = pair_splits = pair_losses = 0
+    for r in clean:
+        oh, th = r.get("our_team_hash"), r.get("opp_team_hash")
+        if not oh or not th:
+            continue
+        sc = 1.0 if r["won"] is True else (0.0 if r["won"] is False else 0.5)
+        rev = (th, oh)
+        if unmatched.get(rev):
+            s0 = unmatched[rev].pop(0)
+            m = 0.5 * (s0 + sc)
+            pair_means.append(m)
+            if m > 0.5:
+                pair_wins += 1
+            elif m < 0.5:
+                pair_losses += 1
+            else:
+                pair_splits += 1
+        else:
+            unmatched.setdefault((oh, th), []).append(sc)
+
+    n_pairs = len(pair_means)
+    if n_pairs >= 2 and 2 * n_pairs == n:
+        mean_s = sum(pair_means) / n_pairs
+        var_s = sum((x - mean_s) ** 2 for x in pair_means) / (n_pairs - 1)
+        ci = 1.96 * math.sqrt(var_s / n_pairs)
+        paired_ci = True
+    else:
+        ci = 1.96 * math.sqrt(p * (1 - p) / n) if n else float("nan")
+        paired_ci = False
+
+    out: dict = {
+        "battles": len(results),
+        "counted": n,
+        "wins": wins,
+        "losses": losses,
+        "ties": ties,
+        "desyncs": len(results) - n,
+        "win_rate": p,
+        "ci95": ci,
+        "paired": n_pairs > 0,
+    }
+    if n_pairs > 0:
+        out |= {
+            "pairs": n_pairs,
+            "pair_wins": pair_wins,
+            "pair_splits": pair_splits,
+            "pair_losses": pair_losses,
+            "paired_ci": paired_ci,
+        }
+    return out
 
 
 def canonical_request(request: dict | None) -> dict | None:

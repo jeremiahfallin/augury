@@ -5,8 +5,9 @@
     uv run ppk-eval runs/<run>/latest.pt heuristic --teams meta   # on Reg M-C tournament teams
     uv run ppk-eval runs/<run>/latest.pt runs/<other>/latest.pt   # vs another checkpoint
 
-Each side plays p1 in half the battles. Draws (ties, battles past the decision limit, engine
-panics) count half.
+Each matchup `(T1, T2)` is played twice by default (`--paired`) with teams and `p1`/`p2` seats
+swapped so both bots play both sides of every team matchup. Draws (ties, battles past the
+decision limit, engine panics) count half.
 """
 
 import argparse
@@ -18,7 +19,7 @@ import ppk_py
 import torch
 
 from .agent import load_agent
-from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent
+from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent, summarize_match
 from .engine import engine_commit
 from .features import check_engine
 from .samples import SampleWriter
@@ -40,25 +41,33 @@ def play_match(
     threads: int | None = None,
     fast_rng: bool = True,
     samples: SampleWriter | None = None,
+    paired: bool = True,
 ) -> dict:
     """`a` against `b` (a `Player` or a built-in Rust policy name: `random`, `max_base_power`,
-    `simple_heuristics`) over `battles` battles; returns `a`'s results."""
+    `simple_heuristics`) over `battles` battles; returns `a`'s results.
+
+    When `paired=True` (default), each team matchup `(T1, T2)` is played twice with bots and
+    `p1`/`p2` seats swapped so unbalanced team matchups cancel out.
+    """
+    if battles <= 0:
+        return summarize_match(0, 0, 0, 0, paired=paired)
     builtin = normalize_builtin_opponent(b) if isinstance(b, str) else None
-    n = min(envs, battles)
+    n = min(envs, max(1, (battles + 1) // 2) if (paired and builtin is not None) else battles)
     if builtin is not None:
         arena = Arena(
             n, None, rng, max_decisions, total=battles, samples=samples,
             team_pool=team_pool, builtin_opponent=builtin, learner=a,
-            threads=threads, fast_rng=fast_rng,
+            threads=threads, fast_rng=fast_rng, paired_matchups=paired,
         )
     else:
         assert not isinstance(b, str), f"unknown opponent {b!r}"
         arena = Arena(
             n, lambda k: (a, b) if k % 2 == 0 else (b, a), rng, max_decisions,
             total=battles, samples=samples, team_pool=team_pool,
-            threads=threads, fast_rng=fast_rng,
+            threads=threads, fast_rng=fast_rng, paired_matchups=paired,
         )
     wins = losses = draws = panics = 0
+    pair_scores: dict[int, list[float]] = {}
     while arena.running:
         for f in arena.round()[1]:
             if f.reason == "panic":
@@ -66,26 +75,28 @@ def play_match(
             a_side = 0 if f.players[0] is a else 1
             if f.winner is None:
                 draws += 1
+                score = 0.5
             elif f.winner == a_side:
                 wins += 1
+                score = 1.0
             else:
                 losses += 1
-    return {
-        "battles": battles,
-        "wins": wins,
-        "losses": losses,
-        "draws": draws,
-        "panics": panics,
-        "win_rate": (wins + 0.5 * draws) / battles,
-    }
+                score = 0.0
+            if paired and f.pair_id is not None:
+                pair_scores.setdefault(f.pair_id, []).append(score)
+    return summarize_match(wins, losses, draws, panics, pair_scores if paired else None, paired=paired)
 
 
 def _format_result(label: str, r: dict, secs: float) -> str:
     p = r["win_rate"]
-    ci = 1.96 * math.sqrt(p * (1 - p) / r["battles"])
+    ci = r["ci95"] if "ci95" in r else 1.96 * math.sqrt(p * (1 - p) / max(r["battles"], 1))
+    pair_info = (
+        f" [pairs {r['pair_wins']}W-{r['pair_splits']}S-{r['pair_losses']}L]"
+        if r.get("pairs") else ""
+    )
     extra = f", {r['panics']} panics" if r["panics"] else ""
     return (f"{label}: {r['wins']}W-{r['losses']}L-{r['draws']}D in {r['battles']} battles: "
-            f"{p:.1%} +/- {ci:.1%}{extra} ({secs:.1f}s)")
+            f"{p:.1%} +/- {ci:.1%}{pair_info}{extra} ({secs:.1f}s)")
 
 
 def main() -> None:
@@ -98,6 +109,8 @@ def main() -> None:
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--threads", type=int, default=0, help="Rust VecEnv threads (0 = auto)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
+    ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True,
+                    help="swap teams and seats across paired battles so both sides play each matchup")
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = checkpoint default)")
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True, help="BF16 mixed precision on CUDA")
@@ -170,7 +183,10 @@ def main() -> None:
         for label, opp in targets:
             t0 = time.perf_counter()
             match_rng = random.Random(f"{args.seed}-{label}")
-            r = eval_search_match(searcher, opp, args.battles, match_rng, team_pool=team_pool, verbose=True)
+            r = eval_search_match(
+                searcher, opp, args.battles, match_rng,
+                team_pool=team_pool, paired=args.paired, verbose=True,
+            )
             print(_format_result(f"{args.checkpoint}[search] vs {label} ({args.teams})", r, time.perf_counter() - t0)
                   + f"  [{r['avg_ms_per_decision']:.1f} ms/dec, {r['avg_leaves_per_decision']:.0f} leaves]")
         return
@@ -180,7 +196,7 @@ def main() -> None:
         t0 = time.perf_counter()
         match_rng = random.Random(f"{args.seed}-{label}")
         r = play_match(player, opp, args.battles, match_rng, envs=args.envs,
-                       team_pool=team_pool, threads=args.threads)
+                       team_pool=team_pool, threads=args.threads, paired=args.paired)
         print(_format_result(f"{args.checkpoint} vs {label} ({args.teams})", r, time.perf_counter() - t0))
 
 

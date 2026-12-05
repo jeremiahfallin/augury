@@ -6,8 +6,9 @@
 Our agent plays as a poke-env player named `ppk...`, deciding from the engine battle the
 server's `|ppkmirror|` messages keep in step. The opponent is a poke-env baseline that plays
 doubles: `random` (RandomPlayer), `maxbp` (MaxBasePowerPlayer) or `heuristic`
-(SimpleHeuristicsPlayer). Both sides get new random legal teams (`ppk_py.random_team`, what
-training uses) every battle. The server is `server/showdown.sh` on tower.
+(SimpleHeuristicsPlayer), or an external Showdown bot (`--challenge`). By default (`--paired`),
+each team matchup `(T1, T2)` is played twice with teams swapped so both bots play both sides
+of the matchup. The server is `server/showdown.sh` on tower.
 
 Before every decision the server's request is checked against the engine's. A battle the
 mirror can't follow (an engine bug: a refused choice, a panic, a different request) is
@@ -41,9 +42,19 @@ from .arena import PolicyPlayer
 from .engine import engine_commit, random_seed
 from .features import check_engine
 from .search import MatrixSearcher, SearchConfig
-from .showdown import Mirror, MirrorError, canonical_request, pack_team, parse_mirror_line, validator_refuses
+from .showdown import (
+    Mirror,
+    MirrorError,
+    canonical_request,
+    pack_team,
+    paired_team_index,
+    parse_mirror_line,
+    summarize_showdown_results,
+    team_fingerprint,
+    validator_refuses,
+)
 from .structured import check_structured_engine, observe_env_structured
-from .teams import build_team_pool
+from .teams import META_POOL_PATH, build_team_pool, load_teams_json
 
 FORMAT = "gen9championsvgc2026regmc"
 DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
@@ -66,6 +77,74 @@ class PoolTeams(Teambuilder):
         while validator_refuses(team := ppk_py.random_team(random_seed(self.rng))):
             pass
         return pack_team(team)
+
+
+class QueuedTeams(Teambuilder):
+    """Yields a pre-built sequence of packed Showdown teams in order (for paired team swaps)."""
+
+    def __init__(self, packed_teams: list[str], fallback: Teambuilder | None = None):
+        self._teams = list(packed_teams)
+        self._idx = 0
+        self._fallback = fallback
+
+    def yield_team(self) -> str:
+        if self._idx < len(self._teams):
+            team = self._teams[self._idx]
+            self._idx += 1
+            return team
+        if self._fallback is not None:
+            return self._fallback.yield_team()
+        return self._teams[-1]
+
+
+def _build_paired_showdown_teams(
+    teams_spec: str,
+    battles: int,
+    seed: int,
+    rng: random.Random,
+    team_pool: ppk_py.TeamPool | None,
+) -> tuple[list[str], list[str], bool]:
+    """Build paired `(ours_packed, opp_packed)` schedules so battles `(2m, 2m+1)` swap teams.
+
+    For JSON pools (`"meta"` or a JSON path), uses `paired_team_index(seed, pair_idx, slot, weights)`
+    matching `server/foulplay/run_bo1.py` bit-for-bit, and returns `uses_json_schedule=True`.
+    """
+    ours_packed: list[str] = []
+    opp_packed: list[str] = []
+    json_path = META_POOL_PATH if teams_spec == "meta" else (
+        Path(teams_spec) if teams_spec not in ("random", "mix") and Path(teams_spec).is_file() else None
+    )
+    if json_path is not None:
+        raw_teams, weights = load_teams_json(json_path)
+        packed_pool = [pack_team(t) for t in raw_teams]
+        for b in range(battles):
+            pair_idx, leg = divmod(b, 2)
+            ia = paired_team_index(seed, pair_idx, 0, weights)
+            ib = paired_team_index(seed, pair_idx, 1, weights)
+            ours_packed.append(packed_pool[ia if leg == 0 else ib])
+            opp_packed.append(packed_pool[ib if leg == 0 else ia])
+        return ours_packed, opp_packed, True
+
+    def _draw_valid_packed() -> str:
+        if team_pool is not None:
+            for _ in range(64):
+                team = team_pool.team(rng.randrange(len(team_pool)))
+                if not validator_refuses(team):
+                    return pack_team(team)
+            return pack_team(team_pool.team(rng.randrange(len(team_pool))))
+        while validator_refuses(team := ppk_py.random_team(random_seed(rng))):
+            pass
+        return pack_team(team)
+
+    for _ in range((battles + 1) // 2):
+        ta = _draw_valid_packed()
+        tb = _draw_valid_packed()
+        ours_packed.append(ta)
+        opp_packed.append(tb)
+        if len(ours_packed) < battles:
+            ours_packed.append(tb)
+            opp_packed.append(ta)
+    return ours_packed, opp_packed, False
 
 
 class ChoiceOrder(BattleOrder):
@@ -179,12 +258,17 @@ class MirrorPlayer(TolerantParsing, Player):
     def _battle_finished_callback(self, battle) -> None:
         tag = battle.battle_tag
         mirror = self.mirrors.pop(tag, None)
+        side = 0 if battle.player_role == "p1" else 1
         result = {"battle": tag, "won": battle.won, "turns": battle.turn, "failure": self.failures.get(tag),
                   "commits": mirror.commits if mirror else 0, "checks": mirror.checks if mirror else 0,
                   "raw_commits": mirror.raw_commits if mirror else 0}
+        if mirror is not None and battle.player_role in ("p1", "p2"):
+            p1_fp = team_fingerprint(mirror.start["p1"]["team"])
+            p2_fp = team_fingerprint(mirror.start["p2"]["team"])
+            result["our_team_hash"] = p1_fp if side == 0 else p2_fp
+            result["opp_team_hash"] = p2_fp if side == 0 else p1_fp
         if mirror is not None and result["failure"] is None:
             # The engine must have reached the same end, with the same winner.
-            side = 0 if battle.player_role == "p1" else 1
             winner = mirror.env.winner
             ours = None if winner in (None, "") else (winner == f"p{side + 1}")
             if not mirror.env.done or ours != battle.won:
@@ -348,18 +432,26 @@ async def _wait_with_stall_guard(task: asyncio.Task, ours: MirrorPlayer, them: P
 async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
                rng: random.Random, log_level: int, stall_seconds: float = 180,
                team_pool: ppk_py.TeamPool | None = None, username: str = "",
-               battle_format: str = FORMAT, save_replays: str = "none") -> tuple[MirrorPlayer, Player]:
+               battle_format: str = FORMAT, save_replays: str = "none",
+               paired: bool = True, teams_spec: str = "random", seed: int = 1) -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
               "accept_open_team_sheet": True, "log_level": log_level}
+    if paired:
+        ours_packed, opp_packed, _ = _build_paired_showdown_teams(teams_spec, battles, seed, rng, team_pool)
+        ours_tb: Teambuilder = QueuedTeams(ours_packed, fallback=PoolTeams(random.Random(rng.random()), team_pool))
+        them_tb: Teambuilder = QueuedTeams(opp_packed, fallback=PoolTeams(random.Random(rng.random()), team_pool))
+    else:
+        ours_tb = PoolTeams(random.Random(rng.random()), team_pool)
+        them_tb = PoolTeams(random.Random(rng.random()), team_pool)
     ours = MirrorPlayer(decide, out, save_replays=save_replays,
                         account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
-                        team=PoolTeams(random.Random(rng.random()), team_pool), **common)
+                        team=ours_tb, **common)
     them = without_default(OPPONENTS[opponent])(
         ours.mirrors.get, random.Random(rng.random()),
         account_configuration=AccountConfiguration(f"{opponent[:6]}{tag}", None),
-        team=PoolTeams(random.Random(rng.random()), team_pool), **common)
+        team=them_tb, **common)
     task = asyncio.ensure_future(ours.battle_against(them, n_battles=battles))
     await _wait_with_stall_guard(task, ours, them, out, stall_seconds)
     return ours, them
@@ -368,30 +460,36 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
 async def play_external(decide: Decide, opponent_user: str, battles: int, server: str, concurrent: int, out: Path,
                         rng: random.Random, log_level: int, stall_seconds: float = 300,
                         team_pool: ppk_py.TeamPool | None = None, username: str = "",
-                        battle_format: str = FORMAT, save_replays: str = "none") -> MirrorPlayer:
+                        battle_format: str = FORMAT, save_replays: str = "none",
+                        paired: bool = True, teams_spec: str = "random", seed: int = 1) -> MirrorPlayer:
     """Challenge an external Showdown bot (e.g. foul-play-doubles) already logged in on `server`."""
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
               "accept_open_team_sheet": True, "log_level": log_level}
+    uses_json = False
+    if paired:
+        ours_packed, _, uses_json = _build_paired_showdown_teams(teams_spec, battles, seed, rng, team_pool)
+        ours_tb: Teambuilder = QueuedTeams(ours_packed, fallback=PoolTeams(random.Random(rng.random()), team_pool))
+    else:
+        ours_tb = PoolTeams(random.Random(rng.random()), team_pool)
     ours = MirrorPlayer(decide, out, save_replays=save_replays,
                         account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
-                        team=PoolTeams(random.Random(rng.random()), team_pool), **common)
+                        team=ours_tb, **common)
+    await ours.ps_client.logged_in.wait()
+    if paired and uses_json:
+        # Coordinate paired team-swap schedule with `server/foulplay/run_bo1.py` (ignored by other bots).
+        await ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-pair {seed}", "")
+        await asyncio.sleep(0.5)
+    elif not paired:
+        await ours.ps_client.send_message(f"/pm {opponent_user}, !ppk-unpair", "")
+        await asyncio.sleep(0.2)
     task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))
     await _wait_with_stall_guard(task, ours, None, out, stall_seconds, log_progress=True, total=battles)
     return ours
 
 
-def summarize(results: list[dict]) -> dict:
-    clean = [r for r in results if r["failure"] is None]
-    wins = sum(r["won"] is True for r in clean)
-    losses = sum(r["won"] is False for r in clean)
-    ties = len(clean) - wins - losses
-    n = len(clean)
-    p = (wins + 0.5 * ties) / n if n else float("nan")
-    ci = 1.96 * math.sqrt(p * (1 - p) / n) if n else float("nan")
-    return {"battles": len(results), "counted": n, "wins": wins, "losses": losses, "ties": ties,
-            "desyncs": len(results) - n, "win_rate": p, "ci95": ci}
+summarize = summarize_showdown_results
 
 
 def main() -> None:
@@ -402,6 +500,8 @@ def main() -> None:
     ap.add_argument("--format", default=FORMAT, help="Showdown battle format (e.g. append '@@@Force Open Team Sheets')")
     ap.add_argument("--username", default="", help="our Showdown username (must start with 'ppk' for mirror patch)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
+    ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True,
+                    help="swap teams across paired battles so both sides play each matchup")
     ap.add_argument("--battles", type=int, default=100)
     ap.add_argument("--concurrent", type=int, default=0, help="battles at once (default 1 for --challenge, 8 otherwise)")
     ap.add_argument("--stall-seconds", type=float, default=180.0, help="abort if no battle finishes in this many seconds")
@@ -476,9 +576,9 @@ def main() -> None:
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
-    config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "battles": args.battles,
-              "greedy": args.greedy, "search": args.search, "seed": args.seed, "server": args.server,
-              "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
+    config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "paired": args.paired,
+              "battles": args.battles, "greedy": args.greedy, "search": args.search, "seed": args.seed,
+              "server": args.server, "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
     if search_cfg is not None:
         config["search_cfg"] = {
             "top_k": search_cfg.top_k, "opp_top_k": search_cfg.opp_top_k,
@@ -502,13 +602,15 @@ def main() -> None:
         player = asyncio.run(play_external(decide, args.challenge, args.battles, args.server, concurrent, out,
                                            rng, log_level, stall_seconds=args.stall_seconds,
                                            team_pool=team_pool, username=args.username,
-                                           battle_format=args.format, save_replays=args.save_replays))
+                                           battle_format=args.format, save_replays=args.save_replays,
+                                           paired=args.paired, teams_spec=args.teams, seed=args.seed))
         opponent = None
     else:
         player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
                                             rng, log_level, stall_seconds=args.stall_seconds,
                                             team_pool=team_pool, username=args.username,
-                                            battle_format=args.format, save_replays=args.save_replays))
+                                            battle_format=args.format, save_replays=args.save_replays,
+                                            paired=args.paired, teams_spec=args.teams, seed=args.seed))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:
@@ -523,8 +625,10 @@ def main() -> None:
     (out / "summary.json").write_text(json.dumps(s, indent=1))
     search_info = (f"; search {s['avg_search_ms']:.1f} ms/dec ({s['avg_search_leaves']:.0f} leaves)"
                    if "avg_search_ms" in s else "")
+    pair_info = (f" [pairs {s['pair_wins']}W-{s['pair_splits']}S-{s['pair_losses']}L]"
+                 if s.get("pairs") else "")
     print(f"{args.checkpoint} vs {opp_label}: {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
-          f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}; "
+          f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}{pair_info}; "
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
           f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; {s['seconds']} s{search_info}")
 

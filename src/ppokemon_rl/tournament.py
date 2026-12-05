@@ -213,6 +213,7 @@ class TournamentLedger:
         update: int | None = None,
         elapsed_s: float | None = None,
         force_names: set[str] | None = None,
+        paired: bool = True,
         verbose: bool = False,
     ) -> dict[str, Any]:
         """Play every unordered pair that has fewer than `battles_per_pair` games (and re-play any
@@ -253,7 +254,7 @@ class TournamentLedger:
                 r = play_match(
                     a_play, b_play, need, match_rng,
                     envs=envs, max_decisions=max_decisions,
-                    team_pool=team_pool, threads=threads,
+                    team_pool=team_pool, threads=threads, paired=paired,
                 )
                 if swapped:
                     self.record(pa.name, pb.name, r["losses"], r["wins"], r["draws"], r["panics"])
@@ -448,7 +449,9 @@ def main() -> None:
     ap.add_argument("--baselines", action=argparse.BooleanOptionalAction, default=True,
                     help="Include built-in Rust random/max_base_power/simple_heuristics baselines")
     ap.add_argument("--teams", default="meta", help="'random', 'meta', 'mix', or JSON team pool path")
-    ap.add_argument("--battles", type=int, default=200, help="Mirrored battles per unordered pair")
+    ap.add_argument("--battles", type=int, default=200, help="Paired team-swapped battles per unordered pair")
+    ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True,
+                    help="swap teams and seats across paired battles so both sides play each matchup")
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--greedy", action="store_true")
@@ -496,7 +499,8 @@ def main() -> None:
           flush=True)
     summary = ledger.run_missing(
         participants, args.battles, rng,
-        envs=args.envs, team_pool=team_pool, threads=args.threads or None, verbose=True,
+        envs=args.envs, team_pool=team_pool, threads=args.threads or None,
+        paired=args.paired, verbose=True,
     )
     data = ledger.to_dict()
     print(f"\nPlayed {summary['pairs_played']} pairs ({summary['battles_played']} battles) in {summary['seconds']:.1f}s\n")

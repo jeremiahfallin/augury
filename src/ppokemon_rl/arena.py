@@ -7,6 +7,7 @@ optional R16 built-in Rust baseline opponents (`random`, `max_base_power`, `simp
 """
 
 import json
+import math
 import random
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -146,6 +147,61 @@ class Finished:
     reason: str  # "end", "limit" or "panic"
     turn: int
     last_obs: tuple[np.ndarray | None, np.ndarray | None]
+    pair_id: int | None = None
+
+
+def summarize_match(
+    wins: int,
+    losses: int,
+    draws: int,
+    panics: int = 0,
+    pair_scores: dict[int, list[float]] | None = None,
+    *,
+    paired: bool = False,
+) -> dict:
+    """Summarize a match's outcomes, computing paired 95% CI when every battle belongs to a 2-leg pair."""
+    battles = wins + losses + draws
+    p = (wins + 0.5 * draws) / battles if battles > 0 else float("nan")
+    pair_wins = pair_splits = pair_losses = 0
+    means: list[float] = []
+    if pair_scores:
+        for scores in pair_scores.values():
+            if len(scores) == 2:
+                m = 0.5 * (scores[0] + scores[1])
+                means.append(m)
+                if m > 0.5:
+                    pair_wins += 1
+                elif m < 0.5:
+                    pair_losses += 1
+                else:
+                    pair_splits += 1
+    n_pairs = len(means)
+    if n_pairs >= 2 and 2 * n_pairs == battles:
+        mean_s = sum(means) / n_pairs
+        var_s = sum((x - mean_s) ** 2 for x in means) / (n_pairs - 1)
+        ci95 = 1.96 * math.sqrt(var_s / n_pairs)
+    elif battles > 0:
+        ci95 = 1.96 * math.sqrt(p * (1.0 - p) / battles)
+    else:
+        ci95 = float("nan")
+    out: dict = {
+        "battles": battles,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "panics": panics,
+        "win_rate": p,
+        "ci95": ci95,
+        "paired": bool(paired and n_pairs > 0),
+    }
+    if n_pairs > 0:
+        out |= {
+            "pairs": n_pairs,
+            "pair_wins": pair_wins,
+            "pair_splits": pair_splits,
+            "pair_losses": pair_losses,
+        }
+    return out
 
 
 class Arena:
@@ -161,7 +217,9 @@ class Arena:
     When `total` is None (training), battles auto-reset continuously (using `autoreset="same_step"`
     unless `samples` is recording replayable battles, in which case finished battles are saved
     before `reset_done_*`). When `total` is set (evaluation), no new battles start past `total`,
-    eliminating short-battle bias.
+    eliminating short-battle bias. With `paired_matchups=True`, each drawn team pair `(T1, T2)` is
+    played twice with bots and `p1`/`p2` seats swapped so both sides play both halves of every
+    matchup.
     """
 
     def __init__(
@@ -181,7 +239,33 @@ class Arena:
         threads: int | None = None,
         fast_rng: bool = True,
         spin_us: int = 0,
+        paired_matchups: bool = False,
     ):
+        if builtin_opponent is not None and learner is None:
+            raise ValueError("Arena with builtin_opponent requires learner=")
+        if builtin_opponent is None and pairing is None:
+            raise ValueError("Arena without builtin_opponent requires pairing=")
+        if paired_matchups and (total is None or total < 1):
+            raise ValueError("Arena with paired_matchups=True requires total >= 1")
+
+        self._paired = bool(paired_matchups)
+        self._paired_pool: ppk_py.TeamPool | None = None
+        self._matchups: list[tuple[int, int]] = []
+        self._n_pairs = 0
+        self._next_pair = 0
+        self._pending_leg1: list[tuple[int, int, int] | None] = []
+        self._scheduled: list[tuple[int, int, int]] = []
+        self._sched_pos = 0
+
+        if self._paired:
+            assert total is not None
+            self._n_pairs = total // 2
+            has_odd = (total % 2 == 1)
+            total_matchups = self._n_pairs + (1 if has_odd else 0)
+            n = min(n, total_matchups if builtin_opponent is not None else total)
+            if isinstance(species_overrides, list) and len(species_overrides) > n:
+                species_overrides = species_overrides[:n]
+
         self.n = n
         self.pairing = pairing
         self.rng = rng
@@ -193,11 +277,6 @@ class Arena:
         self.builtin_opponent = builtin_opponent
         self.learner = learner
         self.field = FieldNames()
-
-        if builtin_opponent is not None and learner is None:
-            raise ValueError("Arena with builtin_opponent requires learner=")
-        if builtin_opponent is None and pairing is None:
-            raise ValueError("Arena without builtin_opponent requires pairing=")
 
         # Only record choices when SampleWriter is actually active and the battle is replayable
         # (sodium PRNG and no species_overrides).
@@ -211,24 +290,87 @@ class Arena:
         self._record = want_record
         self._same_step = (total is None) and (not want_record)
         autoreset = "same_step" if self._same_step else "off"
-        master = random_seed(rng)
 
-        common = dict(
-            species_overrides=species_overrides,
-            threads=threads if (threads and threads > 0) else None,
-            record=want_record,
-            fast_rng=fast_rng,
-            autoreset=autoreset,
-            reset_fast_rng=fast_rng,
-            spin_us=spin_us,
-            opponent=builtin_opponent if builtin_opponent is not None else "external",
-            side_randomize=builtin_opponent is not None,
-            observe_builtin=False,
-        )
-        if team_pool is not None:
-            self.venv = ppk_py.VecEnv.from_pool(n, team_pool, master, **common)
+        if self._paired:
+            assert total is not None
+            has_odd = (total % 2 == 1)
+            total_matchups = self._n_pairs + (1 if has_odd else 0)
+            if team_pool is not None:
+                self._paired_pool = team_pool
+                pool_len = len(team_pool)
+                self._matchups = [
+                    (rng.randrange(pool_len), rng.randrange(pool_len))
+                    for _ in range(total_matchups)
+                ]
+            else:
+                rand_teams = [
+                    ppk_py.random_team(random_seed(rng), fast=True)
+                    for _ in range(2 * total_matchups)
+                ]
+                self._paired_pool = ppk_py.TeamPool(rand_teams)
+                self._matchups = [(2 * m, 2 * m + 1) for m in range(total_matchups)]
+
+            init_items: list[tuple[int, int, int]] = []
+            if builtin_opponent is not None:
+                # Each slot runs leg 0 (`bot` = p1 on T1, `learner` = p2 on T2) then resets to
+                # leg 1 (`learner` = p1 on T1, `bot` = p2 on T2) as `side_randomize` flips installs%2.
+                self._pending_leg1 = [None] * n
+                for i in range(n):
+                    m = self._next_pair
+                    self._next_pair += 1
+                    i1, i2 = self._matchups[m]
+                    init_items.append((m, i1, i2))
+                    if m < self._n_pairs:
+                        self._pending_leg1[i] = (m, i1, i2)
+            else:
+                # Consecutive battles (2m, 2m+1) share (T1, T2) while alternating `pairing(k)`
+                # swaps (a, b) <-> (b, a) so both bots play both teams and both p1/p2 seats.
+                for m in range(self._n_pairs):
+                    i1, i2 = self._matchups[m]
+                    self._scheduled.append((m, i1, i2))
+                    self._scheduled.append((m, i1, i2))
+                if has_odd:
+                    i1, i2 = self._matchups[self._n_pairs]
+                    self._scheduled.append((self._n_pairs, i1, i2))
+                self._sched_pos = n
+                init_items = self._scheduled[:n]
+
+            init_seeds = [self._battle_seed() for _ in range(n)]
+            init_t1 = [self._paired_pool.team(i1) for _, i1, _ in init_items]
+            init_t2 = [self._paired_pool.team(i2) for _, _, i2 in init_items]
+            self.venv = ppk_py.VecEnv(
+                n, init_seeds, init_t1, init_t2,
+                species_overrides=species_overrides,
+                threads=threads if (threads and threads > 0) else None,
+                record=want_record,
+                autoreset=autoreset,
+                reset_pool=self._paired_pool,
+                reset_fast_rng=fast_rng,
+                spin_us=spin_us,
+                opponent=builtin_opponent if builtin_opponent is not None else "external",
+                side_randomize=builtin_opponent is not None,
+                observe_builtin=False,
+            )
+            self._slot_pair_id: list[int | None] = [item[0] for item in init_items]
         else:
-            self.venv = ppk_py.VecEnv.from_random(n, master, fast=True, **common)
+            master = random_seed(rng)
+            common = dict(
+                species_overrides=species_overrides,
+                threads=threads if (threads and threads > 0) else None,
+                record=want_record,
+                fast_rng=fast_rng,
+                autoreset=autoreset,
+                reset_fast_rng=fast_rng,
+                spin_us=spin_us,
+                opponent=builtin_opponent if builtin_opponent is not None else "external",
+                side_randomize=builtin_opponent is not None,
+                observe_builtin=False,
+            )
+            if team_pool is not None:
+                self.venv = ppk_py.VecEnv.from_pool(n, team_pool, master, **common)
+            else:
+                self.venv = ppk_py.VecEnv.from_random(n, master, fast=True, **common)
+            self._slot_pair_id = [None] * n
 
         # Pre-allocated C-contiguous buffers bound once to the VecEnv (R15 zero-copy path).
         self.obs = np.zeros((2 * n, OBS_LEN), dtype=np.float32)
@@ -406,7 +548,10 @@ class Arena:
                 last_obs = (term_buf[2 * i].copy(), None) if ext == 0 else (None, term_buf[2 * i + 1].copy())
             else:
                 last_obs = (term_buf[2 * i].copy(), term_buf[2 * i + 1].copy())
-            finished.append(Finished(i, self.players[i], winner, reason, int(self.turns[i]), last_obs))
+            finished.append(Finished(
+                i, self.players[i], winner, reason, int(self.turns[i]), last_obs,
+                pair_id=self._slot_pair_id[i],
+            ))
             if not is_panic and self._record and self.samples is not None:
                 self.samples.maybe_save(self.venv.env(i))
             self.slot_rounds[i] = 0
@@ -420,7 +565,10 @@ class Arena:
                 last_obs = (self.obs[2 * i].copy(), None) if ext == 0 else (None, self.obs[2 * i + 1].copy())
             else:
                 last_obs = (self.obs[2 * i].copy(), self.obs[2 * i + 1].copy())
-            finished.append(Finished(i, self.players[i], None, "limit", int(self.turns[i]), last_obs))
+            finished.append(Finished(
+                i, self.players[i], None, "limit", int(self.turns[i]), last_obs,
+                pair_id=self._slot_pair_id[i],
+            ))
             self.slot_rounds[i] = 0
 
         # Re-assign players / reset ended or stalled slots as needed.
@@ -438,32 +586,66 @@ class Arena:
                 need_refresh = True
         else:
             # Manual reset path (`total` bounded eval or recordable sampling run).
-            to_reset_done: list[int] = []
+            to_reset_done: list[tuple[int, tuple[int, int, int] | None]] = []
             for i_np in done_slots:
                 i = int(i_np)
-                if self.total is not None and self.started + len(to_reset_done) >= self.total:
+                if self._paired:
+                    nxt = self._next_paired_assignment(i)
+                    if nxt is None:
+                        self.slot_active[i] = False
+                        self.players[i] = None
+                        self._slot_pair_id[i] = None
+                    else:
+                        to_reset_done.append((i, nxt))
+                elif self.total is not None and self.started + len(to_reset_done) >= self.total:
                     self.slot_active[i] = False
                     self.players[i] = None
                 else:
-                    to_reset_done.append(i)
+                    to_reset_done.append((i, None))
             if to_reset_done:
                 if len(to_reset_done) == len(np.flatnonzero(self.ended != 0)):
                     # All ended slots in VecEnv need resetting: use parallel Rust reset.
-                    self._reset_all_ended(len(to_reset_done))
+                    if self._paired:
+                        assert self._paired_pool is not None
+                        p1 = [nxt[1] for _, nxt in to_reset_done if nxt is not None]
+                        p2 = [nxt[2] for _, nxt in to_reset_done if nxt is not None]
+                        self.venv.reset_done_pool(
+                            self._paired_pool, random_seed(self.rng), p1, p2, fast_rng=self._fast_rng,
+                        )
+                    else:
+                        self._reset_all_ended(len(to_reset_done))
                 else:
-                    for i in to_reset_done:
-                        self._reset_single(i)
+                    for i, nxt in to_reset_done:
+                        if self._paired and nxt is not None:
+                            self._reset_single_pool(i, nxt[1], nxt[2])
+                        else:
+                            self._reset_single(i)
                 if self.builtin_opponent is not None:
                     self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
-                for i in to_reset_done:
+                for i, nxt in to_reset_done:
                     self.ended[i] = 0
+                    self._slot_pair_id[i] = nxt[0] if nxt is not None else None
                     self._assign_players(i)
                     self.started += 1
                 need_refresh = True
 
             for i_np in stalled:
                 i = int(i_np)
-                if self.total is not None and self.started >= self.total:
+                if self._paired:
+                    nxt = self._next_paired_assignment(i)
+                    if nxt is None:
+                        self.slot_active[i] = False
+                        self.players[i] = None
+                        self._slot_pair_id[i] = None
+                    else:
+                        self._reset_single_pool(i, nxt[1], nxt[2])
+                        if self.builtin_opponent is not None:
+                            self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
+                        self._slot_pair_id[i] = nxt[0]
+                        self._assign_players(i)
+                        self.started += 1
+                        need_refresh = True
+                elif self.total is not None and self.started >= self.total:
                     self.slot_active[i] = False
                     self.players[i] = None
                 else:
@@ -488,6 +670,33 @@ class Arena:
             self._struct_obs = None
         return acted, finished
 
+    def _battle_seed(self) -> str:
+        return f"fast,{self.rng.getrandbits(64):016x}" if self._fast_rng else random_seed(self.rng)
+
+    def _next_paired_assignment(self, i: int) -> tuple[int, int, int] | None:
+        if self.builtin_opponent is not None:
+            pending = self._pending_leg1[i]
+            if pending is not None:
+                self._pending_leg1[i] = None
+                return pending
+            if self._next_pair < len(self._matchups):
+                m = self._next_pair
+                self._next_pair += 1
+                i1, i2 = self._matchups[m]
+                if m < self._n_pairs:
+                    self._pending_leg1[i] = (m, i1, i2)
+                return (m, i1, i2)
+            return None
+        if self._sched_pos < len(self._scheduled):
+            item = self._scheduled[self._sched_pos]
+            self._sched_pos += 1
+            return item
+        return None
+
+    def _reset_single_pool(self, i: int, i1: int, i2: int) -> None:
+        assert self._paired_pool is not None
+        self.venv.reset(i, self._battle_seed(), self._paired_pool.team(i1), self._paired_pool.team(i2))
+
     def _reset_all_ended(self, count: int) -> None:
         seed = random_seed(self.rng)
         if self.team_pool is not None:
@@ -499,7 +708,7 @@ class Arena:
             self.venv.reset_done_random(seed, fast=True, fast_rng=self._fast_rng)
 
     def _reset_single(self, i: int) -> None:
-        bseed = f"fast,{self.rng.getrandbits(64):016x}" if self._fast_rng else random_seed(self.rng)
+        bseed = self._battle_seed()
         if self.team_pool is not None:
             pool_len = len(self.team_pool)
             t1 = self.team_pool.team(self.rng.randrange(pool_len))

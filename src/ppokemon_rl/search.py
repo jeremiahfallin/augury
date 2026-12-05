@@ -37,7 +37,7 @@ import torch
 
 from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_rows
 from .agent import choice_logits, pad_choices, pad_flat_choices
-from .arena import PolicyPlayer, normalize_builtin_opponent
+from .arena import PolicyPlayer, normalize_builtin_opponent, summarize_match
 from .belief import SpreadBeliefTracker
 from .engine import random_seed
 from .features import OBS_LEN, REQUEST_STATE
@@ -1096,33 +1096,95 @@ def eval_search_match(
     *,
     team_pool: ppk_py.TeamPool | None = None,
     max_decisions: int = 400,
+    paired: bool = True,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """Play `battles` mirrored battles between `searcher` and `opponent` (a `PolicyPlayer` or a
-    built-in Rust baseline name). Returns win rate + search timing stats."""
+    """Play `battles` battles between `searcher` and `opponent` (a `PolicyPlayer` or a built-in
+    Rust baseline name). When `paired=True` (default), each team matchup `(T1, T2)` is played
+    twice with teams and `p1`/`p2` seats swapped. Returns win rate, paired CI, and search stats."""
     builtin = normalize_builtin_opponent(opponent) if isinstance(opponent, str) else None
 
     wins = losses = draws = panics = 0
+    pair_scores: dict[int, list[float]] = {}
     total_ms = 0.0
     total_decisions = 0
     total_leaves = 0
     t_match = time.perf_counter()
 
+    if battles <= 0:
+        return {
+            **summarize_match(0, 0, 0, 0, paired=paired),
+            "avg_ms_per_decision": 0.0,
+            "avg_leaves_per_decision": 0.0,
+            "decisions": 0,
+            "seconds": 0.0,
+        }
+
     if builtin is not None:
-        # Drive a 1-slot VecEnv with Rust's exact built-in opponent + randomized seats!
-        master = random_seed(rng)
-        common = dict(threads=1, record=False, fast_rng=True, autoreset="off",
-                      opponent=builtin, side_randomize=True, observe_builtin=False)
-        host = (ppk_py.VecEnv.from_pool(1, team_pool, master, **common)
-                if team_pool is not None else ppk_py.VecEnv.from_random(1, master, fast=True, **common))
+        # Drive a 1-slot VecEnv with Rust's exact built-in opponent + alternating seats (`installs % 2`)!
+        if paired:
+            total_matchups = (battles + 1) // 2
+            if team_pool is not None:
+                pool = team_pool
+                matchups = [
+                    (rng.randrange(len(pool)), rng.randrange(len(pool)))
+                    for _ in range(total_matchups)
+                ]
+            else:
+                rand_teams = [
+                    ppk_py.random_team(random_seed(rng), fast=True)
+                    for _ in range(2 * total_matchups)
+                ]
+                pool = ppk_py.TeamPool(rand_teams)
+                matchups = [(2 * m, 2 * m + 1) for m in range(total_matchups)]
+            i1, i2 = matchups[0]
+            host = ppk_py.VecEnv(
+                1,
+                [f"fast,{rng.getrandbits(64):016x}"],
+                [pool.team(i1)],
+                [pool.team(i2)],
+                threads=1,
+                record=False,
+                autoreset="off",
+                reset_pool=pool,
+                reset_fast_rng=True,
+                opponent=builtin,
+                side_randomize=True,
+                observe_builtin=False,
+            )
+        else:
+            pool = team_pool
+            matchups = []
+            master = random_seed(rng)
+            common = dict(threads=1, record=False, fast_rng=True, autoreset="off",
+                          opponent=builtin, side_randomize=True, observe_builtin=False)
+            host = (ppk_py.VecEnv.from_pool(1, team_pool, master, **common)
+                    if team_pool is not None else ppk_py.VecEnv.from_random(1, master, fast=True, **common))
+
         for b in range(battles):
             if b > 0:
-                seed_b = random_seed(rng)
-                if team_pool is not None:
+                seed_b = f"fast,{rng.getrandbits(64):016x}"
+                ended_prev = bool(int(host.ended()[0]))
+                if paired:
+                    assert pool is not None
+                    i1, i2 = matchups[b // 2]
+                    if ended_prev:
+                        host.reset_done_pool(pool, [seed_b], [i1], [i2], fast_rng=True)
+                    else:
+                        host.reset(0, seed_b, pool.team(i1), pool.team(i2))
+                elif team_pool is not None:
                     i1, i2 = rng.randrange(len(team_pool)), rng.randrange(len(team_pool))
-                    host.reset_done_pool(team_pool, [seed_b], [i1], [i2], fast_rng=True)
+                    if ended_prev:
+                        host.reset_done_pool(team_pool, [seed_b], [i1], [i2], fast_rng=True)
+                    else:
+                        host.reset(0, seed_b, team_pool.team(i1), team_pool.team(i2))
                 else:
-                    host.reset_done_random([seed_b], fast=True, fast_rng=True)
+                    if ended_prev:
+                        host.reset_done_random(random_seed(rng), fast=True, fast_rng=True)
+                    else:
+                        t1 = ppk_py.random_team(random_seed(rng), fast=True)
+                        t2 = ppk_py.random_team(random_seed(rng), fast=True)
+                        host.reset(0, seed_b, t1, t2)
             bot_side = int(host.builtin_sides()[0])
             my_side = 1 - bot_side
             step = 0
@@ -1144,29 +1206,42 @@ def eval_search_match(
                 host.take_errors()
                 panics += 1
                 draws += 1
+                score = 0.5
             elif not int(host.ended()[0]):
                 draws += 1
+                score = 0.5
             else:
                 w = int(np.frombuffer(host.winners(), dtype=np.int8)[0])
                 if w == my_side:
                     wins += 1
+                    score = 1.0
                 elif w == bot_side:
                     losses += 1
+                    score = 0.0
                 else:
                     draws += 1
+                    score = 0.5
+            if paired:
+                pair_scores.setdefault(b // 2, []).append(score)
             if verbose and ((b + 1) % max(1, battles // 10) == 0 or b + 1 == battles):
                 wr = (wins + 0.5 * draws) / (b + 1)
                 print(f"  [{b + 1}/{battles}] {wins}W-{losses}L-{draws}D ({wr:.1%})  "
                       f"{total_ms / max(total_decisions, 1):.1f} ms/dec", flush=True)
     else:
         assert isinstance(opponent, PolicyPlayer)
+        cached_pair: tuple[list[dict], list[dict]] | None = None
         for b in range(battles):
-            if team_pool is not None:
-                t1 = team_pool.team(rng.randrange(len(team_pool)))
-                t2 = team_pool.team(rng.randrange(len(team_pool)))
+            if paired and b % 2 == 1 and cached_pair is not None:
+                t1, t2 = cached_pair
             else:
-                t1 = ppk_py.random_team(random_seed(rng), fast=True)
-                t2 = ppk_py.random_team(random_seed(rng), fast=True)
+                if team_pool is not None:
+                    t1 = team_pool.team(rng.randrange(len(team_pool)))
+                    t2 = team_pool.team(rng.randrange(len(team_pool)))
+                else:
+                    t1 = ppk_py.random_team(random_seed(rng), fast=True)
+                    t2 = ppk_py.random_team(random_seed(rng), fast=True)
+                if paired:
+                    cached_pair = (t1, t2)
             env = ppk_py.Env(random_seed(rng), t1, t2)
             my_side = b % 2
             opp_side = 1 - my_side
@@ -1200,24 +1275,25 @@ def eval_search_match(
             if panicked:
                 panics += 1
                 draws += 1
+                score = 0.5
             elif not env.done or env.winner is None:
                 draws += 1
+                score = 0.5
             elif (env.winner == "p1" and my_side == 0) or (env.winner == "p2" and my_side == 1):
                 wins += 1
+                score = 1.0
             else:
                 losses += 1
+                score = 0.0
+            if paired:
+                pair_scores.setdefault(b // 2, []).append(score)
             if verbose and ((b + 1) % max(1, battles // 10) == 0 or b + 1 == battles):
                 wr = (wins + 0.5 * draws) / (b + 1)
                 print(f"  [{b + 1}/{battles}] {wins}W-{losses}L-{draws}D ({wr:.1%})  "
                       f"{total_ms / max(total_decisions, 1):.1f} ms/dec", flush=True)
 
     return {
-        "battles": battles,
-        "wins": wins,
-        "losses": losses,
-        "draws": draws,
-        "panics": panics,
-        "win_rate": (wins + 0.5 * draws) / max(battles, 1),
+        **summarize_match(wins, losses, draws, panics, pair_scores if paired else None, paired=paired),
         "avg_ms_per_decision": round(total_ms / max(total_decisions, 1), 2),
         "avg_leaves_per_decision": round(total_leaves / max(total_decisions, 1), 1),
         "decisions": total_decisions,
