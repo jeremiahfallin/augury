@@ -238,17 +238,27 @@ def test_vworld_training_autodetect_and_honest_search(tmp_path: Path):
     assert c2_done == 6
     data = buf.to_dict()
 
-    # Train V_world critic-only with world_stats=True and stat jitter
+    # Train V_world critic-only with world_stats=True and stat jitter; also verify Epoch 0 has ZERO shock!
+    out_blind = tmp_path / "blind_ref"
+    sum_blind = train_value_ft(
+        ckpt_path, data, out_blind, mode="critic-only", device=dev,
+        epochs=0, batch_pairs=4, val_frac=0.34, seed=5, amp=False,
+        world_stats=False,
+    )
     out_w = tmp_path / "vworld"
     summary = train_value_ft(
         ckpt_path, data, out_w, mode="critic-only", device=dev,
-        epochs=2, batch_pairs=4, val_frac=0.34, seed=5, amp=False,
+        epochs=3, batch_pairs=4, val_frac=0.34, seed=5, amp=False,
+        lr_head=1e-2, lr_trunk=1e-4,
         world_stats=True, world_stat_jitter=3.0,
     )
     assert summary["world_stats"] is True
+    assert abs(summary["baseline"]["wmse_target"] - sum_blind["baseline"]["wmse_target"]) < 1e-5
     vworld_agent, vworld_info = load_agent(summary["best_path"], dev)
     assert vworld_info["world_stats"] is True
+    assert vworld_agent.config.world_stats is True
     assert getattr(vworld_agent, "world_stats", False) is True
+    assert vworld_agent.world_stat_proj is not None
 
     # Base checkpoint stays blind (world_stats=False)
     base_loaded, base_info = load_agent(ckpt_path, dev)

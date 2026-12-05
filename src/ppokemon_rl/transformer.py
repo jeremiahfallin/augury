@@ -33,8 +33,8 @@ from torch.nn import functional as F
 from .actions import N_LOGITS, NULL
 from .agent import AgentConfig
 from .features import TEAM_SIZE, symlog
-from .structured import (FIELD_DIM, HISTORY_LEN, MON_FEATS, MON_ROWS, MOVE_NUM_DIM,
-                         SPECIES_FEAT_DIM, StructuredObs, dex_tables_arrays)
+from .structured import (FIELD_DIM, HISTORY_LEN, MON_FEATS, MON_ROWS, MON_STAT_SLICE,
+                         MOVE_NUM_DIM, SPECIES_FEAT_DIM, StructuredObs, dex_tables_arrays)
 
 COND_VOCAB = 1024
 EVENT_KINDS = 16
@@ -187,6 +187,19 @@ class LoopedEntityTransformer(nn.Module):
             nn.SiLU(),
             nn.Linear(d, d),
         )
+        # Optional zero-initialized residual adapter for V_world belief-conditioned opponent stats:
+        # keeps `self.mon_proj` 100% blind to foe cols 228..233 (preserving warm-start with zero shock)
+        # while injecting opponent stats & normalized Champions SP investment directly into foe tokens.
+        self.world_stat_proj: nn.Sequential | None = (
+            nn.Sequential(
+                nn.Linear(15, d // 2),
+                RMSNorm(d // 2),
+                nn.SiLU(),
+                nn.Linear(d // 2, d),
+            )
+            if c.world_stats
+            else None
+        )
 
         # 3. History event tokenizer (16 recent public battle events)
         self.event_kind_emb = nn.Embedding(EVENT_KINDS, e_dim, padding_idx=0)
@@ -286,6 +299,10 @@ class LoopedEntityTransformer(nn.Module):
                 self.pair_emb.weight[NULL].zero_()
         # Gentle input injection residual at init
         nn.init.normal_(self.inj_proj.weight, std=0.02)
+        # Exact zero init on world-stat residual adapter -> bit-identical warm start at Epoch 0
+        if self.world_stat_proj is not None:
+            nn.init.zeros_(self.world_stat_proj[-1].weight)
+            nn.init.zeros_(self.world_stat_proj[-1].bias)
 
     def _tokenize(self, obs: StructuredObs | tuple) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(obs, tuple):
@@ -319,7 +336,15 @@ class LoopedEntityTransformer(nn.Module):
         mv_vecs = self.move_enc(mv_ids, mv_table).flatten(-2)  # [B, 12, 4*mv_dim]
         ty_vec = self.type_emb(ty_ids).sum(dim=-2)  # [B, 12, e_dim]
         r05_bs = extra[:, 30:102].reshape(b, MON_ROWS, 6)
-        mf_scaled = symlog(mon_feats)
+        if self.world_stat_proj is not None:
+            foe_world = mon_feats[:, 6:12, MON_STAT_SLICE]  # [B, 6, 5]
+            has_world = (foe_world.abs().sum(dim=-1, keepdim=True) > 0.5).to(mon_feats.dtype)
+            mf_clean = mon_feats.clone()
+            mf_clean[:, 6:12, MON_STAT_SLICE] = 0.0
+            mf_scaled = symlog(mf_clean)
+        else:
+            foe_world = has_world = None
+            mf_scaled = symlog(mon_feats)
 
         mon_raw = torch.cat([
             self.species_emb(sp_id),
@@ -332,6 +357,21 @@ class LoopedEntityTransformer(nn.Module):
             mf_scaled,
         ], dim=-1)
         m_tok = self.mon_proj(mon_raw)
+        if self.world_stat_proj is not None:
+            assert foe_world is not None and has_world is not None
+            foe_bs = torch.where(
+                r05_bs[:, 6:12, 1:6] > 0.05,
+                r05_bs[:, 6:12, 1:6],
+                self.species_feat[sp_id[:, 6:12], 1:6],
+            )
+            foe_base_l50 = foe_bs * 100.0 + 20.0
+            w_feat = torch.cat([
+                symlog(foe_world),
+                foe_world / 100.0,
+                (foe_world - foe_base_l50) / 50.0,
+            ], dim=-1)
+            w_delta = self.world_stat_proj(w_feat) * has_world
+            m_tok = torch.cat([m_tok[:, :6], m_tok[:, 6:12] + w_delta], dim=1)
         mon_valid = mon_feats[..., 1] > 0.5  # [B, 12] known flag (always 1 for own, 0 for unseen foe)
         m_tok = (m_tok + self.token_type_emb.weight[1]) * mon_valid.unsqueeze(-1).to(m_tok.dtype)
 

@@ -42,6 +42,7 @@ class AgentConfig:
     loops: int = 3  # recurrent-depth iterations over `core_layers` (1 = non-looped)
     max_loops: int = 8  # step embedding capacity for test-time loop scaling
     ffn_mult: float = 2.667
+    world_stats: bool = False  # zero-init foe world-stat residual adapter for V_world critics
 
 
 def _mlp(*dims: int) -> nn.Sequential:
@@ -191,8 +192,9 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg = dict(ckpt.pop("agent_config"))
     cfg.setdefault("pair_dim", 0)  # pre-Direction-4 checkpoints had no pairwise head
     cfg.setdefault("arch", "mlp")  # pre-R17 checkpoints were flat-obs MLPs
+    cfg.setdefault("world_stats", False)  # pre-V_world checkpoints have no foe stat adapter
     agent = make_agent(AgentConfig(**cfg)).to(device)
     agent.load_state_dict(ckpt.pop("model"))
-    agent.world_stats = bool(ckpt.get("world_stats", False))
+    agent.world_stats = bool(cfg["world_stats"] or ckpt.get("world_stats", False))
     agent.eval()
     return agent, ckpt

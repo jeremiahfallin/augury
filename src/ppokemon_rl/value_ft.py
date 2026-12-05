@@ -43,7 +43,7 @@ import torch
 import torch.nn.functional as F
 
 from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_rows
-from .agent import choice_logits, load_agent, pad_flat_choices, save_agent
+from .agent import choice_logits, load_agent, make_agent, pad_flat_choices, save_agent
 from .arena import PolicyPlayer, normalize_builtin_opponent
 from .belief import SpreadBeliefTracker
 from .engine import engine_commit, random_seed
@@ -1134,8 +1134,21 @@ def train_value_ft(
     for p in ref_agent.parameters():
         p.requires_grad_(False)
 
-    # Configure trainable parameter groups by mode
+    # Upgrade a blind checkpoint with the zero-init `world_stat_proj` residual adapter for V_world
+    if world_stats and not getattr(agent.config, "world_stats", False):
+        new_cfg = copy.deepcopy(agent.config)
+        new_cfg.world_stats = True
+        upgraded = make_agent(new_cfg).to(dev)
+        missing, unexpected = upgraded.load_state_dict(agent.state_dict(), strict=False)
+        if unexpected or not all(k.startswith("world_stat_proj.") for k in missing):
+            raise RuntimeError(f"unexpected state_dict diff upgrading to V_world: missing={missing}, unexpected={unexpected}")
+        upgraded.world_stats = True
+        agent = upgraded
+
+    # Configure trainable parameter groups by mode (world_stat_proj trains with head_params!)
     head_params = list(agent.value_head.parameters())
+    if getattr(agent, "world_stat_proj", None) is not None:
+        head_params.extend(agent.world_stat_proj.parameters())
     head_ids = {id(p) for p in head_params}
     trunk_params = [p for p in agent.parameters() if id(p) not in head_ids]
 
