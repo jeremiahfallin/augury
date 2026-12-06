@@ -677,6 +677,7 @@ def train_exit_distill(
     target_temp: float = 1.0,
     kl_coef: float = 0.15,
     kl_mode: str = "forward",
+    ent_coef: float = 0.0,
     value_key: str = "v_target",
     vf_coef: float = 0.5,
     opp_coef: float = 0.3,
@@ -814,8 +815,8 @@ def train_exit_distill(
 
             target_p = (1.0 - smooth_teacher) * b["p_nash"] + smooth_teacher * t_probs
             pol_row = torch.where(valid, -target_p * s_logp, torch.zeros_like(s_logp)).sum(dim=1)
+            s_probs = torch.where(valid, s_logp.exp(), torch.zeros_like(s_logp))
             if kl_mode == "reverse":
-                s_probs = torch.where(valid, s_logp.exp(), torch.zeros_like(s_logp))
                 kl_row = torch.where(valid, s_probs * (s_logp - t_logp.clamp_min(-30.0)), torch.zeros_like(s_logp)).sum(dim=1)
             else:
                 kl_row = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)).sum(dim=1)
@@ -827,6 +828,9 @@ def train_exit_distill(
             else:
                 val_loss = s_val.float().sum() * 0.0
             loss = pol_loss + kl_coef * kl_loss + vf_coef * val_loss
+            if ent_coef != 0.0:
+                ent_row = -torch.where(valid, s_probs * s_logp, torch.zeros_like(s_logp)).sum(dim=1)
+                loss = loss + ent_coef * ((ent_row * sw).sum() / sw_sum)
 
             opp_l_val = 0.0
             if s_aux is not None and b["opp"] is not None:
@@ -911,6 +915,13 @@ def train_exit_distill(
             flush=True,
         )
 
+    last_path = out_dir / "last.pt"
+    save_agent(
+        last_path, student,
+        engine_commit=ckpt_info.get("engine_commit") or engine_commit(),
+        exit_source=str(checkpoint), exit_epoch=epochs,
+    )
+
     summary = {
         "checkpoint": str(checkpoint),
         "train_samples": int(len(train_idx)),
@@ -918,6 +929,7 @@ def train_exit_distill(
         "val_samples": int(len(eval_idx)),
         "best_epoch": best_epoch,
         "best_path": str(best_path),
+        "last_path": str(last_path),
         "baseline": base_m,
         "best": best_m,
         "history": history,
@@ -974,6 +986,8 @@ def main() -> None:
     ap.add_argument("--kl-coef", type=float, default=0.15)
     ap.add_argument("--kl-mode", choices=("forward", "reverse"), default="forward",
                     help="teacher trust-region KL direction ('reverse' KL(s||t) is mode-seeking and avoids entropy inflation)")
+    ap.add_argument("--ent-coef", type=float, default=0.0,
+                    help="optional student entropy penalty (>0 sharpens policy to counter distillation entropy creep)")
     ap.add_argument("--value-key", choices=("v_target", "v_search", "z_outcome"), default="v_target",
                     help="which value column in the dataset to distill ('v_search' uses pure unbiased SearchResult.raw_value)")
     ap.add_argument("--vf-coef", type=float, default=0.5)
@@ -1082,7 +1096,7 @@ def main() -> None:
         lr=args.lr, lr_end=args.lr_end, weight_decay=args.weight_decay,
         smooth_teacher=args.smooth_teacher,
         target_min_prob=args.target_min_prob, target_temp=args.target_temp,
-        kl_coef=args.kl_coef, kl_mode=args.kl_mode, value_key=args.value_key,
+        kl_coef=args.kl_coef, kl_mode=args.kl_mode, ent_coef=args.ent_coef, value_key=args.value_key,
         vf_coef=args.vf_coef, opp_coef=args.opp_coef,
         anchor_coef=args.anchor_coef, aux_coef=args.aux_coef,
         anchor_rollout=anchor,
