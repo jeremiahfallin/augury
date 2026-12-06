@@ -193,6 +193,7 @@ class SearchResult:
     elapsed_ms: float
     leaves: int
     nash_probs: np.ndarray | None = None  # [K_me] unpruned RM+ Bayesian Nash mixed strategy (before _clean_probs)
+    raw_value: float | None = None  # unpenalized Nash payoff p^T M q in [-1, 1] (no PiKL log-prior shift)
 
 
 def solve_bayesian_nash_rm_plus(
@@ -1057,7 +1058,7 @@ class MatrixSearcher:
                 probs=np.array([1.0]), value=0.0, exploitability=0.0,
                 candidates=np.array([0], dtype=np.int32),
                 payoff_matrix=np.zeros((1, 1, 1), dtype=np.float64),
-                elapsed_ms=0.0, leaves=0, nash_probs=np.array([1.0]),
+                elapsed_ms=0.0, leaves=0, nash_probs=np.array([1.0]), raw_value=0.0,
             )
 
         opp_side = 1 - side
@@ -1076,7 +1077,7 @@ class MatrixSearcher:
                 candidates=np.arange(n_choices, dtype=np.int32),
                 payoff_matrix=np.zeros((1, n_choices, 1), dtype=np.float64),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0, leaves=0,
-                nash_probs=my_probs_all,
+                nash_probs=my_probs_all, raw_value=root_val,
             )
 
         k_me = min(cfg.top_k, n_choices)
@@ -1194,6 +1195,10 @@ class MatrixSearcher:
             opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
             opp_prior_weight=cfg.opp_prior_weight,
         )
+        if isinstance(pikl_term, np.ndarray):
+            raw_val = float(np.clip(game_val - float(p_nash @ pikl_term[0, :, 0]), -1.0, 1.0))
+        else:
+            raw_val = float(np.clip(game_val, -1.0, 1.0))
         probs = _clean_probs(p_nash, min_prob=cfg.min_prob, temp=cfg.temp)
         if cfg.greedy:
             pick_local = int(np.argmax(probs))
@@ -1212,6 +1217,7 @@ class MatrixSearcher:
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             leaves=total_leaves,
             nash_probs=p_nash,
+            raw_value=raw_val,
         )
 
 

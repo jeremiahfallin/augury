@@ -51,6 +51,35 @@ def test_search_result_exposes_unpruned_nash_probs():
     assert len(res.nash_probs) == len(res.candidates)
     assert np.isclose(res.nash_probs.sum(), 1.0, atol=1e-5)
     assert np.all(res.nash_probs >= 0.0)
+    assert res.raw_value is not None
+    assert -1.0 <= res.raw_value <= 1.0
+
+
+def test_search_result_raw_value_removes_pikl_bias():
+    rng = random.Random(21)
+    pool, _ = build_team_pool("meta", rng)
+    agent = _tiny_xformer()
+    scfg_pikl = SearchConfig(
+        top_k=4, opp_top_k=4, seeds=4, worlds=2, crn=True,
+        prior_bonus=0.05, prior_floor=0.002, min_prob=0.12, temp=0.5, threads=2, amp=False,
+    )
+    searcher = MatrixSearcher(agent, "cpu", scfg_pikl, rng=random.Random(22))
+    env = ppk_py.Env("11,12,13,14", pool.team(0), pool.team(1))
+    env.step(env.legal_choices(0)[0], env.legal_choices(1)[0])
+    res = searcher.decide(env, 0)
+    assert res.raw_value is not None
+    assert -1.0 <= res.raw_value <= 1.0
+    # PiKL term is prior_bonus * log(prior) <= 0, so unpenalized raw_value must be strictly higher than penalized value.
+    if len(res.candidates) > 1:
+        assert res.raw_value > res.value + 1e-4
+
+    scfg_zero = SearchConfig(
+        top_k=4, opp_top_k=4, seeds=4, worlds=2, crn=True,
+        prior_bonus=0.0, min_prob=0.12, temp=0.5, threads=2, amp=False,
+    )
+    res0 = MatrixSearcher(agent, "cpu", scfg_zero, rng=random.Random(22)).decide(env, 0)
+    assert res0.raw_value is not None
+    assert np.isclose(res0.raw_value, np.clip(res0.value, -1.0, 1.0), atol=1e-6)
 
 
 def test_collect_merge_and_train_exit_distill(tmp_path: Path):
@@ -125,3 +154,16 @@ def test_collect_merge_and_train_exit_distill(tmp_path: Path):
     res = sr_new.decide(env, 0)
     assert res.choice in env.legal_choices(0)
     assert np.isfinite(res.value)
+
+    # Also test multi-round replay buffer with replay_val_weight=0.0 (ignoring legacy PiKL-shifted replay values)
+    rep_dir = tmp_path / "exit_replay_run"
+    rep_summary = train_exit_distill(
+        ckpt_path, d1, rep_dir,
+        device=dev, epochs=3, batch_size=8, lr=2e-3, lr_end=2e-4,
+        target_min_prob=0.12, target_temp=0.5,
+        kl_coef=0.1, vf_coef=0.5, opp_coef=0.3, anchor_coef=0.2,
+        anchor_rollout=anchor, replay_data=d2, replay_weight=0.4, replay_val_weight=0.0,
+        val_frac=0.25, seed=11, amp=False,
+    )
+    assert rep_summary["replay_samples"] == len(d2["v_target"])
+    assert rep_summary["best"]["nash_kl"] <= rep_summary["baseline"]["nash_kl"]

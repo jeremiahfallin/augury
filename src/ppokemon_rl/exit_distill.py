@@ -340,15 +340,17 @@ def collect_search_nash(
                 if both_move and res0 is not None and res1 is not None:
                     if len(ch0) > 1 and res0.leaves > 0:
                         np0 = res0.nash_probs if res0.nash_probs is not None else res0.probs
+                        v0 = res0.raw_value if res0.raw_value is not None else res0.value
                         traj[0].append((
                             obs_cache[0][0], obs_cache[0][1], res0.candidates, np0,
-                            obs_cache[1][1], int(res1.index), float(res0.value),
+                            obs_cache[1][1], int(res1.index), float(v0),
                         ))
                     if len(ch1) > 1 and res1.leaves > 0:
                         np1 = res1.nash_probs if res1.nash_probs is not None else res1.probs
+                        v1 = res1.raw_value if res1.raw_value is not None else res1.value
                         traj[1].append((
                             obs_cache[1][0], obs_cache[1][1], res1.candidates, np1,
-                            obs_cache[0][1], int(res0.index), float(res1.value),
+                            obs_cache[0][1], int(res0.index), float(v1),
                         ))
                 try:
                     env.step(c0, c1)
@@ -374,9 +376,10 @@ def collect_search_nash(
                     c_opp = opp_ch[idx_opp]
                 if both_move and res_me is not None and len(my_ch) > 1 and res_me.leaves > 0:
                     np_m = res_me.nash_probs if res_me.nash_probs is not None else res_me.probs
+                    v_m = res_me.raw_value if res_me.raw_value is not None else res_me.value
                     traj[my_side].append((
                         obs_cache[my_side][0], obs_cache[my_side][1], res_me.candidates, np_m,
-                        obs_cache[opp_side][1], idx_opp, float(res_me.value),
+                        obs_cache[opp_side][1], idx_opp, float(v_m),
                     ))
                 try:
                     env.step(c_me, c_opp) if my_side == 0 else env.step(c_opp, c_me)
@@ -390,9 +393,10 @@ def collect_search_nash(
                     idx_me = int(res_me.index)
                     if both_move and len(my_ch) > 1 and res_me.leaves > 0:
                         np_m = res_me.nash_probs if res_me.nash_probs is not None else res_me.probs
+                        v_m = res_me.raw_value if res_me.raw_value is not None else res_me.value
                         traj[my_side].append((
                             obs_cache[my_side][0], obs_cache[my_side][1], res_me.candidates, np_m,
-                            None, -1, float(res_me.value),
+                            None, -1, float(v_m),
                         ))
                 else:
                     idx_me = -1
@@ -629,9 +633,11 @@ def collect_anchor_rollout(
     threads: int = 8,
     amp: bool = True,
     loops: int | None = None,
+    meta_frac: float = 0.7,
+    mutate_frac: float = 0.0,
 ) -> Rollout:
     """Collect a fresh on-policy `VecEnv` anchor rollout (Team Preview, force-switch, Move, full aux)."""
-    pool, species = build_team_pool(teams, rng)
+    pool, species = build_team_pool(teams, rng, mutate_frac=mutate_frac, meta_frac=meta_frac)
     overrides = build_species_overrides_list(envs, species, 0.0, rng)
     player = PolicyPlayer(teacher, str(device), greedy=False, amp=amp, loops=loops)
     arena = Arena(
@@ -667,6 +673,9 @@ def train_exit_distill(
     anchor_coef: float = 0.5,
     aux_coef: float = 0.2,
     anchor_rollout: Rollout | None = None,
+    replay_data: dict[str, np.ndarray] | None = None,
+    replay_weight: float = 0.4,
+    replay_val_weight: float = 0.0,
     val_frac: float = 0.15,
     seed: int = 1,
     amp: bool = True,
@@ -690,6 +699,25 @@ def train_exit_distill(
         raise ValueError("dataset has too few battles to form a training split")
     eval_idx = val_idx if len(val_idx) > 0 else train_idx
 
+    n_replay = 0
+    if replay_data is not None and len(replay_data["v_target"]) > 0 and replay_weight > 0.0:
+        n_fresh = len(data["v_target"])
+        n_replay = len(replay_data["v_target"])
+        train_data = merge_datasets([data, replay_data])
+        rep_idx = np.arange(n_fresh, n_fresh + n_replay, dtype=np.int64)
+        train_pool_idx = np.concatenate([train_idx, rep_idx])
+        sample_w = np.empty(n_fresh + n_replay, dtype=np.float32)
+        sample_w[:n_fresh] = 1.0
+        sample_w[n_fresh:] = float(replay_weight)
+        val_w = np.empty(n_fresh + n_replay, dtype=np.float32)
+        val_w[:n_fresh] = 1.0
+        val_w[n_fresh:] = float(max(0.0, replay_val_weight))
+    else:
+        train_data = data
+        train_pool_idx = train_idx
+        sample_w = np.ones(len(data["v_target"]), dtype=np.float32)
+        val_w = np.ones(len(data["v_target"]), dtype=np.float32)
+
     # Pre-stage anchor rollout tensors on device if provided
     anc_pack = None
     if anchor_rollout is not None and len(anchor_rollout) > 0:
@@ -708,7 +736,7 @@ def train_exit_distill(
         }
 
     opt = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=weight_decay)
-    steps_per_ep = max(1, math.ceil(len(train_idx) / batch_size))
+    steps_per_ep = max(1, math.ceil(len(train_pool_idx) / batch_size))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * steps_per_ep), eta_min=lr_end)
     use_amp = resolve_amp(str(dev), amp)
 
@@ -718,7 +746,8 @@ def train_exit_distill(
     )
     print(
         f"[exit] Epoch 0 (baseline): nash_kl={base_m['nash_kl']:.4f} nash_top1={base_m['nash_top1']:.1%} "
-        f"val_evar={base_m['val_evar']:.4f} opp_top15={base_m['opp_top15']:.1%} opp_top1={base_m['opp_top1']:.1%}",
+        f"val_mse={base_m['val_mse']:.4f} val_evar={base_m['val_evar']:.4f} z_evar={base_m['z_evar']:.4f} "
+        f"opp_top15={base_m['opp_top15']:.1%} opp_top1={base_m['opp_top1']:.1%}",
         flush=True,
     )
 
@@ -737,14 +766,17 @@ def train_exit_distill(
 
     for ep in range(1, epochs + 1):
         student.train()
-        order = rng_np.permutation(train_idx)
+        order = rng_np.permutation(train_pool_idx)
         tr_pol, tr_kl, tr_val, tr_opp, tr_anc = [], [], [], [], []
 
         for start in range(0, len(order), batch_size):
             idx = order[start : start + batch_size]
-            b = _unpack_batch(data, idx, dev, target_min_prob=target_min_prob, target_temp=target_temp)
+            b = _unpack_batch(train_data, idx, dev, target_min_prob=target_min_prob, target_temp=target_temp)
             width = b["comps"].shape[1]
             valid = torch.arange(width, device=dev)[None, :] < b["n_legal"][:, None]
+            sw = torch.from_numpy(sample_w[idx]).to(device=dev, dtype=torch.float32)
+            vw = torch.from_numpy(val_w[idx]).to(device=dev, dtype=torch.float32)
+            sw_sum = sw.sum().clamp_min(1e-6)
 
             opt.zero_grad(set_to_none=True)
 
@@ -768,9 +800,15 @@ def train_exit_distill(
             s_logp = F.log_softmax(s_scores, dim=1)
 
             target_p = (1.0 - smooth_teacher) * b["p_nash"] + smooth_teacher * t_probs
-            pol_loss = torch.where(valid, -target_p * s_logp, torch.zeros_like(s_logp)).sum(dim=1).mean()
-            kl_loss = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)).sum(dim=1).mean()
-            val_loss = F.mse_loss(s_val.float(), b["y_val"])
+            pol_row = torch.where(valid, -target_p * s_logp, torch.zeros_like(s_logp)).sum(dim=1)
+            kl_row = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)).sum(dim=1)
+            pol_loss = (pol_row * sw).sum() / sw_sum
+            kl_loss = (kl_row * sw).sum() / sw_sum
+            vw_sum = vw.sum()
+            if float(vw_sum.item()) > 1e-6:
+                val_loss = (((s_val.float() - b["y_val"]) ** 2) * vw).sum() / vw_sum
+            else:
+                val_loss = s_val.float().sum() * 0.0
             loss = pol_loss + kl_coef * kl_loss + vf_coef * val_loss
 
             opp_l_val = 0.0
@@ -778,7 +816,8 @@ def train_exit_distill(
                 o_rows, o_comps, o_n, o_act = b["opp"]
                 opp_pad = F.pad(s_aux["opp"].float()[o_rows], (0, 1))
                 o_scores = choice_logits(opp_pad, o_comps, o_n)
-                o_loss = F.cross_entropy(o_scores, o_act)
+                o_sw = sw[o_rows]
+                o_loss = (F.cross_entropy(o_scores, o_act, reduction="none") * o_sw).sum() / o_sw.sum().clamp_min(1e-6)
                 loss = loss + opp_coef * o_loss
                 opp_l_val = float(o_loss.item())
 
@@ -850,7 +889,7 @@ def train_exit_distill(
         print(
             f"[exit] Epoch {ep:2d}/{epochs}: pol={np.mean(tr_pol):.3f} t_kl={np.mean(tr_kl):.4f} "
             f"val_nash_kl={val_m['nash_kl']:.4f} top1={val_m['nash_top1']:.1%} "
-            f"drift_kl={val_m['teacher_kl']:.4f} evar={val_m['val_evar']:.4f} "
+            f"drift_kl={val_m['teacher_kl']:.4f} vmse={val_m['val_mse']:.4f} evar={val_m['val_evar']:.4f} "
             f"opp15={val_m['opp_top15']:.1%}{mark}",
             flush=True,
         )
@@ -858,6 +897,7 @@ def train_exit_distill(
     summary = {
         "checkpoint": str(checkpoint),
         "train_samples": int(len(train_idx)),
+        "replay_samples": int(n_replay),
         "val_samples": int(len(eval_idx)),
         "best_epoch": best_epoch,
         "best_path": str(best_path),
@@ -874,15 +914,25 @@ def main() -> None:
     ap.add_argument("checkpoint", help="base LoopedEntityTransformer checkpoint to improve via ExIt")
     ap.add_argument("--out", required=True, help="output directory for shard/dataset and/or distilled checkpoint")
     ap.add_argument("--datasets", nargs="*", default=[], help="one or more collected search_data*.pt shards to load & merge")
+    ap.add_argument("--replay-datasets", nargs="*", default=[], help="optional prior-round replay shards (train-only, weighted)")
+    ap.add_argument("--replay-weight", type=float, default=0.4, help="policy/opp loss weight for --replay-datasets")
+    ap.add_argument("--replay-val-weight", type=float, default=0.0, help="value loss weight for --replay-datasets (0 skips legacy PiKL-shifted targets)")
     ap.add_argument("--collect-only", action="store_true", help="collect & save search_data.pt shard without training")
     ap.add_argument("--shard-name", default="search_data.pt", help="filename written under --out during collection")
     ap.add_argument("--teams", default="meta", help="'meta', 'mix', 'random', or JSON pool path")
+    ap.add_argument("--meta-frac", type=float, default=0.7, help="meta fraction when --teams mix")
+    ap.add_argument("--mutate-frac", type=float, default=0.0, help="Nessie-style mutation fraction during collection")
     ap.add_argument("--anchor-teams", default="meta", help="team pool for fresh VecEnv anchor rollout")
+    ap.add_argument("--anchor-meta-frac", type=float, default=0.7, help="meta fraction when --anchor-teams mix")
     ap.add_argument("--value-ckpt", default="", help="calibrated value critic checkpoint for Search v4 collection")
     ap.add_argument("--opp-ckpts", nargs="*", default=[], help="opponent checkpoints / exploiter dirs for collection")
     ap.add_argument("--battles", type=int, default=600, help="Search-Nash battles to collect per shard")
     ap.add_argument("--self-frac", type=float, default=0.60, help="fraction of Search-vs-Search battles (2x data)")
     ap.add_argument("--ckpt-frac", type=float, default=0.25, help="fraction of Search-vs-Exploiter battles")
+    ap.add_argument("--td-lambda", type=float, default=0.80, help="TD(lambda) for Search-Nash value targets")
+    ap.add_argument("--w-search", type=float, default=0.45, help="weight of unpenalized Search Nash value in v_target")
+    ap.add_argument("--w-td", type=float, default=0.35, help="weight of TD(lambda) return in v_target")
+    ap.add_argument("--w-z", type=float, default=0.20, help="weight of terminal battle outcome in v_target")
     # Search config for collection (fast training-grade Search v4 defaults)
     ap.add_argument("--search-k", type=int, default=8)
     ap.add_argument("--search-opp-k", type=int, default=12)
@@ -938,7 +988,7 @@ def main() -> None:
         t_start = time.perf_counter()
         agent, _ = load_agent(args.checkpoint, dev)
         val_agent = load_agent(args.value_ckpt, dev)[0] if args.value_ckpt else None
-        team_pool, _ = build_team_pool(args.teams, rng)
+        team_pool, _ = build_team_pool(args.teams, rng, mutate_frac=args.mutate_frac, meta_frac=args.meta_frac)
         ckpt_paths = _discover_checkpoints(args.opp_ckpts, limit=12)
         opp_players = [
             PolicyPlayer(load_agent(p, dev)[0], str(dev), greedy=False, amp=args.amp, loops=loops)
@@ -959,8 +1009,8 @@ def main() -> None:
         )
         searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 777), value_agent=val_agent)
         print(
-            f"Collecting Search-Nash dataset on {args.teams}: battles={args.battles} "
-            f"(self={args.self_frac:.0%}, ckpt={args.ckpt_frac:.0%}, opp_ckpts={len(opp_players)}, "
+            f"Collecting Search-Nash dataset on {args.teams} (meta_frac={args.meta_frac:.2f}, mutate={args.mutate_frac:.2f}): "
+            f"battles={args.battles} (self={args.self_frac:.0%}, ckpt={args.ckpt_frac:.0%}, opp_ckpts={len(opp_players)}, "
             f"value_ckpt={args.value_ckpt or 'native'})",
             flush=True,
         )
@@ -968,7 +1018,9 @@ def main() -> None:
         done_b, _ = collect_search_nash(
             buf, searcher, battles=args.battles, team_pool=team_pool,
             opp_players=opp_players, rng=rng, next_battle_id=0,
-            self_frac=args.self_frac, ckpt_frac=args.ckpt_frac, verbose=True,
+            self_frac=args.self_frac, ckpt_frac=args.ckpt_frac,
+            td_lambda=args.td_lambda, w_search=args.w_search, w_td=args.w_td, w_z=args.w_z,
+            verbose=True,
         )
         data = buf.to_dict()
         ds_path = out_dir / args.shard_name
@@ -982,6 +1034,16 @@ def main() -> None:
     if args.collect_only:
         return
 
+    replay_data = None
+    if args.replay_datasets:
+        rep_shards = [torch.load(p, map_location="cpu", weights_only=False) for p in args.replay_datasets]
+        replay_data = merge_datasets(rep_shards)
+        print(
+            f"Loaded {len(rep_shards)} replay shard(s): {len(replay_data['v_target'])} decisions "
+            f"(weight={args.replay_weight}, val_weight={args.replay_val_weight})",
+            flush=True,
+        )
+
     anchor = None
     if args.anchor_coef > 0.0 and args.anchor_envs > 0 and args.anchor_rounds > 0:
         t_anc = time.perf_counter()
@@ -989,6 +1051,7 @@ def main() -> None:
         anchor = collect_anchor_rollout(
             teacher_anc, device=dev, teams=args.anchor_teams, rng=random.Random(args.seed + 2025),
             envs=args.anchor_envs, rounds=args.anchor_rounds, threads=args.threads, amp=args.amp, loops=loops,
+            meta_frac=args.anchor_meta_frac,
         )
         print(f"Collected {len(anchor)} anchor frames on {args.anchor_teams} in {time.perf_counter() - t_anc:.1f}s", flush=True)
 
@@ -1001,7 +1064,9 @@ def main() -> None:
         kl_coef=args.kl_coef,
         vf_coef=args.vf_coef, opp_coef=args.opp_coef,
         anchor_coef=args.anchor_coef, aux_coef=args.aux_coef,
-        anchor_rollout=anchor, val_frac=args.val_frac,
+        anchor_rollout=anchor,
+        replay_data=replay_data, replay_weight=args.replay_weight, replay_val_weight=args.replay_val_weight,
+        val_frac=args.val_frac,
         seed=args.seed, amp=args.amp, loops=loops,
     )
 
