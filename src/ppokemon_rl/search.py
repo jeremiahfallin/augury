@@ -39,9 +39,16 @@ from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_ro
 from .agent import choice_logits, pad_choices, pad_flat_choices
 from .arena import PolicyPlayer, normalize_builtin_opponent, summarize_match
 from .belief import SpreadBeliefTracker
+from .cts import SingleEnvCTSTracker, VecCTSTracker, sample_cts_world_sets
 from .engine import random_seed
-from .features import OBS_LEN, REQUEST_STATE
-from .structured import StructuredBuffers, StructuredObs, inject_world_stats, observe_env_structured
+from .features import FOE_BASE, FOE_STRIDE, OBS_LEN, REQUEST_STATE, TEAM_SIZE
+from .structured import (
+    MON_KNOWN_COL,
+    StructuredBuffers,
+    StructuredObs,
+    inject_world_stats,
+    observe_env_structured,
+)
 
 MAX_ROWS_PER_SIDE = 1024
 _STATS = ("hp", "atk", "def", "spa", "spd", "spe")
@@ -179,6 +186,8 @@ class SearchConfig:
     threads: int = 8  # Rust VecEnv worker threads for parallel search stepping
     loops: int | None = None  # optional LoopedEntityTransformer loop override
     amp: bool = True  # BF16 autocast on CUDA
+    cts: bool = False  # Closed Team Sheet (CTS) mode: strict reveal masking + honest neural CTS world sampling
+    cts_belief_temp: float = 1.0  # temperature for neural CTS set-inference world sampling
 
 
 @dataclass
@@ -378,6 +387,7 @@ class _VecPool:
     winners: np.ndarray
     turns: np.ndarray
     sbuf: StructuredBuffers | None
+    cts_vec: VecCTSTracker | None = None
 
 
 class MatrixSearcher:
@@ -409,10 +419,38 @@ class MatrixSearcher:
 
         self._pool: _VecPool | None = None
         self._pool2: _VecPool | None = None
-        # Concurrent-battle-safe cache of per-battle honest OTS spread belief trackers
+        # Concurrent-battle-safe caches of per-battle honest spread & CTS reveal trackers
         self._belief_trackers: dict[tuple[Any, ...], SpreadBeliefTracker] = {}
+        self._cts_trackers: dict[tuple[Any, ...], SingleEnvCTSTracker] = {}
 
-    def _observe_belief(self, env: ppk_py.Env, side: int) -> SpreadBeliefTracker:
+    def _get_cts_tracker(self, env: ppk_py.Env, side: int) -> SingleEnvCTSTracker:
+        """Return (creating lazily) the per-battle `SingleEnvCTSTracker` for `(env, side)`."""
+        sig = (str(env.seed), int(side))
+        tracker = self._cts_trackers.get(sig)
+        if tracker is None:
+            if len(self._cts_trackers) >= 128:
+                self._cts_trackers.pop(next(iter(self._cts_trackers)))
+            tracker = SingleEnvCTSTracker()
+            self._cts_trackers[sig] = tracker
+        return tracker
+
+    def ingest_showdown_line(self, env: ppk_py.Env, side: int, line: str) -> None:
+        """Feed one public Showdown protocol line into both our CTS tracker and our self-public tracker."""
+        foe_prefix = "p2" if int(side) == 0 else "p1"
+        own_prefix = "p1" if int(side) == 0 else "p2"
+        self._get_cts_tracker(env, side).ingest_showdown_line(line, foe_prefix)
+        self._get_cts_tracker(env, 1 - int(side)).ingest_showdown_line(line, own_prefix)
+
+    def clear_battle(self, env: ppk_py.Env) -> None:
+        """Drop per-battle trackers when a battle finishes (prevents unbounded growth in long benches)."""
+        seed = str(env.seed)
+        for s in (0, 1):
+            self._cts_trackers.pop((seed, s), None)
+            self._belief_trackers.pop((seed, s), None)
+
+    def _observe_belief(
+        self, env: ppk_py.Env, side: int, *, cts_tracker: SingleEnvCTSTracker | None = None
+    ) -> SpreadBeliefTracker:
         """Update and return the per-battle `SpreadBeliefTracker` for `(env, side)`."""
         sig = (str(env.seed), int(side))
         tracker = self._belief_trackers.get(sig)
@@ -422,7 +460,7 @@ class MatrixSearcher:
                 self._belief_trackers.pop(next(iter(self._belief_trackers)))
             tracker = SpreadBeliefTracker()
             self._belief_trackers[sig] = tracker
-        tracker.observe(env, side)
+        tracker.observe(env, side, cts_tracker=cts_tracker)
         return tracker
 
     def _make_pool(self, env: ppk_py.Env, cap: int) -> _VecPool:
@@ -435,7 +473,8 @@ class MatrixSearcher:
         turns = np.zeros(cap, dtype=np.int32)
         venv.bind(obs=obs, rows=rows, offsets=offsets, ended=ended, winners=winners, turns=turns)
         sbuf = StructuredBuffers(cap) if (self.needs_structured or self.value_needs_structured) else None
-        return _VecPool(venv, cap, obs, rows, offsets, ended, winners, turns, sbuf)
+        cts_vec = VecCTSTracker(cap) if (self.cfg.cts and sbuf is not None) else None
+        return _VecPool(venv, cap, obs, rows, offsets, ended, winners, turns, sbuf, cts_vec)
 
     def _ensure_pool(self, env: ppk_py.Env, needed: int, *, ply2: bool = False) -> _VecPool:
         """Lazily create (or grow) the persistent Rust `VecEnv` + pre-bound zero-copy buffers."""
@@ -473,33 +512,84 @@ class MatrixSearcher:
 
     @torch.no_grad()
     def _single_policy(
-        self, env: ppk_py.Env, side: int, *, need_aux: bool = False
-    ) -> tuple[np.ndarray, float, torch.Tensor | None]:
-        """Policy probabilities `[L]` and value scalar for `(env, side)` (plus optional `aux['opp']`)."""
-        obs_flat = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
+        self,
+        env: ppk_py.Env,
+        side: int,
+        *,
+        need_aux: bool = False,
+        pre_obs_flat: np.ndarray | None = None,
+        pre_struct: StructuredObs | None = None,
+        want_cts_aux: bool = False,
+    ) -> tuple[np.ndarray, float, torch.Tensor | None, dict[str, np.ndarray] | None]:
+        """Policy probabilities `[L]` and value scalar for `(env, side)`, plus optional
+        `aux['opp']` and neural CTS set-inference logits (`foe_item`, `foe_ability`, `foe_moves`)."""
+        obs_flat = (
+            np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
+            if pre_obs_flat is None
+            else pre_obs_flat
+        )
         comps = encode_env_actions(env, side, obs_flat)
         if self.needs_structured:
-            s_obs = observe_env_structured(env, side, obs_flat)
+            s_obs = observe_env_structured(env, side, obs_flat) if pre_struct is None else pre_struct
             obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([s_obs]).to(self.device)
         else:
             obs_t = torch.from_numpy(obs_flat[None]).to(self.device)
 
-        want_aux = bool(need_aux and getattr(self.agent, "aux", None) and "opp" in self.agent.aux)
-        if want_aux:
+        aux_heads = getattr(self.agent, "aux", None) or {}
+        want_opp = bool(need_aux and "opp" in aux_heads)
+        want_cts = bool(want_cts_aux and any(k in aux_heads for k in ("foe_item", "foe_ability", "foe_moves")))
+        if want_opp or want_cts:
             logits, value, pair, aux_out = self._forward(obs_t, aux=True)
-            opp_logits = aux_out["opp"]
+            opp_logits = aux_out.get("opp") if want_opp else None
+            cts_logits = (
+                {
+                    "item": aux_out["foe_item"][0].cpu().numpy() if "foe_item" in aux_out else None,
+                    "ability": aux_out["foe_ability"][0].cpu().numpy() if "foe_ability" in aux_out else None,
+                    "moves": aux_out["foe_moves"][0].cpu().numpy() if "foe_moves" in aux_out else None,
+                }
+                if want_cts
+                else None
+            )
         else:
             logits, value, pair = self._forward(obs_t, aux=False)
             opp_logits = None
+            cts_logits = None
 
         comps_t = torch.from_numpy(comps[None]).to(self.device)
         n_t = torch.tensor([len(comps)], device=self.device)
         scores = choice_logits(logits, comps_t, n_t, pair, self.agent.pair_emb)
         probs = torch.softmax(scores, dim=1)[0].cpu().numpy()
-        return probs, float(value[0].item()), opp_logits
+        return probs, float(value[0].item()), opp_logits, cts_logits
+
+    def _mask_pool_struct(
+        self,
+        pool: _VecPool,
+        s_all: StructuredObs,
+        rows: np.ndarray,
+        side: int,
+        me_cts: SingleEnvCTSTracker | None,
+        opp_cts: SingleEnvCTSTracker | None,
+    ) -> StructuredObs:
+        """Apply strictly honest CTS masking to `s_all[rows]` using root reveal snapshots."""
+        if not self.cfg.cts or me_cts is None:
+            return s_all.slice_rows(rows)
+        if pool.cts_vec is None:
+            pool.cts_vec = VecCTSTracker(pool.cap)
+        slot_ids = np.unique(rows // 2)
+        pool.cts_vec.seed_from_single(me_cts, opp_cts, side, slot_ids)
+        masked, _ = pool.cts_vec.update_and_mask(s_all, pool.obs, rows)
+        return masked
 
     @torch.no_grad()
-    def _batch_values_from_pool(self, pool: _VecPool, slot_indices: np.ndarray, side: int) -> np.ndarray:
+    def _batch_values_from_pool(
+        self,
+        pool: _VecPool,
+        slot_indices: np.ndarray,
+        side: int,
+        *,
+        me_cts: SingleEnvCTSTracker | None = None,
+        opp_cts: SingleEnvCTSTracker | None = None,
+    ) -> np.ndarray:
         """Evaluate value head for `slot_indices` (0..cap-1) from current bound `pool` buffers."""
         if len(slot_indices) == 0:
             return np.zeros(0, dtype=np.float32)
@@ -520,16 +610,17 @@ class MatrixSearcher:
         if self.value_needs_structured:
             assert pool.sbuf is not None
             s_all = pool.sbuf.observe(pool.venv, pool.obs)
+            s_me_in = self._mask_pool_struct(pool, s_all, all_rows, side, me_cts, opp_cts)
             if self.value_world_stats:
                 # Inject opponent world stats from the paired perspective of `w_env`:
                 # `me_rows` gets `opp_rows` stats (belief-sampled); `opp_rows[both_move]` gets `me_rows` stats.
                 pair_rows = np.concatenate([opp_rows, me_rows[both_move]]) if both_move.any() else opp_rows
                 obs_t: torch.Tensor | StructuredObs = inject_world_stats(
-                    s_all.slice_rows(all_rows).to(self.device),
+                    s_me_in.to(self.device),
                     s_all.slice_rows(pair_rows).to(self.device),
                 )
             else:
-                obs_t = s_all.slice_rows(all_rows).to(self.device)
+                obs_t = s_me_in.to(self.device)
         else:
             obs_t = torch.from_numpy(np.ascontiguousarray(pool.obs[all_rows])).to(self.device)
 
@@ -544,14 +635,24 @@ class MatrixSearcher:
         return np.clip(v_me, -0.98, 0.98)
 
     @torch.no_grad()
-    def _batch_greedy_actions_from_pool(self, pool: _VecPool, side_rows: np.ndarray) -> np.ndarray:
+    def _batch_greedy_actions_from_pool(
+        self,
+        pool: _VecPool,
+        side_rows: np.ndarray,
+        *,
+        side: int = 0,
+        me_cts: SingleEnvCTSTracker | None = None,
+        opp_cts: SingleEnvCTSTracker | None = None,
+    ) -> np.ndarray:
         """Pick greedy legal action index for each `side_row` (0..2*cap-1) in bound `pool` buffers."""
         if len(side_rows) == 0:
             return np.zeros(0, dtype=np.int32)
         if self.needs_structured:
             assert pool.sbuf is not None
             s_all = pool.sbuf.observe(pool.venv, pool.obs)
-            obs_t: torch.Tensor | StructuredObs = s_all.slice_rows(side_rows).to(self.device)
+            obs_t: torch.Tensor | StructuredObs = self._mask_pool_struct(
+                pool, s_all, side_rows, side, me_cts, opp_cts
+            ).to(self.device)
         else:
             obs_t = torch.from_numpy(np.ascontiguousarray(pool.obs[side_rows])).to(self.device)
         logits, _, pair = self._forward(obs_t)
@@ -575,30 +676,34 @@ class MatrixSearcher:
         *,
         side: int | None = None,
         tracker: SpreadBeliefTracker | None = None,
+        cts_tracker: SingleEnvCTSTracker | None = None,
+        cts_logits: dict[str, np.ndarray | None] | None = None,
+        row_by_ti: dict[int, int] | None = None,
     ) -> list[ppk_py.Env]:
-        """Build `n_worlds` honest OTS determinized clones of `env`:
+        """Build `n_worlds` honest determinized clones of `env` (OTS or Closed Team Sheets):
 
-        1. True Bring-6-Pick-4 unrevealed back-mon determinization: re-samples WHICH unrevealed
-           opponent OTS mons were brought into the hidden bench slots of `sides[opp_side]['pokemon']`
-           (via `Env.from_state`, sampling distinct combinations without replacement so e.g. 4 worlds
-           cover 4/6 of Turn 1 back-pairs and 3 worlds cover 100% of the 3 remaining mons once 3
-           have been revealed!).
-        2. Optional hidden EV spread / nature re-rolling via `Env.set_spreads` sampled from
-           `SpreadBeliefTracker` (honest OTS item/move prior + move-order & damage posterior), or
-           public Pokédex `baseStats` fallback when `belief_tracking=False`.
+        1. Under CTS (`cfg.cts=True`), samples complete hypothetical opponent `(item, ability, moves)`
+           sets strictly from public reveals + neural CTS belief logits (or meta priors) — NEVER
+           reading hidden opponent items, abilities, moves, spreads, or unrevealed reserves.
+        2. True Bring-6-Pick-4 unrevealed back-mon determinization: re-samples WHICH unrevealed
+           opponent mons were brought into hidden bench slots via `Env.from_state`, sampling
+           distinct combinations without replacement.
+        3. Optional hidden EV spread / nature re-rolling via `Env.set_spreads` sampled from
+           `SpreadBeliefTracker` (sanitized under CTS) or public Pokédex `baseStats` fallback.
 
-        Runs in O(n_worlds) (~1 ms per world)."""
+        Runs in O(n_worlds) (~1-2 ms per world)."""
         cfg = self.cfg
         if side is None:
             side = 1 - opp_side
         req = env.request_state(opp_side)
         hb_set = set(env.hidden_bench(opp_side)) if (cfg.determinize and req != "teampreview") else set()
         need_spreads = bool(cfg.determinize_spreads)
-        if not hb_set and not need_spreads:
+        is_cts = bool(cfg.cts and cts_tracker is not None)
+        if not is_cts and not hb_set and not need_spreads:
             return [env.clone()]
 
-        # Fast path: all brought opponent mons are already revealed -> skip `omniscient_state()`!
-        if not hb_set and need_spreads:
+        # Fast path (OTS only): all brought opponent mons are already revealed -> skip `omniscient_state()`!
+        if not is_cts and not hb_set and need_spreads:
             pub_foes = env.observation(side)["foe"]["pokemon"]
             n_mons = max(len(pub_foes), 6)
             if tracker is not None:
@@ -622,7 +727,7 @@ class MatrixSearcher:
         brought = list(opp_st["pokemon"])
         active_set = {a for a in opp_st["active"] if a is not None}
 
-        # Truly unrevealed opponent OTS mons: never switched in, not active, not fainted,
+        # Truly unrevealed opponent mons: never switched in, not active, not fainted,
         # no revealed item gone, full HP, and cleared by Rust `hidden_bench` (Illusion-safe).
         unrevealed = [
             i for i, m in enumerate(opp_mons)
@@ -638,23 +743,38 @@ class MatrixSearcher:
         k_hidden = len(hidden_brought_pos)
         need_bench = k_hidden >= 1 and len(unrevealed) > k_hidden
 
-        if not need_bench and not need_spreads:
+        if not is_cts and not need_bench and not need_spreads:
             return [env.clone()]
 
         sampled_combos: list[tuple[int, ...]] = []
-        t0_sets = t1_sets = None
         if need_bench:
             all_combos = list(itertools.combinations(unrevealed, k_hidden))
             self.rng.shuffle(all_combos)
-            if not need_spreads and len(all_combos) < n_worlds:
+            if not is_cts and not need_spreads and len(all_combos) < n_worlds:
                 n_worlds = len(all_combos)
             for w in range(n_worlds):
                 sampled_combos.append(all_combos[w % len(all_combos)])
-            t0_sets = [_mon_public_ots_set(m) for m in st["sides"][0]["mons"]]
-            t1_sets = [_mon_public_ots_set(m) for m in st["sides"][1]["mons"]]
+
+        own_sets = [_mon_public_ots_set(m) for m in st["sides"][side]["mons"]]
+        opp_ots_sets = None if is_cts else [_mon_public_ots_set(m) for m in opp_mons]
+
+        public_opp_mons: list[dict[str, Any]] | None = None
+        if is_cts:
+            # Extract STRICTLY public CTS fields (never reading hidden item, ability, moves, or spread!)
+            public_opp_mons = [
+                {
+                    "species": m["baseSpecies"],
+                    "level": int(m.get("level") or 50),
+                    "gender": m.get("gender") or "",
+                    "teamIndex": i,
+                    "itemGone": bool(m.get("revealedItemGone", False)),
+                    "seenOnField": bool(i in active_set or int(m.get("previouslySwitchedIn") or 0) > 0),
+                }
+                for i, m in enumerate(opp_mons)
+            ]
 
         world_spreads: list[list[dict[str, Any]]] | None = None
-        if need_spreads:
+        if need_spreads or is_cts:
             if tracker is not None:
                 world_spreads = tracker.sample_spreads_for_worlds(n_worlds, self.rng, n_mons=len(opp_mons))
             else:
@@ -665,24 +785,66 @@ class MatrixSearcher:
                     for _ in range(n_worlds)
                 ]
 
-        world_envs: list[ppk_py.Env] = []
+        world_envs = []
         for w in range(n_worlds):
-            if need_bench:
-                assert t0_sets is not None and t1_sets is not None
-                new_brought = list(brought)
-                for pos, mon_idx in zip(hidden_brought_pos, sampled_combos[w]):
-                    new_brought[pos] = mon_idx
-                # Shallow-copy only the path we touch (`st -> sides -> opp_st -> mons[i].position`),
-                # avoiding O(battle_state) `copy.deepcopy` overhead (~12 ms saved per decision).
+            if is_cts or need_bench:
                 opp_mons_mod = [dict(m) for m in opp_mons]
-                brought_set = set(new_brought)
-                for pos, mon_idx in enumerate(new_brought):
-                    opp_mons_mod[mon_idx]["position"] = pos
-                next_pos = len(new_brought)
-                for mon_idx in range(len(opp_mons_mod)):
-                    if mon_idx not in brought_set:
-                        opp_mons_mod[mon_idx]["position"] = next_pos
-                        next_pos += 1
+                new_brought = list(brought)
+                if need_bench:
+                    for pos, mon_idx in zip(hidden_brought_pos, sampled_combos[w]):
+                        new_brought[pos] = mon_idx
+                    brought_set = set(new_brought)
+                    for pos, mon_idx in enumerate(new_brought):
+                        opp_mons_mod[mon_idx]["position"] = pos
+                    next_pos = len(new_brought)
+                    for mon_idx in range(len(opp_mons_mod)):
+                        if mon_idx not in brought_set:
+                            opp_mons_mod[mon_idx]["position"] = next_pos
+                            next_pos += 1
+
+                if is_cts:
+                    assert cts_tracker is not None and public_opp_mons is not None
+                    opp_w_sets = sample_cts_world_sets(
+                        public_opp_mons,
+                        cts_tracker,
+                        self.rng,
+                        item_logits=cts_logits.get("item") if cts_logits else None,
+                        ability_logits=cts_logits.get("ability") if cts_logits else None,
+                        move_logits=cts_logits.get("moves") if cts_logits else None,
+                        row_by_ti=row_by_ti,
+                        temp=cfg.cts_belief_temp,
+                    )
+                    # Replace every hidden opponent set field in `st_mod` so ZERO hidden info survives!
+                    for i, m_mod in enumerate(opp_mons_mod):
+                        cset = opp_w_sets[i]
+                        # Scrub hidden true stats/spread/exact HP -> keep strictly public hpPct!
+                        for k_rm in ("spread", "stats", "baseStats", "maxhp", "baseMaxhp", "hp"):
+                            m_mod.pop(k_rm, None)
+                        if m_mod.get("fainted"):
+                            m_mod["hp"] = 0
+                        if not m_mod.get("transformed", False):
+                            m_mod.pop("moves", None)
+                            m_mod.pop("baseMoves", None)
+                            is_forme = m_mod.get("species") != m_mod.get("baseSpecies")
+                            if is_forme:
+                                # Already Mega Evolved / forme-changed: keep public forme, ability, & no-Mega
+                                m_mod["baseAbility"] = m_mod.get("ability", "")
+                            else:
+                                m_mod["item"] = "" if m_mod.get("revealedItemGone") else cset["item"]
+                                if not m_mod.get("revealedItemGone"):
+                                    m_mod.pop("itemState", None)
+                                    m_mod.pop("lastItem", None)
+                                m_mod["ability"] = cset["ability"]
+                                m_mod["baseAbility"] = cset["ability"]
+                                m_mod.pop("abilityState", None)
+                                m_mod.pop("canMegaEvo", None)
+                else:
+                    assert opp_ots_sets is not None
+                    opp_w_sets = opp_ots_sets
+
+                t0_sets = own_sets if side == 0 else opp_w_sets
+                t1_sets = opp_w_sets if side == 0 else own_sets
+
                 opp_st_mod = dict(opp_st)
                 opp_st_mod["pokemon"] = new_brought
                 opp_st_mod["mons"] = opp_mons_mod
@@ -690,6 +852,9 @@ class MatrixSearcher:
                 sides_mod[opp_side] = opp_st_mod
                 st_mod = dict(st)
                 st_mod["sides"] = sides_mod
+                if is_cts:
+                    st_mod.pop("prng", None)
+                    st_mod.pop("seed", None)
                 w_env = ppk_py.Env.from_state(random_seed(self.rng), t0_sets, t1_sets, st_mod)
             else:
                 w_env = env.clone()
@@ -705,6 +870,8 @@ class MatrixSearcher:
         opp_side: int,
         aux_opp_logits: torch.Tensor | None,
         k_opp: int,
+        *,
+        opp_cts: SingleEnvCTSTracker | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Propose top `k_opp` opponent legal action indices `[W, eff_k]` and normalized prior
         probabilities `[W, eff_k]` across all `W` determinized worlds in ONE batched GPU forward."""
@@ -717,7 +884,10 @@ class MatrixSearcher:
             flat_list.append(o_flat)
             comps_list.append(encode_env_actions(w_env, opp_side, o_flat))
             if self.needs_structured:
-                struct_list.append(observe_env_structured(w_env, opp_side, o_flat))
+                if self.cfg.cts and opp_cts is not None:
+                    struct_list.append(opp_cts.snapshot().observe(w_env, opp_side, o_flat))
+                else:
+                    struct_list.append(observe_env_structured(w_env, opp_side, o_flat))
 
         comps_np, n_np = pad_choices(comps_list)
         comps_t = torch.from_numpy(comps_np).to(self.device)
@@ -778,6 +948,9 @@ class MatrixSearcher:
         scr_priors: np.ndarray,
         k_opp: int,
         pikl_term: np.ndarray | float,
+        *,
+        me_cts: SingleEnvCTSTracker | None = None,
+        opp_cts: SingleEnvCTSTracker | None = None,
     ) -> tuple[np.ndarray, np.ndarray, int]:
         """Stage-1 Double-Oracle opponent screening on World 0 (MAP belief):
         evaluates `K_me × K_screen × scr_seeds` cheaply and promotes the `k_opp` deadliest
@@ -794,7 +967,8 @@ class MatrixSearcher:
         scr_leaves = k_me * eff_scr * scr_seeds
         pool_scr = self._ensure_pool(world_envs[0], scr_leaves, ply2=False)
         M_scr, _, _, _ = self._rollout_world(
-            pool_scr, world_envs[0], side, my_cands, scr_cands[0], False, scr_seeds, capture_cells=False,
+            pool_scr, world_envs[0], side, my_cands, scr_cands[0], False, scr_seeds,
+            capture_cells=False, me_cts=me_cts, opp_cts=opp_cts,
         )
         p_s1, q_s1, _, _ = solve_bayesian_nash_rm_plus(
             M_scr[None, :, :] + pikl_term,
@@ -875,6 +1049,8 @@ class MatrixSearcher:
         seeds_per_world: int,
         *,
         capture_cells: bool = False,
+        me_cts: SingleEnvCTSTracker | None = None,
+        opp_cts: SingleEnvCTSTracker | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, list[list[ppk_py.Env | None]] | None]:
         """Fork `w_env` into `k_me * k_opp * seeds_per_world` reseeded branches, step 1 turn,
         optionally resolve mid-turn KO `forceSwitch`es, and return `(M_w [k_me, k_opp],
@@ -947,7 +1123,9 @@ class MatrixSearcher:
         at_move = (~resolved) & (req_s0 == 3.0) & (req_s1 == 3.0)
         if at_move.any():
             _capture_move_slots(at_move)
-            leaf_val[at_move] = self._batch_values_from_pool(pool, used[at_move], side)
+            leaf_val[at_move] = self._batch_values_from_pool(
+                pool, used[at_move], side, me_cts=me_cts, opp_cts=opp_cts,
+            )
             resolved[at_move] = True
 
         if self.cfg.resolve_switches:
@@ -962,7 +1140,9 @@ class MatrixSearcher:
                 # Skip GPU forward whenever a forceSwitch has only 1 legal choice (`sub_act` is already 0).
                 active_p_rows = p_rows[counts[p_rows] > 1]
                 if len(active_p_rows) > 0:
-                    sub_act[active_p_rows] = self._batch_greedy_actions_from_pool(pool, active_p_rows)
+                    sub_act[active_p_rows] = self._batch_greedy_actions_from_pool(
+                        pool, active_p_rows, side=side, me_cts=me_cts, opp_cts=opp_cts,
+                    )
                 ended_all = pool.ended != 0
                 sub_act[0::2][ended_all] = -1
                 sub_act[1::2][ended_all] = -1
@@ -973,7 +1153,9 @@ class MatrixSearcher:
                 newly_move = (~resolved) & (req_s0 == 3.0) & (req_s1 == 3.0)
                 if newly_move.any():
                     _capture_move_slots(newly_move)
-                    leaf_val[newly_move] = self._batch_values_from_pool(pool, used[newly_move], side)
+                    leaf_val[newly_move] = self._batch_values_from_pool(
+                        pool, used[newly_move], side, me_cts=me_cts, opp_cts=opp_cts,
+                    )
                     resolved[newly_move] = True
 
         still = ~resolved
@@ -982,9 +1164,13 @@ class MatrixSearcher:
             s_idx = used[still]
             me_dec = counts[2 * s_idx + side] > 0
             if me_dec.any():
-                leaf_val[s_idx[me_dec]] = self._batch_values_from_pool(pool, s_idx[me_dec], side)
+                leaf_val[s_idx[me_dec]] = self._batch_values_from_pool(
+                    pool, s_idx[me_dec], side, me_cts=me_cts, opp_cts=opp_cts,
+                )
             if (~me_dec).any():
-                leaf_val[s_idx[~me_dec]] = -self._batch_values_from_pool(pool, s_idx[~me_dec], opp_side)
+                leaf_val[s_idx[~me_dec]] = -self._batch_values_from_pool(
+                    pool, s_idx[~me_dec], opp_side, me_cts=opp_cts, opp_cts=me_cts,
+                )
 
         M_w = leaf_val.reshape(k_me, k_opp, seeds_per_world).mean(axis=-1).astype(np.float64)
         if not capture_cells:
@@ -996,7 +1182,14 @@ class MatrixSearcher:
         return M_w, term_sum, term_cnt, saved_envs
 
     @torch.no_grad()
-    def _eval_ply2_node(self, child_env: ppk_py.Env, side: int) -> tuple[float, int]:
+    def _eval_ply2_node(
+        self,
+        child_env: ppk_py.Env,
+        side: int,
+        *,
+        me_cts: SingleEnvCTSTracker | None = None,
+        opp_cts: SingleEnvCTSTracker | None = None,
+    ) -> tuple[float, int]:
         """Solve one ply-2 endgame Move node via a compact `depth2_k × depth2_k` CRN matrix."""
         opp_side = 1 - side
         ch_me = child_env.legal_choices(side)
@@ -1011,11 +1204,20 @@ class MatrixSearcher:
             encode_env_actions(child_env, side, f_me),
             encode_env_actions(child_env, opp_side, f_opp),
         ])
+        child_me_cts = me_cts.snapshot() if (self.cfg.cts and me_cts is not None) else None
+        child_opp_cts = opp_cts.snapshot() if (self.cfg.cts and opp_cts is not None) else None
         if self.needs_structured:
-            obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([
-                observe_env_structured(child_env, side, f_me),
-                observe_env_structured(child_env, opp_side, f_opp),
-            ]).to(self.device)
+            s_me = (
+                child_me_cts.observe(child_env, side, f_me)
+                if child_me_cts is not None
+                else observe_env_structured(child_env, side, f_me)
+            )
+            s_opp = (
+                child_opp_cts.observe(child_env, opp_side, f_opp)
+                if child_opp_cts is not None
+                else observe_env_structured(child_env, opp_side, f_opp)
+            )
+            obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([s_me, s_opp]).to(self.device)
         else:
             obs_t = torch.from_numpy(np.stack([f_me, f_opp])).to(self.device)
         logits, _, pair = self._forward(obs_t)
@@ -1036,7 +1238,10 @@ class MatrixSearcher:
         s2 = max(1, self.cfg.depth2_seeds)
         n_leaves = len(c_me) * len(c_opp) * s2
         pool2 = self._ensure_pool(child_env, n_leaves, ply2=True)
-        M2, _, _, _ = self._rollout_world(pool2, child_env, side, c_me, c_opp, False, s2, capture_cells=False)
+        M2, _, _, _ = self._rollout_world(
+            pool2, child_env, side, c_me, c_opp, False, s2,
+            capture_cells=False, me_cts=child_me_cts, opp_cts=child_opp_cts,
+        )
         _, _, val2, _ = solve_bayesian_nash_rm_plus(M2[None, :, :], iters=150)
         return float(np.clip(val2, -1.0, 1.0)), n_leaves
 
@@ -1046,9 +1251,24 @@ class MatrixSearcher:
         """Run Bayesian Nash matrix search on `(env, side)` and return the chosen legal action."""
         t0 = time.perf_counter()
         cfg = self.cfg
+        opp_side = 1 - side
         # Always observe public turn events BEFORE any early return (Team Preview, forced 1-choice turns)
-        # so the Bayesian spread belief tracker never misses a turn transition!
-        tracker = self._observe_belief(env, side) if (cfg.determinize_spreads and cfg.belief_tracking) else None
+        # so neither the CTS reveal tracker nor the spread belief tracker ever misses a turn transition!
+        root_flat = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
+        me_cts: SingleEnvCTSTracker | None = None
+        opp_cts: SingleEnvCTSTracker | None = None
+        root_struct: StructuredObs | None = None
+        if cfg.cts:
+            me_cts = self._get_cts_tracker(env, side)
+            root_struct = me_cts.observe(env, side, root_flat)
+            # Also track what WE ourselves have publicly revealed to the opponent (100% public!)
+            opp_cts = self._get_cts_tracker(env, opp_side)
+            opp_cts.observe(env, opp_side)
+        tracker = (
+            self._observe_belief(env, side, cts_tracker=me_cts)
+            if (cfg.determinize_spreads and cfg.belief_tracking)
+            else None
+        )
 
         choices = env.legal_choices(side) if choices is None else choices
         n_choices = len(choices)
@@ -1061,12 +1281,14 @@ class MatrixSearcher:
                 elapsed_ms=0.0, leaves=0, nash_probs=np.array([1.0]), raw_value=0.0,
             )
 
-        opp_side = 1 - side
         req_me = env.request_state(side)
 
-        # 1. Root neural policy proposal for `side`
+        # 1. Root neural policy proposal for `side` (strictly CTS-masked when `cfg.cts=True`)
         need_aux = cfg.opp_source in ("aux", "blend")
-        my_probs_all, root_val, aux_opp_logits = self._single_policy(env, side, need_aux=need_aux)
+        my_probs_all, root_val, aux_opp_logits, cts_logits = self._single_policy(
+            env, side, need_aux=need_aux, pre_obs_flat=root_flat, pre_struct=root_struct,
+            want_cts_aux=cfg.cts,
+        )
 
         if req_me == "teampreview" and not cfg.search_preview:
             idx = int(np.argmax(my_probs_all)) if cfg.greedy else int(
@@ -1088,8 +1310,8 @@ class MatrixSearcher:
         my_prior = my_probs_all[my_cands].astype(np.float64)
         my_prior /= max(float(my_prior.sum()), 1e-12)
 
-        opp_choices = env.legal_choices(opp_side)
-        opp_waiting = len(opp_choices) == 0
+        # Under CTS never peek at `len(env.legal_choices(opp_side))` — use public request_state only!
+        opp_waiting = (env.request_state(opp_side) == "")
 
         # Check public alive counts for selective endgame depth-2 deepening
         do_depth2 = False
@@ -1101,9 +1323,21 @@ class MatrixSearcher:
             ):
                 do_depth2 = True
 
-        # 2. Build W honest OTS determinized world clones (O(W) ~ 1 ms/world)
+        # Map foe teamIndex -> observation row 0..5 for neural CTS world sampling
+        row_by_ti: dict[int, int] | None = None
+        if cfg.cts and root_struct is not None:
+            row_by_ti = {}
+            for j in range(TEAM_SIZE):
+                if root_struct.mon_feats[6 + j, MON_KNOWN_COL] > 0.5:
+                    ti = int(np.clip(root_flat[FOE_BASE + FOE_STRIDE * j], 0, TEAM_SIZE - 1))
+                    row_by_ti[ti] = j
+
+        # 2. Build W honest determinized world clones (OTS or CTS)
         req_worlds = max(1, min(cfg.worlds, cfg.seeds))
-        world_envs = self._build_world_envs(env, opp_side, req_worlds, side=side, tracker=tracker)
+        world_envs = self._build_world_envs(
+            env, opp_side, req_worlds, side=side, tracker=tracker,
+            cts_tracker=me_cts, cts_logits=cts_logits, row_by_ti=row_by_ti,
+        )
         n_worlds = len(world_envs)
         seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))
 
@@ -1121,18 +1355,27 @@ class MatrixSearcher:
             opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
             k_opp = 1
         else:
-            opp_k_cfg = cfg.opp_top_k if cfg.opp_top_k > 0 else cfg.top_k
-            est_k_opp = min(opp_k_cfg, len(opp_choices))
-            want_screen = bool(cfg.opp_screen_k > est_k_opp and req_me != "teampreview")
-            prop_k = min(cfg.opp_screen_k, len(opp_choices)) if want_screen else est_k_opp
-            opp_cands, opp_priors = self._propose_opp_for_worlds(
-                world_envs, opp_side, aux_opp_logits, prop_k
-            )
-            if want_screen and opp_cands.shape[1] > est_k_opp:
-                opp_cands, opp_priors, scr_leaves = self._screen_opp_candidates(
-                    world_envs, side, my_cands, my_prior, opp_cands, opp_priors, est_k_opp, pikl_term
+            # Derive legal opponent action count strictly from determinized worlds (zero CTS leakage!)
+            world_min_opp = min(len(w.legal_choices(opp_side)) for w in world_envs)
+            if world_min_opp <= 0:
+                opp_waiting = True
+                opp_cands = np.full((n_worlds, 1), -1, dtype=np.int32)
+                opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
+                k_opp = 1
+            else:
+                opp_k_cfg = cfg.opp_top_k if cfg.opp_top_k > 0 else cfg.top_k
+                est_k_opp = min(opp_k_cfg, world_min_opp)
+                want_screen = bool(cfg.opp_screen_k > est_k_opp and req_me != "teampreview")
+                prop_k = min(cfg.opp_screen_k, world_min_opp) if want_screen else est_k_opp
+                opp_cands, opp_priors = self._propose_opp_for_worlds(
+                    world_envs, opp_side, aux_opp_logits, prop_k, opp_cts=opp_cts,
                 )
-            k_opp = opp_cands.shape[1]
+                if want_screen and opp_cands.shape[1] > est_k_opp:
+                    opp_cands, opp_priors, scr_leaves = self._screen_opp_candidates(
+                        world_envs, side, my_cands, my_prior, opp_cands, opp_priors, est_k_opp,
+                        pikl_term, me_cts=me_cts, opp_cts=opp_cts,
+                    )
+                k_opp = opp_cands.shape[1]
 
         # 4. Evaluate each world's K_me × K_opp payoff matrix in parallel on one persistent VecEnv
         per_world = k_me * k_opp * seeds_per_world
@@ -1144,7 +1387,7 @@ class MatrixSearcher:
         for w, w_env in enumerate(world_envs):
             M_w, ts_w, tc_w, se_w = self._rollout_world(
                 pool, w_env, side, my_cands, opp_cands[w], opp_waiting, seeds_per_world,
-                capture_cells=do_depth2,
+                capture_cells=do_depth2, me_cts=me_cts, opp_cts=opp_cts,
             )
             M[w] = M_w
             term_sums.append(ts_w)
@@ -1182,7 +1425,7 @@ class MatrixSearcher:
                         ch_env = se_w[ii][jj]
                         if ch_env is None:
                             continue
-                        v_cont, d2_l = self._eval_ply2_node(ch_env, side)
+                        v_cont, d2_l = self._eval_ply2_node(ch_env, side, me_cts=me_cts, opp_cts=opp_cts)
                         total_leaves += d2_l
                         M[w, ii, jj] = (float(ts_w[ii, jj]) + (seeds_per_world - tc) * v_cont) / seeds_per_world
 
@@ -1230,6 +1473,7 @@ def eval_search_match(
     team_pool: ppk_py.TeamPool | None = None,
     max_decisions: int = 400,
     paired: bool = True,
+    opp_cts: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Play `battles` battles between `searcher` and `opponent` (a `PolicyPlayer` or a built-in
@@ -1378,6 +1622,7 @@ def eval_search_match(
             env = ppk_py.Env(random_seed(rng), t1, t2)
             my_side = b % 2
             opp_side = 1 - my_side
+            opp_tracker = SingleEnvCTSTracker() if (opp_cts and opponent.needs_structured) else None
             step = 0
             panicked = False
             while not env.done and step < max_decisions:
@@ -1395,7 +1640,14 @@ def eval_search_match(
                 if opp_choices:
                     o_flat = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
                     o_comps = encode_env_actions(env, opp_side, o_flat)
-                    o_in = observe_env_structured(env, opp_side, o_flat) if opponent.needs_structured else o_flat
+                    if opponent.needs_structured:
+                        o_in = (
+                            opp_tracker.observe(env, opp_side, o_flat)
+                            if opp_tracker is not None
+                            else observe_env_structured(env, opp_side, o_flat)
+                        )
+                    else:
+                        o_in = o_flat
                     oidx, _, _ = opponent.act_single(o_in, o_comps)
                     c_opp = opp_choices[oidx]
                 try:
@@ -1404,6 +1656,7 @@ def eval_search_match(
                     panicked = True
                     break
                 step += 1
+            searcher.clear_battle(env)
 
             if panicked:
                 panics += 1

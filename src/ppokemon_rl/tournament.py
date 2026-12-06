@@ -214,6 +214,7 @@ class TournamentLedger:
         elapsed_s: float | None = None,
         force_names: set[str] | None = None,
         paired: bool = True,
+        cts: bool = False,
         verbose: bool = False,
     ) -> dict[str, Any]:
         """Play every unordered pair that has fewer than `battles_per_pair` games (and re-play any
@@ -255,6 +256,7 @@ class TournamentLedger:
                     a_play, b_play, need, match_rng,
                     envs=envs, max_decisions=max_decisions,
                     team_pool=team_pool, threads=threads, paired=paired,
+                    cts=cts,
                 )
                 if swapped:
                     self.record(pa.name, pb.name, r["losses"], r["wins"], r["draws"], r["panics"])
@@ -456,6 +458,8 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--greedy", action="store_true")
     ap.add_argument("--loops", type=int, default=0, help="Override loops for transformer checkpoints (0=default)")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=False,
+                    help="Run all round-robin matches under Closed Team Sheet masking")
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--out", type=Path, default=None, help="Output tournament.json path (defaults to <run-dir>/tournament.json)")
     ap.add_argument("--seed", type=int, default=1)
@@ -500,7 +504,7 @@ def main() -> None:
     summary = ledger.run_missing(
         participants, args.battles, rng,
         envs=args.envs, team_pool=team_pool, threads=args.threads or None,
-        paired=args.paired, verbose=True,
+        paired=args.paired, cts=args.cts, verbose=True,
     )
     data = ledger.to_dict()
     print(f"\nPlayed {summary['pairs_played']} pairs ({summary['battles_played']} battles) in {summary['seconds']:.1f}s\n")

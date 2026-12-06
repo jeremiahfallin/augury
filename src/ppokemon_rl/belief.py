@@ -1031,6 +1031,7 @@ class SpreadBeliefTracker:
         self._battle_sig: tuple[Any, ...] | None = None
         self._beliefs: dict[int, MonBelief] = {}  # opp teamIndex (0..5) -> MonBelief
         self._prev: _TurnSnapshot | None = None
+        self._cts_mode: bool = False
         # Scratch buffers for `observe_structured_into` (avoid per-turn allocations)
         self._f_buf = np.zeros(FIELD_DIM, dtype=np.float32)
         self._mi_buf = np.zeros((MON_ROWS, MON_IDS), dtype=np.int32)
@@ -1168,9 +1169,35 @@ class SpreadBeliefTracker:
             canon_history=canon_h,
         )
 
-    def observe(self, env: ppk_py.Env, side: int) -> None:
-        """Observe public state of `env` from `side`'s perspective and apply Bayesian updates."""
+    def observe(self, env: ppk_py.Env, side: int, *, cts_tracker=None) -> None:
+        """Observe public state of `env` from `side`'s perspective and apply Bayesian updates.
+
+        When `cts_tracker` is supplied (Closed Team Sheets), all unrevealed opponent items,
+        abilities, and moves are strictly stripped from `obs` before prior or turn updates run,
+        guaranteeing zero hidden-information leakage.
+        """
         obs = env.observation(side)
+        self._cts_mode = cts_tracker is not None
+        if cts_tracker is not None:
+            from .cts import cts_dex_maps
+
+            dex = cts_dex_maps()
+            sanitized_foes = []
+            for idx, fm in enumerate(obs["foe"]["pokemon"]):
+                fm_c = dict(fm)
+                if fm_c.get("known"):
+                    ti = int(fm_c.get("teamIndex", idx))
+                    ri, ra, rm_ids = cts_tracker.revealed_for_team_index(ti)
+                    fm_c["item"] = dex.id_to_item.get(ri, "") if ri > 0 else ""
+                    ab_str = dex.id_to_ability.get(ra, "") if ra > 0 else ""
+                    fm_c["ability"] = ab_str
+                    fm_c["currentAbility"] = ab_str
+                    fm_c["moves"] = [dex.id_to_move[m] for m in rm_ids if m in dex.id_to_move]
+                sanitized_foes.append(fm_c)
+            obs = dict(obs)
+            foe_d = dict(obs["foe"])
+            foe_d["pokemon"] = sanitized_foes
+            obs["foe"] = foe_d
         sig = self._signature(env, side)
         turn = int(obs.get("turn", 0))
         req = str(obs.get("requestState") or "")
@@ -1506,6 +1533,13 @@ class SpreadBeliefTracker:
                 continue
             if not def_curr["active"] or def_curr["fainted"]:
                 continue
+
+            # Under CTS, skip damage-range filtering when the opposing mon's item is still hidden
+            # (an unrevealed Choice Band/Specs, Life Orb, Assault Vest, or Leftovers could skew it).
+            if self._cts_mode:
+                foe_m = atk_prev if atk_side == 1 else def_prev
+                if not foe_m.get("item") and not foe_m.get("itemGone"):
+                    continue
 
             # Skip residual-HP items (Leftovers/Black Sludge heal every turn); Sitrus Berry & Focus Sash
             # only alter HP when consumed, which is already guarded by `items_consumed` and `itemGone`!

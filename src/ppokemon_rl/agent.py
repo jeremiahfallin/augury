@@ -43,6 +43,7 @@ class AgentConfig:
     max_loops: int = 8  # step embedding capacity for test-time loop scaling
     ffn_mult: float = 2.667
     world_stats: bool = False  # zero-init foe world-stat residual adapter for V_world critics
+    cts: bool = False  # Closed Team Sheet (CTS) mode: opponent items/abilities/moves masked until revealed
 
 
 def _mlp(*dims: int) -> nn.Sequential:
@@ -171,12 +172,15 @@ def make_agent(config: AgentConfig | None = None) -> nn.Module:
     """Instantiate either the flat-obs MLP `Agent` or `LoopedEntityTransformer` from `config.arch`."""
     cfg = config or AgentConfig()
     if cfg.arch == "mlp":
-        return Agent(cfg)
-    if cfg.arch == "transformer":
+        agent: nn.Module = Agent(cfg)
+    elif cfg.arch == "transformer":
         from .transformer import LoopedEntityTransformer
 
-        return LoopedEntityTransformer(cfg)
-    raise ValueError(f"unknown arch {cfg.arch!r}; expected 'mlp' or 'transformer'")
+        agent = LoopedEntityTransformer(cfg)
+    else:
+        raise ValueError(f"unknown arch {cfg.arch!r}; expected 'mlp' or 'transformer'")
+    agent.cts = bool(cfg.cts)
+    return agent
 
 
 def save_agent(path: Path, agent: nn.Module, **extra) -> None:
@@ -193,8 +197,10 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg.setdefault("pair_dim", 0)  # pre-Direction-4 checkpoints had no pairwise head
     cfg.setdefault("arch", "mlp")  # pre-R17 checkpoints were flat-obs MLPs
     cfg.setdefault("world_stats", False)  # pre-V_world checkpoints have no foe stat adapter
+    cfg.setdefault("cts", False)  # pre-CTS checkpoints were trained under Open Team Sheets
     agent = make_agent(AgentConfig(**cfg)).to(device)
     agent.load_state_dict(ckpt.pop("model"))
     agent.world_stats = bool(cfg["world_stats"] or ckpt.get("world_stats", False))
+    agent.cts = bool(cfg["cts"])
     agent.eval()
     return agent, ckpt

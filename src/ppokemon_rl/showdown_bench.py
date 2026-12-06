@@ -39,6 +39,7 @@ from poke_env.teambuilder import Teambuilder
 from .actions import encode_env_actions
 from .agent import load_agent
 from .arena import PolicyPlayer
+from .cts import SingleEnvCTSTracker
 from .engine import engine_commit, random_seed
 from .features import check_engine
 from .search import MatrixSearcher, SearchConfig
@@ -181,12 +182,17 @@ class MirrorPlayer(TolerantParsing, Player):
 
     DEFAULT_CHOICE_CHANCE = 0.0  # never let poke-env send "default" in our name
 
-    def __init__(self, decide: Decide, out: Path, save_replays: str = "none", **kwargs):
+    def __init__(self, decide: Decide, out: Path, save_replays: str = "none",
+                 cts_ingest: Callable[[ppk_py.Env, int, str], None] | None = None,
+                 cts_cleanup: Callable[[ppk_py.Env], None] | None = None, **kwargs):
         super().__init__(**kwargs)
         self.decide, self.out, self.save_replays = decide, out, save_replays
+        self.cts_ingest = cts_ingest
+        self.cts_cleanup = cts_cleanup
         self.mirrors: dict[str, Mirror] = {}
         self.failures: dict[str, str] = {}
         self.sent: dict[str, str] = {}  # the last choice we sent, per battle
+        self._pending_lines: dict[str, list[str]] = {}
         self.results: list[dict] = []
 
     def fail(self, tag: str, why: str, request: dict | None = None, mirror: Mirror | None = None) -> None:
@@ -216,6 +222,8 @@ class MirrorPlayer(TolerantParsing, Player):
             if msg is None:
                 if len(parts) > 2 and parts[1] == "error" and parts[2].startswith("[Invalid choice]"):
                     self.fail(tag, f"Showdown refused the engine's legal choice: {'|'.join(parts[2:])}")
+                if self.cts_ingest is not None and len(parts) >= 3:
+                    self._pending_lines.setdefault(tag, []).append("|".join(parts))
                 rest.append(parts)
                 continue
             kind, data = msg
@@ -240,6 +248,9 @@ class MirrorPlayer(TolerantParsing, Player):
         side = 0 if battle.player_role == "p1" else 1
         try:
             mirror.check(side, battle.last_request)
+            if self.cts_ingest is not None:
+                for line in self._pending_lines.pop(tag, ()):
+                    self.cts_ingest(mirror.env, side, line)
             choice = self.decide(mirror.env, side, mirror.env.legal_choices(side))
             self.sent[tag] = choice
             return ChoiceOrder(choice)
@@ -287,6 +298,9 @@ class MirrorPlayer(TolerantParsing, Player):
                     "turns": battle.turn, "record": rec,
                 }, indent=1))
         self.sent.pop(tag, None)
+        self._pending_lines.pop(tag, None)
+        if mirror is not None and self.cts_cleanup is not None:
+            self.cts_cleanup(mirror.env)
         self.results.append(result)
         with open(self.out / "battles.jsonl", "a") as f:
             f.write(json.dumps(result) + "\n")
@@ -352,18 +366,24 @@ def policy_decider(
     search_cfg: SearchConfig | None = None,
     seed: int = 1,
     value_checkpoint: str = "",
+    cts: bool | None = None,
 ) -> tuple[Decide, dict]:
     check_engine()
     agent, info = load_agent(checkpoint, device)
+    use_cts = bool(getattr(agent, "cts", False)) if cts is None else bool(cts)
+    info["_cts_active"] = use_cts
     val_agent = load_agent(value_checkpoint, device)[0] if value_checkpoint else None
     if getattr(agent, "needs_structured", False) or getattr(val_agent, "needs_structured", False):
         check_structured_engine()
     if search_cfg is not None:
+        search_cfg.cts = use_cts
         searcher = MatrixSearcher(
             agent, device, search_cfg, rng=random.Random(seed + 777), value_agent=val_agent,
         )
         if searcher.value_world_stats:
             print(f"[search] V_world belief-conditioned leaf critic active ({value_checkpoint})", flush=True)
+        if use_cts:
+            print("[search] Closed Team Sheet (CTS) honest masking & world sampling active", flush=True)
         stats = {"ms": 0.0, "decisions": 0, "leaves": 0}
 
         def decide_search(env: ppk_py.Env, side: int, choices: list[str]) -> str:
@@ -375,14 +395,37 @@ def policy_decider(
             return res.choice
 
         info["_search_stats"] = stats
+        if use_cts:
+            info["_cts_ingest"] = searcher.ingest_showdown_line
+            info["_cts_cleanup"] = searcher.clear_battle
         return decide_search, info
 
     player = PolicyPlayer(agent, device, greedy, amp=True, loops=loops)
+    cts_trackers: dict[int, SingleEnvCTSTracker] = {}
+    if use_cts:
+        print("[policy] Closed Team Sheet (CTS) strict masking active", flush=True)
+
+        def _cts_ingest(env: ppk_py.Env, side: int, line: str) -> None:
+            tr = cts_trackers.setdefault(id(env), SingleEnvCTSTracker())
+            tr.ingest_showdown_line(line, "p2" if side == 0 else "p1")
+
+        def _cts_cleanup(env: ppk_py.Env) -> None:
+            cts_trackers.pop(id(env), None)
+
+        info["_cts_ingest"] = _cts_ingest
+        info["_cts_cleanup"] = _cts_cleanup
 
     def decide(env: ppk_py.Env, side: int, choices: list[str]) -> str:
         obs = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
         comps = encode_env_actions(env, side, obs)
-        model_obs = observe_env_structured(env, side, obs) if player.needs_structured else obs
+        if player.needs_structured:
+            if use_cts:
+                tr = cts_trackers.setdefault(id(env), SingleEnvCTSTracker())
+                model_obs = tr.observe(env, side, obs)
+            else:
+                model_obs = observe_env_structured(env, side, obs)
+        else:
+            model_obs = obs
         idx, _, _ = player.act_single(model_obs, comps)
         return choices[idx]
 
@@ -435,7 +478,9 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
                rng: random.Random, log_level: int, stall_seconds: float = 180,
                team_pool: ppk_py.TeamPool | None = None, username: str = "",
                battle_format: str = FORMAT, save_replays: str = "none",
-               paired: bool = True, teams_spec: str = "random", seed: int = 1) -> tuple[MirrorPlayer, Player]:
+               paired: bool = True, teams_spec: str = "random", seed: int = 1,
+               cts_ingest: Callable[[ppk_py.Env, int, str], None] | None = None,
+               cts_cleanup: Callable[[ppk_py.Env], None] | None = None) -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
@@ -448,6 +493,7 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
         ours_tb = PoolTeams(random.Random(rng.random()), team_pool)
         them_tb = PoolTeams(random.Random(rng.random()), team_pool)
     ours = MirrorPlayer(decide, out, save_replays=save_replays,
+                        cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
                         account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=ours_tb, **common)
     them = without_default(OPPONENTS[opponent])(
@@ -463,7 +509,9 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
                         rng: random.Random, log_level: int, stall_seconds: float = 300,
                         team_pool: ppk_py.TeamPool | None = None, username: str = "",
                         battle_format: str = FORMAT, save_replays: str = "none",
-                        paired: bool = True, teams_spec: str = "random", seed: int = 1) -> MirrorPlayer:
+                        paired: bool = True, teams_spec: str = "random", seed: int = 1,
+                        cts_ingest: Callable[[ppk_py.Env, int, str], None] | None = None,
+                        cts_cleanup: Callable[[ppk_py.Env], None] | None = None) -> MirrorPlayer:
     """Challenge an external Showdown bot (e.g. foul-play-doubles) already logged in on `server`."""
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
@@ -476,6 +524,7 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
     else:
         ours_tb = PoolTeams(random.Random(rng.random()), team_pool)
     ours = MirrorPlayer(decide, out, save_replays=save_replays,
+                        cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
                         account_configuration=AccountConfiguration(username or f"ppkagent{tag}", None),
                         team=ours_tb, **common)
     # `poke-env` runs `ps_client` on its dedicated background `POKE_LOOP`; bridge safely across loops.
@@ -515,6 +564,9 @@ def main() -> None:
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = default)")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="Closed Team Sheet mode (default: auto-enable if checkpoint was trained with --cts)")
+    ap.add_argument("--search-cts-temp", type=float, default=1.0, help="temperature for neural CTS world sampling")
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
     ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions for `side` in matrix search")
     ap.add_argument("--search-opp-k", type=int, default=0, help="top-K opponent replies (0 = same as --search-k)")
@@ -584,6 +636,8 @@ def main() -> None:
             greedy=args.greedy,
             threads=args.search_threads,
             loops=args.loops or None,
+            cts=bool(args.cts) if args.cts is not None else False,
+            cts_belief_temp=args.search_cts_temp,
         )
 
     if args.checkpoint == "random":
@@ -591,13 +645,13 @@ def main() -> None:
     else:
         decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None,
                                       search_cfg=search_cfg, seed=args.seed,
-                                      value_checkpoint=args.search_value_ckpt)
+                                      value_checkpoint=args.search_value_ckpt, cts=args.cts)
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
     config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "paired": args.paired,
-              "battles": args.battles, "greedy": args.greedy, "search": args.search, "seed": args.seed,
-              "server": args.server, "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
+              "battles": args.battles, "greedy": args.greedy, "search": args.search, "cts": bool(info.get("_cts_active", False)),
+              "seed": args.seed, "server": args.server, "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
     if search_cfg is not None:
         config["search_cfg"] = {
             "top_k": search_cfg.top_k, "opp_top_k": search_cfg.opp_top_k,
@@ -621,19 +675,23 @@ def main() -> None:
     team_pool, _ = build_team_pool(args.teams, rng)
     t0 = time.time()
     log_level = logging.INFO if args.verbose else logging.WARNING
+    cts_ingest = info.get("_cts_ingest")
+    cts_cleanup = info.get("_cts_cleanup")
     if args.challenge:
         player = asyncio.run(play_external(decide, args.challenge, args.battles, args.server, concurrent, out,
                                            rng, log_level, stall_seconds=args.stall_seconds,
                                            team_pool=team_pool, username=args.username,
                                            battle_format=args.format, save_replays=args.save_replays,
-                                           paired=args.paired, teams_spec=args.teams, seed=args.seed))
+                                           paired=args.paired, teams_spec=args.teams, seed=args.seed,
+                                           cts_ingest=cts_ingest, cts_cleanup=cts_cleanup))
         opponent = None
     else:
         player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
                                             rng, log_level, stall_seconds=args.stall_seconds,
                                             team_pool=team_pool, username=args.username,
                                             battle_format=args.format, save_replays=args.save_replays,
-                                            paired=args.paired, teams_spec=args.teams, seed=args.seed))
+                                            paired=args.paired, teams_spec=args.teams, seed=args.seed,
+                                            cts_ingest=cts_ingest, cts_cleanup=cts_cleanup))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:

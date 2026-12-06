@@ -42,29 +42,38 @@ def play_match(
     fast_rng: bool = True,
     samples: SampleWriter | None = None,
     paired: bool = True,
+    cts: bool = False,
+    opp_cts: bool | None = None,
 ) -> dict:
     """`a` against `b` (a `Player` or a built-in Rust policy name: `random`, `max_base_power`,
     `simple_heuristics`) over `battles` battles; returns `a`'s results.
 
     When `paired=True` (default), each team matchup `(T1, T2)` is played twice with bots and
     `p1`/`p2` seats swapped so unbalanced team matchups cancel out.
+    When `cts=True`, `a` plays under strict Closed Team Sheet masking (`opp_cts` defaults to
+    `cts`; set `opp_cts=False` to benchmark CTS `a` against full-OTS `b`).
     """
     if battles <= 0:
         return summarize_match(0, 0, 0, 0, paired=paired)
     builtin = normalize_builtin_opponent(b) if isinstance(b, str) else None
+    b_cts = cts if opp_cts is None else bool(opp_cts)
     n = min(envs, max(1, (battles + 1) // 2) if (paired and builtin is not None) else battles)
     if builtin is not None:
         arena = Arena(
             n, None, rng, max_decisions, total=battles, samples=samples,
             team_pool=team_pool, builtin_opponent=builtin, learner=a,
             threads=threads, fast_rng=fast_rng, paired_matchups=paired,
+            cts=cts,
         )
     else:
         assert not isinstance(b, str), f"unknown opponent {b!r}"
+        cts_all = bool(cts and b_cts)
+        cts_players = None if cts_all else (({a} if cts else set()) | ({b} if b_cts else set()))
         arena = Arena(
             n, lambda k: (a, b) if k % 2 == 0 else (b, a), rng, max_decisions,
             total=battles, samples=samples, team_pool=team_pool,
             threads=threads, fast_rng=fast_rng, paired_matchups=paired,
+            cts=cts_all, cts_players=cts_players or None,
         )
     wins = losses = draws = panics = 0
     pair_scores: dict[int, list[float]] = {}
@@ -113,6 +122,11 @@ def main() -> None:
                     help="swap teams and seats across paired battles so both sides play each matchup")
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = checkpoint default)")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="Closed Team Sheet mode (default: auto-enable if checkpoint was trained with --cts)")
+    ap.add_argument("--opp-cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="whether a checkpoint opponent also plays under CTS (default: same as --cts)")
+    ap.add_argument("--search-cts-temp", type=float, default=1.0, help="temperature for neural CTS world sampling")
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True, help="BF16 mixed precision on CUDA")
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
     ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions for `side` in matrix search")
@@ -147,7 +161,10 @@ def main() -> None:
     torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
 
     agent, info = load_agent(args.checkpoint, args.device)
-    print(f"Engine now {engine_commit()}; {args.checkpoint} was trained on {info.get('engine_commit')}")
+    use_cts = bool(getattr(agent, "cts", False)) if args.cts is None else bool(args.cts)
+    use_opp_cts = use_cts if args.opp_cts is None else bool(args.opp_cts)
+    cts_note = f" | mode={'CTS' if use_cts else 'OTS'} vs {'CTS' if use_opp_cts else 'OTS'}" if (use_cts or use_opp_cts) else ""
+    print(f"Engine now {engine_commit()}; {args.checkpoint} was trained on {info.get('engine_commit')}{cts_note}")
     team_pool, _ = build_team_pool(args.teams, rng)
 
     if args.opponent == "all":
@@ -187,6 +204,8 @@ def main() -> None:
             threads=args.threads or 8,
             loops=args.loops or None,
             amp=args.amp,
+            cts=use_cts,
+            cts_belief_temp=args.search_cts_temp,
         )
         val_agent = load_agent(args.search_value_ckpt, args.device)[0] if args.search_value_ckpt else None
         searcher = MatrixSearcher(
@@ -199,9 +218,10 @@ def main() -> None:
             match_rng = random.Random(f"{args.seed}-{label}")
             r = eval_search_match(
                 searcher, opp, args.battles, match_rng,
-                team_pool=team_pool, paired=args.paired, verbose=True,
+                team_pool=team_pool, paired=args.paired, opp_cts=use_opp_cts, verbose=True,
             )
-            print(_format_result(f"{args.checkpoint}[search] vs {label} ({args.teams})", r, time.perf_counter() - t0)
+            tag = "search+CTS" if use_cts else "search"
+            print(_format_result(f"{args.checkpoint}[{tag}] vs {label} ({args.teams})", r, time.perf_counter() - t0)
                   + f"  [{r['avg_ms_per_decision']:.1f} ms/dec, {r['avg_leaves_per_decision']:.0f} leaves]")
         return
 
@@ -210,8 +230,10 @@ def main() -> None:
         t0 = time.perf_counter()
         match_rng = random.Random(f"{args.seed}-{label}")
         r = play_match(player, opp, args.battles, match_rng, envs=args.envs,
-                       team_pool=team_pool, threads=args.threads, paired=args.paired)
-        print(_format_result(f"{args.checkpoint} vs {label} ({args.teams})", r, time.perf_counter() - t0))
+                       team_pool=team_pool, threads=args.threads, paired=args.paired,
+                       cts=use_cts, opp_cts=use_opp_cts)
+        tag = "[CTS]" if use_cts else ""
+        print(_format_result(f"{args.checkpoint}{tag} vs {label} ({args.teams})", r, time.perf_counter() - t0))
 
 
 if __name__ == "__main__":

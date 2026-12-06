@@ -1,0 +1,912 @@
+"""Closed Team Sheet (CTS) reveal tracking, observation masking, and honest world sampling.
+
+Under Closed Team Sheets (Showdown Bo1 / ladder / OM-style CTS):
+- At Team Preview, each player sees all 6 opposing **species** (plus Pokédex types, base stats,
+  level, and gender), while every opponent **item**, **ability**, and **move** is hidden (`0`).
+- During battle, opponent items, abilities, and moves are revealed **strictly progressively** as
+  public battle events occur (moves declared, Mega Evolution revealing Mega Stone + Mega ability,
+  consumed/knocked-off items, switch-in banner abilities, announced ability swaps, and — on live
+  Showdown — protocol lines such as `[from] item: Leftovers` or `|-ability|`).
+
+`VecCTSTracker` (vectorized NumPy for `Arena`/`VecEnv`) and `SingleEnvCTSTracker` (for
+`MatrixSearcher`, `evaluate.py`, and `showdown_bench.py`) enforce zero-leakage CTS masking on
+R17 `StructuredObs` while returning the unmasked ground-truth `(item, ability, moves)` tensors
+as free supervised training targets for the neural CTS set-inference auxiliary heads
+(`foe_item`, `foe_ability`, `foe_moves`).
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
+import numpy as np
+import ppk_py
+
+from .actions import REQUEST_STATE, TEAM_PREVIEW
+from .engine import ENGINE_DIR
+from .features import FOE_BASE, FOE_STRIDE, R07_FOE_BASE, R07_FOE_STRIDE, TEAM_SIZE
+from .structured import (
+    MON_ACTIVE_A_COL,
+    MON_ACTIVE_B_COL,
+    MON_KNOWN_COL,
+    StructuredObs,
+    observe_env_structured,
+)
+from .teams import META_POOL_PATH, load_teams_json
+
+# `mon_feats` column indices from Rust `structured.rs`
+MON_MEGA_COL = 20
+MON_ITEM_GONE_COL = 23
+
+# Public event ring codes (`event_ring.rs`)
+_EV_MOVE = 1
+_EV_MEGA = 4
+_EV_ITEM = 10
+_EV_ABILITY = 11
+
+# Showdown/Champions abilities that publicly print an `|-ability|` banner upon entering the field.
+SWITCH_IN_BANNER_ABILITIES: frozenset[str] = frozenset({
+    "intimidate", "drought", "drizzle", "sandstream", "snowwarning",
+    "electricsurge", "grassysurge", "psychicsurge", "mistysurge",
+    "moldbreaker", "teravolt", "turboblaze", "unnerve", "neutralizinggas",
+    "pressure", "airlock", "cloudnine", "download", "trace", "frisk",
+    "anticipation", "forewarn", "protosynthesis", "quarkdrive",
+    "orichalcumpulse", "hadronengine", "tabletsofruin", "swordofruin",
+    "beadsofruin", "vesselofruin", "embodyaspectteal", "embodyaspecthearthflame",
+    "embodyaspectwellspring", "embodyaspectcornerstone", "hospitality",
+    "supersweetsyrup", "costar", "terashift", "zerotohero", "imposter",
+    "curiousmedicine", "dauntlessshield", "intrepidsword", "pastelveil",
+    "screencleaner", "slowstart", "teraformzero", "comatose", "asoneglastrier",
+    "asonespectrier", "desolateland", "primordialsea", "deltastream",
+    "aurabreak", "darkaura", "fairyaura", "supremeoverlord", "chillingneigh",
+    "grimneigh",
+})
+
+_FALLBACK_COMPETITIVE_ITEMS = (
+    "sitrusberry", "focussash", "lifeorb", "leftovers", "assaultvest",
+    "choicescarf", "choiceband", "choicespecs", "covertcloak", "safetygoggles",
+    "clearamulet", "rockyhelmet", "boosterenergy", "mentalherb", "lightclay",
+)
+
+_FOE_TEAM_IDX_COLS = np.array([FOE_BASE + FOE_STRIDE * j for j in range(TEAM_SIZE)], dtype=np.int64)
+_FOE_LAST_MOVE_COLS = np.array([R07_FOE_BASE + R07_FOE_STRIDE * j + 1 for j in range(TEAM_SIZE)], dtype=np.int64)
+_FOE_CURR_AB_COLS = np.array([R07_FOE_BASE + R07_FOE_STRIDE * j + 2 for j in range(TEAM_SIZE)], dtype=np.int64)
+
+
+def _norm(name: Any) -> str:
+    if not name:
+        return ""
+    return re.sub(r"[^a-z0-9]+", "", str(name).lower())
+
+
+@dataclass(frozen=True)
+class CTSDexMaps:
+    """Bidirectional maps between Showdown canonical names and Rust R17 `mon_ids` (+1) indices."""
+
+    item_to_id: dict[str, int]
+    id_to_item: dict[int, str]
+    ability_to_id: dict[str, int]
+    id_to_ability: dict[int, str]
+    move_to_id: dict[str, int]
+    id_to_move: dict[int, str]
+    species_to_id: dict[str, int]
+    id_to_species: dict[int, str]
+    banner_ability_ids: frozenset[int]
+    mega_stone_ids: frozenset[int]
+    # Competitive meta prior indexed by normalized species name
+    meta_sets_by_species: dict[str, list[dict[str, Any]]]
+    # Species -> legal/observed moves & abilities & items from meta pool + supported.json
+    species_moves: dict[str, list[str]]
+    species_abilities: dict[str, list[str]]
+    species_items: dict[str, list[str]]
+    all_supported_moves: tuple[str, ...]
+    all_supported_items: tuple[str, ...]
+    all_supported_abilities: tuple[str, ...]
+
+
+def _is_mega_stone_name(it: str) -> bool:
+    n = _norm(it)
+    if not n or n in ("eviolite", "lightclay", "whiteherb", "miracleseed"):
+        return False
+    return n.endswith("ite") or n.endswith("itex") or n.endswith("itey") or n.endswith("itez")
+
+
+@lru_cache(maxsize=1)
+def cts_dex_maps() -> CTSDexMaps:
+    """Build and cache exact `name <-> mon_id (+1)` maps and competitive set priors once."""
+    sup_path = ENGINE_DIR / "supported.json"
+    sup = json.loads(sup_path.read_text(encoding="utf-8")) if sup_path.is_file() else {}
+    sup_items: list[str] = list(sup.get("items") or ())
+    sup_abilities: list[str] = list(sup.get("abilities") or ())
+    sup_moves: list[str] = list(sup.get("moves") or ())
+    sup_species: list[str] = list(sup.get("species") or ())
+
+    # Also harvest every species/item/ability/move appearing in teams_meta.json
+    meta_sets_by_species: dict[str, list[dict[str, Any]]] = {}
+    sp_moves: dict[str, set[str]] = {}
+    sp_abilities: dict[str, set[str]] = {}
+    sp_items: dict[str, set[str]] = {}
+    extra_items: set[str] = set()
+    extra_abilities: set[str] = set()
+    extra_moves: set[str] = set()
+    extra_species: set[str] = set()
+
+    if META_POOL_PATH.is_file():
+        meta_teams, _ = load_teams_json(META_POOL_PATH)
+        for team in meta_teams:
+            for mon in team:
+                sp = _norm(mon.get("species"))
+                if not sp:
+                    continue
+                extra_species.add(mon["species"])
+                meta_sets_by_species.setdefault(sp, []).append(mon)
+                it = mon.get("item") or ""
+                ab = mon.get("ability") or ""
+                if it:
+                    extra_items.add(it)
+                    sp_items.setdefault(sp, set()).add(_norm(it))
+                if ab:
+                    extra_abilities.add(ab)
+                    sp_abilities.setdefault(sp, set()).add(_norm(ab))
+                for mv in mon.get("moves") or ():
+                    if mv:
+                        extra_moves.add(mv)
+                        sp_moves.setdefault(sp, set()).add(_norm(mv))
+
+    # 1. Direct dex_lookup for species (including otherFormes / Mega formes!) and moves
+    species_to_id: dict[str, int] = {}
+    id_to_species: dict[int, str] = {}
+    all_sp_names: set[str] = set(sup_species) | extra_species
+    for sp_name in list(all_sp_names):
+        try:
+            sd = ppk_py.species_data(sp_name)
+        except Exception:
+            continue
+        all_sp_names.add(sd["name"])
+        for of in sd.get("otherFormes") or ():
+            all_sp_names.add(of)
+    for sp_name in sorted(all_sp_names):
+        idx = ppk_py.dex_lookup("species", _norm(sp_name))
+        if idx is not None and idx > 0:
+            n = _norm(sp_name)
+            species_to_id[n] = int(idx)
+            id_to_species.setdefault(int(idx), n)
+
+    move_to_id: dict[str, int] = {}
+    id_to_move: dict[int, str] = {}
+    for mv_name in sorted(set(sup_moves) | extra_moves):
+        n = _norm(mv_name)
+        idx = ppk_py.dex_lookup("move", n)
+        if idx is not None and idx > 0:
+            move_to_id[n] = int(idx)
+            id_to_move.setdefault(int(idx), n)
+
+    # 2. Exact item & ability (+1) IDs probed via tiny dummy ppk_py.Env batches (~10ms once)
+    all_items = sorted({_norm(x): x for x in (list(sup_items) + list(extra_items)) if _norm(x)}.values())
+    all_abilities = sorted({_norm(x): x for x in (list(sup_abilities) + list(extra_abilities)) if _norm(x)}.values())
+    item_to_id: dict[str, int] = {}
+    id_to_item: dict[int, str] = {}
+    ability_to_id: dict[str, int] = {}
+    id_to_ability: dict[int, str] = {}
+
+    probe_species = "Dragonite"
+    probe_move = "Protect"
+    n_probes = max(len(all_items), len(all_abilities))
+    field_b = np.zeros(42, dtype=np.float32)
+    ids_b = np.zeros((12, 10), dtype=np.int32)
+    feats_b = np.zeros((12, 237), dtype=np.float32)
+    hist_b = np.zeros((16, 5), dtype=np.int32)
+    dummy_t2 = [{"species": probe_species, "level": 50, "moves": [probe_move]}] * 6
+
+    for start in range(0, n_probes, 6):
+        chunk_it = all_items[start : start + 6]
+        chunk_ab = all_abilities[start : start + 6]
+        team1 = []
+        for j in range(6):
+            it_str = chunk_it[j] if j < len(chunk_it) else ""
+            ab_str = chunk_ab[j] if j < len(chunk_ab) else ""
+            entry: dict[str, Any] = {
+                "species": probe_species,
+                "level": 50,
+                "moves": [probe_move],
+            }
+            if it_str:
+                entry["item"] = it_str
+            if ab_str:
+                entry["ability"] = ab_str
+            team1.append(entry)
+        try:
+            env = ppk_py.Env("1,2,3,4", team1, dummy_t2)
+            env.observe_structured_into(0, field_b, ids_b, feats_b, hist_b)
+            for j in range(len(chunk_it)):
+                iid = int(ids_b[j, 1])
+                if iid > 0:
+                    n = _norm(chunk_it[j])
+                    item_to_id[n] = iid
+                    id_to_item.setdefault(iid, n)
+            for j in range(len(chunk_ab)):
+                aid = int(ids_b[j, 2])
+                if aid > 0:
+                    n = _norm(chunk_ab[j])
+                    ability_to_id[n] = aid
+                    id_to_ability.setdefault(aid, n)
+        except Exception:
+            for j in range(max(len(chunk_it), len(chunk_ab))):
+                single_t1 = [team1[j]] + [{"species": probe_species, "level": 50, "moves": [probe_move]}] * 5
+                try:
+                    env = ppk_py.Env("1,2,3,4", single_t1, dummy_t2)
+                    env.observe_structured_into(0, field_b, ids_b, feats_b, hist_b)
+                except Exception:
+                    continue
+                if j < len(chunk_it) and int(ids_b[0, 1]) > 0:
+                    n = _norm(chunk_it[j])
+                    item_to_id[n] = int(ids_b[0, 1])
+                    id_to_item.setdefault(int(ids_b[0, 1]), n)
+                if j < len(chunk_ab) and int(ids_b[0, 2]) > 0:
+                    n = _norm(chunk_ab[j])
+                    ability_to_id[n] = int(ids_b[0, 2])
+                    id_to_ability.setdefault(int(ids_b[0, 2]), n)
+
+    if not item_to_id or not ability_to_id:
+        raise RuntimeError(
+            f"cts_dex_maps() failed to probe item/ability IDs "
+            f"(items={len(item_to_id)}, abilities={len(ability_to_id)})"
+        )
+
+    banner_ids = frozenset(
+        ability_to_id[n] for n in SWITCH_IN_BANNER_ABILITIES if n in ability_to_id
+    )
+    mega_stone_ids = frozenset(
+        iid for name, iid in item_to_id.items() if _is_mega_stone_name(name)
+    )
+
+    return CTSDexMaps(
+        item_to_id=item_to_id,
+        id_to_item=id_to_item,
+        ability_to_id=ability_to_id,
+        id_to_ability=id_to_ability,
+        move_to_id=move_to_id,
+        id_to_move=id_to_move,
+        species_to_id=species_to_id,
+        id_to_species=id_to_species,
+        banner_ability_ids=banner_ids,
+        mega_stone_ids=mega_stone_ids,
+        meta_sets_by_species=meta_sets_by_species,
+        species_moves={k: sorted(v) for k, v in sp_moves.items()},
+        species_abilities={k: sorted(v) for k, v in sp_abilities.items()},
+        species_items={k: sorted(v) for k, v in sp_items.items()},
+        all_supported_moves=tuple(sorted(move_to_id)),
+        all_supported_items=tuple(sorted(item_to_id)),
+        all_supported_abilities=tuple(sorted(ability_to_id)),
+    )
+
+
+@dataclass
+class CTSTargets:
+    """Unmasked ground-truth opponent sheet IDs (in `foe_entries` row order 0..5) for CTS aux training."""
+
+    foe_item: np.ndarray       # [B, 6] int16 (+1, 0=none)
+    foe_ability: np.ndarray    # [B, 6] int16 (+1, 0=none)
+    foe_moves: np.ndarray      # [B, 6, 4] int16 (+1, 0=none)
+    foe_known: np.ndarray      # [B, 6] bool (known foe rows)
+    unrev_item: np.ndarray     # [B, 6] bool (known & item not yet revealed)
+    unrev_ability: np.ndarray  # [B, 6] bool (known & ability not yet revealed)
+
+    def slice_rows(self, idx: np.ndarray) -> "CTSTargets":
+        return CTSTargets(
+            foe_item=self.foe_item[idx].copy(),
+            foe_ability=self.foe_ability[idx].copy(),
+            foe_moves=self.foe_moves[idx].copy(),
+            foe_known=self.foe_known[idx].copy(),
+            unrev_item=self.unrev_item[idx].copy(),
+            unrev_ability=self.unrev_ability[idx].copy(),
+        )
+
+    def row(self, i: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            self.foe_item[i],
+            self.foe_ability[i],
+            self.foe_moves[i],
+            self.foe_known[i],
+            self.unrev_item[i],
+            self.unrev_ability[i],
+        )
+
+
+class VecCTSTracker:
+    """Vectorized, zero-leakage Closed Team Sheet reveal tracker across `n_envs` concurrent battles.
+
+    Tracks revealed opponent `(item, ability, moves[4])` keyed by `(slot, foe_team_idx)` across the
+    full lifetime of each battle (never losing reveals when the 16-event `history` ring wraps),
+    and masks `StructuredObs.mon_ids[:, 6:12, 1:7]` strictly to publicly revealed fields.
+    """
+
+    def __init__(self, n_envs: int, *, side_mask: np.ndarray | None = None):
+        self.n_envs = int(n_envs)
+        self.n_slots = 2 * self.n_envs
+        # Optional per-slot bool mask allowing mixed CTS-vs-OTS evaluation inside one Arena
+        self.side_mask = (
+            np.ones(self.n_slots, dtype=bool)
+            if side_mask is None
+            else np.asarray(side_mask, dtype=bool).reshape(self.n_slots).copy()
+        )
+        self.rev_item = np.zeros((self.n_slots, TEAM_SIZE), dtype=np.int16)
+        self.rev_ability = np.zeros((self.n_slots, TEAM_SIZE), dtype=np.int16)
+        self.rev_moves = np.zeros((self.n_slots, TEAM_SIZE, 4), dtype=np.int16)
+        self.rev_move_cnt = np.zeros((self.n_slots, TEAM_SIZE), dtype=np.int8)
+        self.last_turn = np.full(self.n_slots, -1, dtype=np.int32)
+        self._banner_ab = cts_dex_maps().banner_ability_ids
+
+    def reset_envs(self, env_indices: np.ndarray | list[int]) -> None:
+        """Reset CTS reveal state for both sides of each finished/reset battle index."""
+        for i in env_indices:
+            s0 = 2 * int(i)
+            s1 = s0 + 1
+            self.rev_item[s0 : s1 + 1] = 0
+            self.rev_ability[s0 : s1 + 1] = 0
+            self.rev_moves[s0 : s1 + 1] = 0
+            self.rev_move_cnt[s0 : s1 + 1] = 0
+            self.last_turn[s0 : s1 + 1] = -1
+
+    def reset_slot(self, slot: int) -> None:
+        self.rev_item[slot] = 0
+        self.rev_ability[slot] = 0
+        self.rev_moves[slot] = 0
+        self.rev_move_cnt[slot] = 0
+        self.last_turn[slot] = -1
+
+    def seed_from_single(
+        self,
+        me_tracker: "SingleEnvCTSTracker",
+        opp_tracker: "SingleEnvCTSTracker | None",
+        side: int,
+        slot_indices: np.ndarray | None = None,
+    ) -> None:
+        """Broadcast root single-battle CTS reveal state across search leaf slots (`0..n_envs-1`)
+        so 1-ply lookahead leaf evaluations stay strictly CTS-masked and in-distribution."""
+        opp_side = 1 - int(side)
+        envs = np.arange(self.n_envs, dtype=np.int64) if slot_indices is None else np.asarray(slot_indices, dtype=np.int64)
+        me_slots = 2 * envs + int(side)
+        self.rev_item[me_slots] = me_tracker._vec.rev_item[0]
+        self.rev_ability[me_slots] = me_tracker._vec.rev_ability[0]
+        self.rev_moves[me_slots] = me_tracker._vec.rev_moves[0]
+        self.rev_move_cnt[me_slots] = me_tracker._vec.rev_move_cnt[0]
+        self.last_turn[me_slots] = me_tracker._vec.last_turn[0]
+        self.side_mask[me_slots] = True
+
+        opp_slots = 2 * envs + opp_side
+        if opp_tracker is not None:
+            self.rev_item[opp_slots] = opp_tracker._vec.rev_item[0]
+            self.rev_ability[opp_slots] = opp_tracker._vec.rev_ability[0]
+            self.rev_moves[opp_slots] = opp_tracker._vec.rev_moves[0]
+            self.rev_move_cnt[opp_slots] = opp_tracker._vec.rev_move_cnt[0]
+            self.last_turn[opp_slots] = opp_tracker._vec.last_turn[0]
+            self.side_mask[opp_slots] = True
+        else:
+            self.side_mask[opp_slots] = False
+
+    def _add_revealed_move(self, slot: int, ti: int, mid: int) -> None:
+        if mid <= 0:
+            return
+        cnt = int(self.rev_move_cnt[slot, ti])
+        row = self.rev_moves[slot, ti]
+        for k in range(cnt):
+            if int(row[k]) == mid:
+                return
+        if cnt < 4:
+            row[cnt] = mid
+            self.rev_move_cnt[slot, ti] = cnt + 1
+
+    def update_and_mask(
+        self,
+        struct: StructuredObs,
+        flat_obs: np.ndarray,
+        slots: np.ndarray | None = None,
+    ) -> tuple[StructuredObs, CTSTargets]:
+        """Update reveal state for `slots` (default all `0..2n-1`) and return `(masked_struct, gt_targets)`.
+
+        Never mutates `struct` in place; `gt_targets` preserves unmasked ground-truth IDs aligned
+        1-to-1 with `struct.mon_ids[slots, 6:12]` for CTS set-inference auxiliary training.
+        """
+        if slots is None:
+            slots_arr = np.arange(self.n_slots, dtype=np.int64)
+            mon_ids = struct.mon_ids
+            mon_feats = struct.mon_feats
+            history = struct.history
+            f_obs = flat_obs
+        else:
+            slots_arr = np.asarray(slots, dtype=np.int64)
+            if len(slots_arr) == len(struct):
+                mon_ids = struct.mon_ids
+                mon_feats = struct.mon_feats
+                history = struct.history
+                f_obs = flat_obs
+            else:
+                mon_ids = struct.mon_ids[slots_arr]
+                mon_feats = struct.mon_feats[slots_arr]
+                history = struct.history[slots_arr]
+                f_obs = flat_obs[slots_arr]
+
+        b = len(slots_arr)
+        gt_item = mon_ids[:, 6:12, 1].astype(np.int16, copy=True)
+        gt_ability = mon_ids[:, 6:12, 2].astype(np.int16, copy=True)
+        gt_moves = mon_ids[:, 6:12, 3:7].astype(np.int16, copy=True)
+        gt_known = mon_feats[:, 6:12, MON_KNOWN_COL] > 0.5
+
+        masked_ids = mon_ids.copy()
+        unrev_item = np.zeros((b, TEAM_SIZE), dtype=bool)
+        unrev_ability = np.zeros((b, TEAM_SIZE), dtype=bool)
+
+        turns = f_obs[:, 0].astype(np.int32)
+        reqs = f_obs[:, REQUEST_STATE].astype(np.int32)
+        foe_tis = np.clip(f_obs[:, _FOE_TEAM_IDX_COLS].astype(np.int32), 0, TEAM_SIZE - 1)
+        last_mvs = f_obs[:, _FOE_LAST_MOVE_COLS].astype(np.int32)
+        curr_abs = f_obs[:, _FOE_CURR_AB_COLS].astype(np.int32)
+        is_mega = mon_feats[:, 6:12, MON_MEGA_COL] > 0.5
+        is_active = (mon_feats[:, 6:12, MON_ACTIVE_A_COL] > 0.5) | (mon_feats[:, 6:12, MON_ACTIVE_B_COL] > 0.5)
+
+        banner_ab = self._banner_ab
+
+        for r_idx in range(b):
+            s = int(slots_arr[r_idx])
+            if not self.side_mask[s]:
+                continue
+            t = int(turns[r_idx])
+            rq = int(reqs[r_idx])
+            # Auto-reset on fresh battle / Team Preview
+            if rq == TEAM_PREVIEW or (t == 0 and self.last_turn[s] > 0) or (t < self.last_turn[s]):
+                self.reset_slot(s)
+            self.last_turn[s] = t
+
+            known_r = gt_known[r_idx]
+            ti_r = foe_tis[r_idx]
+
+            # 1. Scan R17 public event ring for foe moves, items, abilities, and Mega Evolution
+            if rq != TEAM_PREVIEW:
+                hist_r = history[r_idx]
+                for h_i in range(hist_r.shape[0]):
+                    kind = int(hist_r[h_i, 0])
+                    if kind == 0:
+                        continue
+                    if int(hist_r[h_i, 1]) != 1:  # 1 = foe side_rel
+                        continue
+                    actor = int(hist_r[h_i, 2])
+                    if actor < 6 or actor >= 12:
+                        continue
+                    j = actor - 6
+                    if not known_r[j]:
+                        continue
+                    ti = int(ti_r[j])
+                    arg = int(hist_r[h_i, 4])
+                    if kind == _EV_MOVE and arg > 0:
+                        self._add_revealed_move(s, ti, arg)
+                    elif kind == _EV_ITEM and arg > 0:
+                        self.rev_item[s, ti] = arg
+                    elif kind == _EV_ABILITY and arg > 0:
+                        self.rev_ability[s, ti] = arg
+                    elif kind == _EV_MEGA:
+                        if gt_item[r_idx, j] > 0:
+                            self.rev_item[s, ti] = gt_item[r_idx, j]
+                        if gt_ability[r_idx, j] > 0:
+                            self.rev_ability[s, ti] = gt_ability[r_idx, j]
+
+            # 2. Check per-row public R07 / active reveals and apply CTS mask
+            for j in range(TEAM_SIZE):
+                if not known_r[j]:
+                    masked_ids[r_idx, 6 + j, 1:7] = 0
+                    continue
+                ti = int(ti_r[j])
+                if rq != TEAM_PREVIEW:
+                    lm = int(last_mvs[r_idx, j])
+                    if lm > 0:
+                        self._add_revealed_move(s, ti, lm)
+                    ca = int(curr_abs[r_idx, j])
+                    if ca > 0:
+                        self.rev_ability[s, ti] = ca
+                    if is_mega[r_idx, j]:
+                        if gt_item[r_idx, j] > 0:
+                            self.rev_item[s, ti] = gt_item[r_idx, j]
+                        if gt_ability[r_idx, j] > 0:
+                            self.rev_ability[s, ti] = gt_ability[r_idx, j]
+                    if is_active[r_idx, j]:
+                        ab_gt = int(gt_ability[r_idx, j])
+                        if ab_gt in banner_ab:
+                            self.rev_ability[s, ti] = ab_gt
+
+                ri = int(self.rev_item[s, ti])
+                ra = int(self.rev_ability[s, ti])
+                masked_ids[r_idx, 6 + j, 1] = ri
+                masked_ids[r_idx, 6 + j, 2] = ra
+                masked_ids[r_idx, 6 + j, 3:7] = self.rev_moves[s, ti]
+                unrev_item[r_idx, j] = ri == 0
+                unrev_ability[r_idx, j] = ra == 0
+
+        if slots is None or len(slots_arr) == len(struct):
+            masked_struct = StructuredObs(
+                struct.field, masked_ids, struct.mon_feats, struct.history, struct.extra
+            )
+        else:
+            masked_struct = StructuredObs(
+                struct.field[slots_arr],
+                masked_ids,
+                struct.mon_feats[slots_arr],
+                struct.history[slots_arr],
+                struct.extra[slots_arr],
+            )
+        targets = CTSTargets(
+            foe_item=gt_item,
+            foe_ability=gt_ability,
+            foe_moves=gt_moves,
+            foe_known=gt_known,
+            unrev_item=unrev_item,
+            unrev_ability=unrev_ability,
+        )
+        return masked_struct, targets
+
+
+class SingleEnvCTSTracker:
+    """Single-battle CTS tracker for `MatrixSearcher`, `evaluate.py`, and live `showdown_bench.py`."""
+
+    def __init__(self) -> None:
+        self._vec = VecCTSTracker(1)
+        # Species-name -> foe teamIndex map populated at Team Preview for live Showdown log parsing
+        self._species_to_ti: dict[str, int] = {}
+        self._nick_to_ti: dict[str, int] = {}
+        self._active_slot_to_ti: dict[str, int] = {}
+
+    def snapshot(self) -> "SingleEnvCTSTracker":
+        """Cheap independent copy (for 1-ply lookahead leaves so hypothetical reveals don't leak to root)."""
+        dup = SingleEnvCTSTracker()
+        dup._vec.rev_item = self._vec.rev_item.copy()
+        dup._vec.rev_ability = self._vec.rev_ability.copy()
+        dup._vec.rev_moves = self._vec.rev_moves.copy()
+        dup._vec.rev_move_cnt = self._vec.rev_move_cnt.copy()
+        dup._vec.last_turn = self._vec.last_turn.copy()
+        dup._species_to_ti = dict(self._species_to_ti)
+        dup._nick_to_ti = dict(self._nick_to_ti)
+        dup._active_slot_to_ti = dict(self._active_slot_to_ti)
+        return dup
+
+    def observe(
+        self,
+        env: ppk_py.Env,
+        side: int,
+        flat_obs: np.ndarray | None = None,
+    ) -> StructuredObs:
+        """Observe `(env, side)` under strict CTS masking, updating reveal state permanently."""
+        f_obs = (
+            np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
+            if flat_obs is None
+            else flat_obs
+        )
+        s_raw = observe_env_structured(env, side, f_obs)
+        batched = StructuredObs(
+            s_raw.field[None],
+            s_raw.mon_ids[None],
+            s_raw.mon_feats[None],
+            s_raw.history[None],
+            s_raw.extra[None],
+        )
+        masked_b, _ = self._vec.update_and_mask(batched, f_obs[None], np.array([0], dtype=np.int64))
+        # Record species -> teamIndex mapping from public species IDs for Showdown log correlation
+        dex = cts_dex_maps()
+        for j in range(TEAM_SIZE):
+            if s_raw.mon_feats[6 + j, MON_KNOWN_COL] > 0.5:
+                ti = int(np.clip(f_obs[_FOE_TEAM_IDX_COLS[j]], 0, TEAM_SIZE - 1))
+                sp_id = int(s_raw.mon_ids[6 + j, 0])
+                sp_name = dex.id_to_species.get(sp_id)
+                if sp_name:
+                    self._species_to_ti.setdefault(sp_name, ti)
+                if s_raw.mon_feats[6 + j, MON_ACTIVE_A_COL] > 0.5:
+                    self._active_slot_to_ti["a"] = ti
+                if s_raw.mon_feats[6 + j, MON_ACTIVE_B_COL] > 0.5:
+                    self._active_slot_to_ti["b"] = ti
+        return masked_b.row(0)
+
+    def ingest_showdown_line(self, line: str, foe_prefix: str) -> None:
+        """Ingest one public Showdown protocol line (e.g. `|-heal|p2a: ...|[from] item: Leftovers`)
+        so live Showdown CTS battles also capture passive item/ability triggers."""
+        parts = line.split("|")
+        if len(parts) < 3:
+            return
+        dex = cts_dex_maps()
+        tag = parts[1]
+
+        def _resolve_ti(ident: str, details: str = "", *, prefer_details: bool = False) -> int | None:
+            ident_s = ident.strip()
+            if not ident_s.startswith(foe_prefix):
+                return None
+            if prefer_details and details:
+                sp = _norm(details.split(",", 1)[0])
+                if sp in self._species_to_ti:
+                    return self._species_to_ti[sp]
+            if not prefer_details and len(ident_s) >= len(foe_prefix) + 1:
+                slot_ch = ident_s[len(foe_prefix)].lower()
+                if slot_ch in ("a", "b") and slot_ch in self._active_slot_to_ti:
+                    return self._active_slot_to_ti[slot_ch]
+            if ":" in ident_s:
+                nick = _norm(ident_s.split(":", 1)[1])
+                if nick in self._nick_to_ti:
+                    return self._nick_to_ti[nick]
+                if nick in self._species_to_ti:
+                    return self._species_to_ti[nick]
+            if details:
+                sp = _norm(details.split(",", 1)[0])
+                if sp in self._species_to_ti:
+                    return self._species_to_ti[sp]
+            return None
+
+        if tag in ("switch", "drag") and len(parts) >= 4:
+            ti = _resolve_ti(parts[2], parts[3], prefer_details=True)
+            if ti is not None:
+                ident_s = parts[2].strip()
+                if len(ident_s) >= len(foe_prefix) + 1:
+                    slot_ch = ident_s[len(foe_prefix)].lower()
+                    if slot_ch in ("a", "b"):
+                        self._active_slot_to_ti[slot_ch] = ti
+                if ":" in ident_s:
+                    self._nick_to_ti[_norm(ident_s.split(":", 1)[1])] = ti
+        elif tag == "move" and len(parts) >= 4:
+            ti = _resolve_ti(parts[2])
+            if ti is not None:
+                mid = dex.move_to_id.get(_norm(parts[3]))
+                if mid:
+                    self._vec._add_revealed_move(0, ti, mid)
+        elif tag in ("-item", "-enditem") and len(parts) >= 4:
+            ti = _resolve_ti(parts[2])
+            if ti is not None:
+                iid = dex.item_to_id.get(_norm(parts[3]))
+                if iid:
+                    self._vec.rev_item[0, ti] = iid
+        elif tag == "-ability" and len(parts) >= 4:
+            ti = _resolve_ti(parts[2])
+            if ti is not None:
+                aid = dex.ability_to_id.get(_norm(parts[3]))
+                if aid:
+                    self._vec.rev_ability[0, ti] = aid
+
+        # Also check trailing `[from] item: X` / `[from] ability: Y` tags on any battle event
+        for tok in parts[3:]:
+            tok_s = tok.strip()
+            if tok_s.startswith("[from] item:"):
+                iname = _norm(tok_s.split(":", 1)[1])
+                iid = dex.item_to_id.get(iname)
+                # Attribute to `[of] p2a: ...` if present, else `parts[2]`
+                of_tok = next((x.strip()[5:] for x in parts[3:] if x.strip().startswith("[of] ")), parts[2])
+                ti = _resolve_ti(of_tok)
+                if ti is not None and iid:
+                    self._vec.rev_item[0, ti] = iid
+            elif tok_s.startswith("[from] ability:"):
+                aname = _norm(tok_s.split(":", 1)[1])
+                aid = dex.ability_to_id.get(aname)
+                of_tok = next((x.strip()[5:] for x in parts[3:] if x.strip().startswith("[of] ")), parts[2])
+                ti = _resolve_ti(of_tok)
+                if ti is not None and aid:
+                    self._vec.rev_ability[0, ti] = aid
+
+    def revealed_for_team_index(self, ti: int) -> tuple[int, int, list[int]]:
+        """Return `(rev_item_id, rev_ability_id, rev_move_ids)` for foe `teamIndex` `0..5`."""
+        ti = max(0, min(TEAM_SIZE - 1, int(ti)))
+        ri = int(self._vec.rev_item[0, ti])
+        ra = int(self._vec.rev_ability[0, ti])
+        cnt = int(self._vec.rev_move_cnt[0, ti])
+        rm = [int(self._vec.rev_moves[0, ti, k]) for k in range(cnt) if int(self._vec.rev_moves[0, ti, k]) > 0]
+        return ri, ra, rm
+
+
+def _softmax_np(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
+    x = np.asarray(logits, dtype=np.float64) / max(float(temp), 1e-4)
+    x = x - np.max(x)
+    e = np.exp(np.clip(x, -40.0, 0.0))
+    s = float(e.sum())
+    return e / s if s > 1e-12 else np.full_like(e, 1.0 / max(len(e), 1))
+
+
+def _sigmoid_np(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
+    x = np.clip(np.asarray(logits, dtype=np.float64) / max(float(temp), 1e-4), -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def sample_cts_world_sets(
+    public_mons: list[dict[str, Any]],
+    tracker: SingleEnvCTSTracker,
+    rng: random.Random,
+    *,
+    item_logits: np.ndarray | None = None,
+    ability_logits: np.ndarray | None = None,
+    move_logits: np.ndarray | None = None,
+    row_by_ti: dict[int, int] | None = None,
+    temp: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Sample a 100% honest hypothetical opponent team consistent with all public CTS reveals.
+
+    Args:
+        public_mons: list of dicts (length 4..6) containing ONLY public CTS fields per mon:
+            `species`, `level`, `gender`, `teamIndex`, `itemGone`. Never reads hidden items/abilities/moves.
+        tracker: `SingleEnvCTSTracker` holding permanently revealed `(item, ability, moves)`.
+        item_logits / ability_logits / move_logits: optional neural CTS aux head outputs
+            `[6, VOCAB]` aligned with `foe_entries` rows `0..5`.
+        row_by_ti: mapping `foe_team_index -> foe_row (0..5)` in the current observation.
+
+    Returns:
+        List of complete set dicts `(species, item, ability, moves, level, gender)` ready to
+        inject into a determinized search world (before `SpreadBeliefTracker` fills EV spreads).
+    """
+    dex = cts_dex_maps()
+    out: list[dict[str, Any]] = []
+    used_items: set[str] = set()  # respect VGC Item Clause across sampled world!
+
+    # Pre-register already-revealed items so Item Clause never duplicates them on unrevealed mons
+    for pm in public_mons:
+        ti = int(pm.get("teamIndex", 0))
+        ri, _, _ = tracker.revealed_for_team_index(ti)
+        if ri > 0 and not pm.get("itemGone"):
+            iname = dex.id_to_item.get(ri, "")
+            if iname:
+                used_items.add(iname)
+
+    for pm in public_mons:
+        sp_raw = str(pm["species"])
+        sp_norm = _norm(sp_raw)
+        ti = int(pm.get("teamIndex", 0))
+        row = row_by_ti.get(ti) if row_by_ti is not None else None
+        ri, ra, rm_ids = tracker.revealed_for_team_index(ti)
+        meta_cands = dex.meta_sets_by_species.get(sp_norm, [])
+
+        # Check whether this species has any Mega forme (only allow Mega Stones for Mega-capable species)
+        has_mega_forme = False
+        try:
+            sd = ppk_py.species_data(sp_raw)
+            has_mega_forme = any("mega" in _norm(of) for of in (sd.get("otherFormes") or ()))
+        except Exception:
+            pass
+
+        # 1. Sample or fix item (honoring itemGone, revealed item, and Item Clause)
+        if pm.get("itemGone"):
+            item_name = ""
+        elif ri > 0:
+            item_name = dex.id_to_item.get(ri, "")
+        else:
+            item_name = ""
+            if item_logits is not None and row is not None and 0 <= row < item_logits.shape[0]:
+                probs = _softmax_np(item_logits[row], temp=temp)
+                # Filter top neural item candidates to valid IDs respecting Item Clause & Mega eligibility
+                cand_ids: list[int] = []
+                cand_w: list[float] = []
+                for iid in np.argsort(-probs)[:16]:
+                    iid_i = int(iid)
+                    if iid_i == 0:
+                        continue
+                    iname = dex.id_to_item.get(iid_i)
+                    if not iname or iname in used_items:
+                        continue
+                    if iid_i in dex.mega_stone_ids and not has_mega_forme:
+                        continue
+                    cand_ids.append(iid_i)
+                    cand_w.append(float(probs[iid_i]))
+                if cand_ids and sum(cand_w) > 1e-9:
+                    pick = rng.choices(cand_ids, weights=cand_w, k=1)[0]
+                    item_name = dex.id_to_item[pick]
+            if not item_name:
+                # Fallback to meta pool sets for this species, else general competitive items
+                pool_it = [it for it in dex.species_items.get(sp_norm, ()) if it not in used_items]
+                if not pool_it:
+                    pool_it = [it for it in _FALLBACK_COMPETITIVE_ITEMS if it in dex.item_to_id and it not in used_items]
+                if pool_it:
+                    item_name = rng.choice(pool_it)
+            if item_name:
+                used_items.add(item_name)
+
+        # 2. Sample or fix ability (if mon already entered field without printing a switch-in
+        #    banner ability, exclude all banner abilities — 100% honest deduction!)
+        seen_on_field = bool(pm.get("seenOnField", False))
+        if ra > 0:
+            ab_name = dex.id_to_ability.get(ra, "")
+        else:
+            ab_name = ""
+            if ability_logits is not None and row is not None and 0 <= row < ability_logits.shape[0]:
+                probs = _softmax_np(ability_logits[row], temp=temp)
+                meta_abs = set(dex.species_abilities.get(sp_norm, ()))
+                cand_ids = []
+                cand_w = []
+                for aid in np.argsort(-probs)[:12]:
+                    aid_i = int(aid)
+                    if aid_i == 0:
+                        continue
+                    if seen_on_field and aid_i in dex.banner_ability_ids:
+                        continue
+                    aname = dex.id_to_ability.get(aid_i)
+                    if not aname:
+                        continue
+                    # Boost abilities known for this species while still allowing unseen/mutated OM sets
+                    w = float(probs[aid_i]) * (2.5 if (meta_abs and aname in meta_abs) else 1.0)
+                    cand_ids.append(aid_i)
+                    cand_w.append(w)
+                if cand_ids and sum(cand_w) > 1e-9:
+                    pick = rng.choices(cand_ids, weights=cand_w, k=1)[0]
+                    ab_name = dex.id_to_ability[pick]
+            if not ab_name:
+                pool_ab = [
+                    a for a in dex.species_abilities.get(sp_norm, ())
+                    if not (seen_on_field and a in SWITCH_IN_BANNER_ABILITIES)
+                ]
+                if pool_ab:
+                    ab_name = rng.choice(pool_ab)
+                elif dex.all_supported_abilities:
+                    non_banner = [
+                        a for a in dex.all_supported_abilities
+                        if not (seen_on_field and a in SWITCH_IN_BANNER_ABILITIES)
+                    ]
+                    ab_name = rng.choice(non_banner or dex.all_supported_abilities)
+
+        # 3. Sample or fix 4 distinct moves (always keeping every revealed move!)
+        moves: list[str] = []
+        seen_mv: set[str] = set()
+        for mid in rm_ids:
+            mname = dex.id_to_move.get(mid)
+            if mname and mname not in seen_mv:
+                moves.append(mname)
+                seen_mv.add(mname)
+
+        need = max(0, 4 - len(moves))
+        if need > 0:
+            if move_logits is not None and row is not None and 0 <= row < move_logits.shape[0]:
+                mprobs = _sigmoid_np(move_logits[row], temp=temp)
+                meta_mvs = set(dex.species_moves.get(sp_norm, ()))
+                c_names: list[str] = []
+                c_weights: list[float] = []
+                for mid in np.argsort(-mprobs)[:24]:
+                    mid_i = int(mid)
+                    if mid_i == 0:
+                        continue
+                    mname = dex.id_to_move.get(mid_i)
+                    if not mname or mname in seen_mv:
+                        continue
+                    w = float(mprobs[mid_i]) * (2.0 if (meta_mvs and mname in meta_mvs) else 1.0)
+                    if w > 1e-6:
+                        c_names.append(mname)
+                        c_weights.append(w)
+                while need > 0 and c_names:
+                    idx_pick = rng.choices(range(len(c_names)), weights=c_weights, k=1)[0]
+                    m_pick = c_names.pop(idx_pick)
+                    c_weights.pop(idx_pick)
+                    if m_pick not in seen_mv:
+                        moves.append(m_pick)
+                        seen_mv.add(m_pick)
+                        need -= 1
+            if need > 0 and meta_cands:
+                # Pull remaining slots from a coherent meta set for this species
+                src = rng.choice(meta_cands)
+                for m in src.get("moves") or ():
+                    mn = _norm(m)
+                    if mn in dex.move_to_id and mn not in seen_mv and need > 0:
+                        moves.append(mn)
+                        seen_mv.add(mn)
+                        need -= 1
+            if need > 0:
+                pool_mv = [m for m in dex.species_moves.get(sp_norm, ()) if m not in seen_mv]
+                if len(pool_mv) < need:
+                    pool_mv = [m for m in dex.all_supported_moves if m not in seen_mv]
+                if pool_mv:
+                    for m in rng.sample(pool_mv, min(need, len(pool_mv))):
+                        moves.append(m)
+                        seen_mv.add(m)
+
+        set_dict: dict[str, Any] = {
+            "species": sp_raw,
+            "item": item_name,
+            "ability": ab_name,
+            "moves": moves[:4],
+            "level": int(pm.get("level") or 50),
+        }
+        gender = pm.get("gender")
+        if gender in ("M", "F"):
+            set_dict["gender"] = gender
+        out.append(set_dict)
+
+    return out

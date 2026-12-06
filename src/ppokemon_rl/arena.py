@@ -20,6 +20,7 @@ import torch
 from .actions import COMPONENTS, REQUEST_STATE, TEAM_PREVIEW, encode_vec_rows
 from .agent import Agent, choice_logits, pad_flat_choices
 from .auxiliary import FieldNames
+from .cts import CTSTargets, VecCTSTracker
 from .engine import random_seed
 from .features import OBS_LEN
 from .samples import SampleWriter
@@ -137,6 +138,7 @@ class RoundDecisions:
     actions: np.ndarray  # [B] int32 chosen indices
     extra: dict  # "logp", "value" (for PolicyPlayer)
     struct: StructuredObs | None = None  # R17 structured observations when player.needs_structured
+    cts_gt: CTSTargets | None = None  # unmasked CTS ground-truth targets aligned with `struct`
 
 
 @dataclass
@@ -240,6 +242,8 @@ class Arena:
         fast_rng: bool = True,
         spin_us: int = 0,
         paired_matchups: bool = False,
+        cts: bool = False,
+        cts_players: set | None = None,
     ):
         if builtin_opponent is not None and learner is None:
             raise ValueError("Arena with builtin_opponent requires learner=")
@@ -409,6 +413,12 @@ class Arena:
 
         self._struct_bufs: StructuredBuffers | None = None
         self._struct_obs: StructuredObs | None = None
+        self._cts_all = bool(cts)
+        self._cts_players: set = set(cts_players) if cts_players else set()
+        self._cts_tracker: VecCTSTracker | None = (
+            VecCTSTracker(n) if (self._cts_all or self._cts_players) else None
+        )
+        self._cts_targets: CTSTargets | None = None
         if self._any_player_needs_structured():
             self._ensure_structured()
 
@@ -420,11 +430,39 @@ class Arena:
                 return True
         return False
 
-    def _ensure_structured(self) -> StructuredObs:
+    def _sync_cts_side_mask(self) -> None:
+        if self._cts_tracker is None:
+            return
+        mask = self._cts_tracker.side_mask
+        mask.fill(False)
+        for i in range(self.n):
+            if not self.slot_active[i] or self.players[i] is None:
+                continue
+            p0, p1 = self.players[i]
+            if self._cts_all:
+                mask[2 * i] = not isinstance(p0, str)
+                mask[2 * i + 1] = not isinstance(p1, str)
+            else:
+                mask[2 * i] = p0 in self._cts_players
+                mask[2 * i + 1] = p1 in self._cts_players
+
+    def _refresh_structured(self) -> StructuredObs:
         if self._struct_bufs is None:
             self._struct_bufs = StructuredBuffers(self.n)
+        raw = self._struct_bufs.observe(self.venv, self.obs)
+        if self._cts_tracker is not None:
+            self._sync_cts_side_mask()
+            masked, targets = self._cts_tracker.update_and_mask(raw, self.obs)
+            self._struct_obs = masked
+            self._cts_targets = targets
+        else:
+            self._struct_obs = raw
+            self._cts_targets = None
+        return self._struct_obs
+
+    def _ensure_structured(self) -> StructuredObs:
         if self._struct_obs is None:
-            self._struct_obs = self._struct_bufs.observe(self.venv, self.obs)
+            return self._refresh_structured()
         return self._struct_obs
 
     def _assign_players(self, i: int) -> None:
@@ -475,13 +513,15 @@ class Arena:
             if self.builtin_opponent is not None:
                 if getattr(self.learner, "needs_structured", False):
                     s_snap = self._ensure_structured().slice_rows(live_slots)
+                    c_snap = self._cts_targets.slice_rows(live_slots) if self._cts_targets is not None else None
                     idx, extra = self.learner.act_vec(s_snap, flat_comps, self.offsets, live_slots)
                 else:
                     s_snap = None
+                    c_snap = None
                     idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
                 self.actions[live_slots // 2] = idx
                 comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in live_slots]
-                acted[self.learner] = RoundDecisions(live_slots, obs_snap, comps, idx, extra, s_snap)
+                acted[self.learner] = RoundDecisions(live_slots, obs_snap, comps, idx, extra, s_snap, c_snap)
             else:
                 # Group live slots by player (usually just 1 group in self-play, or learner + snapshots in league).
                 groups: dict[Player, list[int]] = {}
@@ -497,13 +537,15 @@ class Arena:
                     if pool is None:
                         if getattr(player, "needs_structured", False):
                             s_slice = self._ensure_structured().slice_rows(sl)
+                            c_slice = self._cts_targets.slice_rows(sl) if self._cts_targets is not None else None
                             idx, extra = player.act_vec(s_slice, flat_comps, self.offsets, sl)
                         else:
                             s_slice = None
+                            c_slice = None
                             idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
                         self.actions[sl] = idx
                         comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in sl]
-                        acted[player] = RoundDecisions(sl, obs_snap[pos_arr], comps, idx, extra, s_slice)
+                        acted[player] = RoundDecisions(sl, obs_snap[pos_arr], comps, idx, extra, s_slice, c_slice)
                     else:
                         pools.setdefault(pool, {})[player] = (pos_arr, sl)
 
@@ -656,6 +698,12 @@ class Arena:
                     self.started += 1
                     need_refresh = True
 
+        if self._cts_tracker is not None:
+            if len(done_slots):
+                self._cts_tracker.reset_envs(done_slots)
+            if len(stalled):
+                self._cts_tracker.reset_envs(stalled)
+
         if need_refresh and self.running:
             self.venv.observe_into(self.obs)
             self.total_rows = self.venv.legal_actions_into(self.rows, self.offsets)
@@ -663,11 +711,13 @@ class Arena:
         if self.running:
             self.field.learn_batch(self.venv, self.obs)
             if self._struct_bufs is not None:
-                self._struct_obs = self._struct_bufs.observe(self.venv, self.obs)
+                self._refresh_structured()
             else:
                 self._struct_obs = None
+                self._cts_targets = None
         else:
             self._struct_obs = None
+            self._cts_targets = None
         return acted, finished
 
     def _battle_seed(self) -> str:

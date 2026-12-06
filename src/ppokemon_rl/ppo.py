@@ -72,8 +72,9 @@ class Config:
     anchor: str = ""  # optional fixed checkpoint path evaluated head-to-head as vs_anchor
     resume: str = ""  # optional checkpoint path to load weights (and optimizer state if present) from
     seed_league: str = ""  # optional prior run dir whose milestones & exploiters pre-populate the League
-    aux: str = "all"  # auxiliary heads: "all", "" (none), or a comma-separated list of auxiliary.HEADS
+    aux: str = "all"  # auxiliary heads: "all", "cts", "all,cts", "", or comma-separated list of auxiliary.ALL_HEADS
     aux_coef: float = 0.1  # the auxiliary losses' weight
+    cts: bool = False  # Closed Team Sheet (CTS) mode: mask opponent items/abilities/moves until revealed
     updates: int = 300
     envs: int = 256  # concurrent VecEnv battles
     rounds: int = 64  # decision rounds per update
@@ -127,6 +128,7 @@ class Rollout:
     def __init__(self) -> None:
         self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
         self.struct: list[StructuredObs] = []
+        self.cts_gt: list[tuple[np.ndarray, ...]] = []
         self.reward, self.done, self.next, self.bootstrap = [], [], [], []
         self.open: dict[tuple[int, int], int] = {}  # (battle, side) → its latest decision
         # For the auxiliary targets (auxiliary.targets): the opponent's encoded choices and pick
@@ -141,11 +143,13 @@ class Rollout:
         return len(self.obs)
 
     def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None,
-            struct: StructuredObs | None = None) -> None:
+            struct: StructuredObs | None = None, cts_gt: tuple[np.ndarray, ...] | None = None) -> None:
         t = len(self.obs)
         self.obs.append(obs)
         if struct is not None:
             self.struct.append(struct)
+        if cts_gt is not None:
+            self.cts_gt.append(cts_gt)
         self.comps.append(comps)
         self.action.append(action)
         self.logp.append(logp)
@@ -212,8 +216,9 @@ def collect(
                 s_int = int(slot)
                 battle, side = s_int >> 1, s_int & 1
                 s_row = rd.struct.row(i) if rd.struct is not None else None
+                c_row = rd.cts_gt.row(i) if rd.cts_gt is not None else None
                 roll.add(battle, side, o, c, int(a), float(logp), float(value),
-                         opp=chosen.get(s_int ^ 1), struct=s_row)
+                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row)
         for f in finished:
             battles += 1
             turns += f.turn if f.reason != "panic" else 0
@@ -363,6 +368,7 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
         learner=learner,
         threads=cfg.threads,
         fast_rng=cfg.fast_rng,
+        cts=cfg.cts,
     )
 
 
@@ -403,6 +409,7 @@ def make_exploiter_arena(
         learner=exploiter.player,
         threads=cfg.threads,
         fast_rng=cfg.fast_rng,
+        cts=cfg.cts,
     )
     if prev_field is not None:
         arena.field = prev_field
@@ -410,19 +417,49 @@ def make_exploiter_arena(
 
 
 def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optimizer, device: str | torch.device) -> dict:
-    """Load model weights (and optimizer state if present) from a checkpoint into `agent` and `opt`."""
+    """Load model weights (and optimizer state if present) from a checkpoint into `agent` and `opt`.
+
+    Allows warm-starting an OTS checkpoint into a CTS model (`cts=True` and/or additional `aux.*`
+    heads) provided all backbone architectural dimensions match; in that case only newly added
+    `aux.*` parameters are left at their fresh initialization and optimizer state is skipped.
+    """
     ckpt = torch.load(path, map_location=device, weights_only=False)
     ckpt_cfg = ckpt.get("agent_config")
+    warm_aux_only = False
     if ckpt_cfg is not None:
         ckpt_cfg = dict(ckpt_cfg)
         ckpt_cfg.setdefault("pair_dim", 0)
         ckpt_cfg.setdefault("arch", "mlp")
+        ckpt_cfg.setdefault("world_stats", False)
+        ckpt_cfg.setdefault("cts", False)
         normalized = dataclasses.asdict(AgentConfig(**ckpt_cfg))
-        if normalized != dataclasses.asdict(agent.config):
+        cur_cfg = dataclasses.asdict(agent.config)
+        if normalized != cur_cfg:
+            norm_core = {k: v for k, v in normalized.items() if k not in ("cts", "aux")}
+            cur_core = {k: v for k, v in cur_cfg.items() if k not in ("cts", "aux")}
+            old_aux = dict(normalized.get("aux") or {})
+            new_aux = dict(cur_cfg.get("aux") or {})
+            aux_compatible = all(new_aux.get(k) == w for k, w in old_aux.items())
+            if norm_core == cur_core and aux_compatible:
+                warm_aux_only = True
+            else:
+                raise SystemExit(
+                    f"--resume checkpoint config {normalized} does not match current agent config "
+                    f"{cur_cfg}"
+                )
+    if warm_aux_only:
+        incompat = agent.load_state_dict(ckpt["model"], strict=False)
+        if incompat.unexpected_keys or any(not k.startswith("aux.") for k in incompat.missing_keys):
             raise SystemExit(
-                f"--resume checkpoint config {normalized} does not match current agent config "
-                f"{dataclasses.asdict(agent.config)}"
+                f"--resume warm-start mismatch: missing={incompat.missing_keys}, "
+                f"unexpected={incompat.unexpected_keys}"
             )
+        return {
+            "update": ckpt.get("update"),
+            "run": ckpt.get("run"),
+            "optimizer": False,
+            "warm_start_missing": list(incompat.missing_keys),
+        }
     agent.load_state_dict(ckpt["model"])
     resumed_opt = False
     if "optimizer" in ckpt:
@@ -446,6 +483,8 @@ def parse_args() -> Config:
         ap.error(f"--opponent must be one of {', '.join(valid_opps)}")
     if cfg.arch not in ("mlp", "transformer"):
         ap.error("--arch must be 'mlp' or 'transformer'")
+    if cfg.cts and cfg.arch != "transformer":
+        ap.error("--cts requires --arch transformer")
     if cfg.loops < 1:
         ap.error("--loops must be >= 1")
     if cfg.eval_loops < 0:
@@ -506,7 +545,7 @@ def main() -> None:
         team_desc += f"meta {cfg.meta_frac:.0%}, "
     team_desc += f"mutate {cfg.mutate_frac:.0%}, pool {cfg.pool_size}, refresh {cfg.refresh_every})"
     log(f"Run {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'}), "
-        f"arch {cfg.arch}, teams {team_desc}, eval_teams {eval_teams_name}, opponent {cfg.opponent}")
+        f"arch {cfg.arch}{'[CTS]' if cfg.cts else ''}, teams {team_desc}, eval_teams {eval_teams_name}, opponent {cfg.opponent}")
     (run_dir / "config.json").write_text(json.dumps({
         "config": dataclasses.asdict(cfg), "engine_commit": commit, "torch": torch.__version__,
         "amp_active": use_amp, "eval_teams_resolved": eval_teams_name,
@@ -526,6 +565,7 @@ def main() -> None:
         prelude_layers=cfg.prelude_layers,
         core_layers=cfg.core_layers,
         loops=cfg.loops,
+        cts=cfg.cts,
     ))
     agent = agent.to(cfg.device)
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
@@ -540,8 +580,9 @@ def main() -> None:
 
     if cfg.resume:
         info = load_resume(cfg.resume, agent, opt, cfg.device)
+        warm_note = f", fresh_aux={len(info['warm_start_missing'])} tensors" if info.get("warm_start_missing") else ""
         log(f"Resumed from {cfg.resume} (run={info['run']}, update={info['update']}, "
-            f"optimizer={'yes' if info['optimizer'] else 'no'})")
+            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note})")
 
     anchor_player = None
     anchor_label = None
@@ -671,7 +712,7 @@ def main() -> None:
             # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
             eval_fast_rng = samples.folder is None
             eval_kw = dict(envs=cfg.envs, max_decisions=cfg.max_decisions, team_pool=eval_pool,
-                           threads=cfg.threads, fast_rng=eval_fast_rng, samples=samples)
+                           threads=cfg.threads, fast_rng=eval_fast_rng, samples=samples, cts=cfg.cts)
             stats["vs_random"] = play_match(player, "random", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_maxbp"] = play_match(player, "max_base_power", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_heuristic"] = play_match(player, "simple_heuristics", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
@@ -734,6 +775,7 @@ def main() -> None:
                 envs=cfg.envs, max_decisions=cfg.max_decisions,
                 team_pool=eval_pool, threads=cfg.threads or None,
                 update=update, elapsed_s=time.perf_counter() - t_start,
+                cts=cfg.cts,
             )
             tourney_ledger.save(run_dir / "tournament.json")
             if cur_name in tr_res["ratings"]:
@@ -750,6 +792,10 @@ def main() -> None:
             line += f"  train {stats['train_win_rate']:.1%}"
         if "aux_opp_acc" in stats:
             line += f"  opp {stats['aux_opp_acc']:.0%}"
+        if "aux_foe_item_acc" in stats:
+            line += (f"  cts[it={stats['aux_foe_item_acc']:.0%} "
+                     f"ab={stats.get('aux_foe_ability_acc', 0.0):.0%} "
+                     f"mv={stats.get('aux_foe_moves_r4', 0.0):.0%}]")
         if league is not None:
             line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
                      f"{stats['league_hardest_win_rate']:.0%})")

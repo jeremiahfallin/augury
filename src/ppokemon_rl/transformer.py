@@ -265,11 +265,13 @@ class LoopedEntityTransformer(nn.Module):
             nn.Linear(d, 1),
         )
 
-        # Auxiliary heads (hp & faint read directly off each of the 12 Pokémon tokens!)
+        # Auxiliary heads (hp & faint read off all 12 Pokémon tokens; CTS foe_* read off 6 foe tokens!)
         self.aux = nn.ModuleDict()
         for name, width in c.aux.items():
             if name in ("hp", "faint"):
                 self.aux[name] = nn.Linear(d, 1)
+            elif name in ("foe_item", "foe_ability", "foe_moves"):
+                self.aux[name] = nn.Linear(d, width)
             else:
                 self.aux[name] = nn.Linear(3 * d, width)
 
@@ -303,6 +305,9 @@ class LoopedEntityTransformer(nn.Module):
         if self.world_stat_proj is not None:
             nn.init.zeros_(self.world_stat_proj[-1].weight)
             nn.init.zeros_(self.world_stat_proj[-1].bias)
+        # Base-rate bias init for multi-label CTS move head (~4/533 ≈ sigmoid(-4.5)) avoids Epoch-0 spike
+        if "foe_moves" in self.aux and self.aux["foe_moves"].bias is not None:
+            nn.init.constant_(self.aux["foe_moves"].bias, -4.5)
 
     def _tokenize(self, obs: StructuredObs | tuple) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(obs, tuple):
@@ -511,6 +516,8 @@ class LoopedEntityTransformer(nn.Module):
         for name, head in self.aux.items():
             if name in ("hp", "faint"):
                 aux_out[name] = head(h_all_live).squeeze(-1)  # [B, 12]
+            elif name in ("foe_item", "foe_ability", "foe_moves"):
+                aux_out[name] = head(h_foe)  # [B, 6, VOCAB]
             else:
                 aux_out[name] = head(h_pool)
         return logits, value, pair, aux_out

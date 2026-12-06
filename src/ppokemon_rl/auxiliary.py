@@ -39,18 +39,34 @@ POKEMON = 2 * TEAM_SIZE
 # Head name → output width. The opponent head scores choices like the policy head (NULL fixed at 0).
 HEADS = {"opp": N_LOGITS - 1, "hp": POKEMON, "faint": POKEMON, "turns": 1,
          "weather": len(WEATHERS) + 1, "terrain": len(TERRAINS) + 1}
+# Optional Closed Team Sheet (CTS) set-inference heads reading off the 6 foe Pokémon tokens:
+CTS_HEADS = {
+    "foe_item": int(ppk_py.ITEM_VOCAB),
+    "foe_ability": int(ppk_py.ABILITY_VOCAB),
+    "foe_moves": int(ppk_py.MOVE_VOCAB),
+}
+ALL_HEADS = {**HEADS, **CTS_HEADS}
 # Each loss's weight within the auxiliary loss, so that each is of order 0.1 to 1 once learning
 # starts: HP changes are fractions, mostly 0, so their squared error is small.
-WEIGHTS = {"opp": 1.0, "hp": 10.0, "faint": 1.0, "turns": 0.5, "weather": 1.0, "terrain": 1.0}
+WEIGHTS = {
+    "opp": 1.0, "hp": 10.0, "faint": 1.0, "turns": 0.5, "weather": 1.0, "terrain": 1.0,
+    "foe_item": 1.0, "foe_ability": 1.0, "foe_moves": 1.0,
+}
 
 
 def parse_heads(spec: str) -> dict[str, int]:
-    """`--aux`: "" (none), "all", or a comma-separated list of HEADS → {name: width}."""
-    names = list(HEADS) if spec == "all" else [s for s in spec.split(",") if s]
-    unknown = [n for n in names if n not in HEADS]
-    if unknown:
-        raise ValueError(f"unknown auxiliary heads {unknown}; the heads are {', '.join(HEADS)}")
-    return {n: HEADS[n] for n in names}
+    """`--aux`: "" (none), "all", "cts", "all,cts", or a comma-separated list of ALL_HEADS → {name: width}."""
+    out: dict[str, int] = {}
+    for tok in (s.strip() for s in spec.split(",") if s.strip()):
+        if tok == "all":
+            out.update(HEADS)
+        elif tok == "cts":
+            out.update(CTS_HEADS)
+        elif tok in ALL_HEADS:
+            out[tok] = ALL_HEADS[tok]
+        else:
+            raise ValueError(f"unknown auxiliary head {tok!r}; choices are all, cts, {', '.join(ALL_HEADS)}")
+    return out
 
 
 class FieldNames:
@@ -140,9 +156,19 @@ class Targets:
     turns: np.ndarray  # [N] log(1 + turns left); NaN when unknown
     weather: np.ndarray  # [N] class at the next decision; -1 when unknown
     terrain: np.ndarray
+    foe_item: np.ndarray | None = None        # [N, 6] int64 (+1, 0=none)
+    foe_ability: np.ndarray | None = None     # [N, 6] int64 (+1, 0=none)
+    foe_moves: np.ndarray | None = None       # [N, 6, 4] int64 (+1, 0=none)
+    foe_known: np.ndarray | None = None       # [N, 6] bool
+    foe_unrev_item: np.ndarray | None = None  # [N, 6] bool
+    foe_unrev_ability: np.ndarray | None = None  # [N, 6] bool
 
     def to(self, device) -> dict[str, torch.Tensor]:
-        return {k: torch.from_numpy(np.ascontiguousarray(v)).to(device) for k, v in vars(self).items()}
+        return {
+            k: torch.from_numpy(np.ascontiguousarray(v)).to(device)
+            for k, v in vars(self).items()
+            if v is not None
+        }
 
 
 def targets(roll, field: FieldNames) -> Targets:
@@ -175,7 +201,23 @@ def targets(roll, field: FieldNames) -> Targets:
     none = np.full((1, COMPONENTS), NULL, dtype=np.int16)  # a placeholder where the choice is unknown
     opp_comps, opp_n = pad_choices([o[0] if o is not None else none for o in roll.opp])
     opp_action = np.array([o[1] if o is not None else -1 for o in roll.opp], dtype=np.int64)
-    return Targets(opp_comps, opp_n, opp_action, hp, faint, mask, turns, weather, terrain)
+
+    cts_list = getattr(roll, "cts_gt", None)
+    if cts_list and len(cts_list) == n:
+        foe_item = np.stack([c[0] for c in cts_list]).astype(np.int64)
+        foe_ability = np.stack([c[1] for c in cts_list]).astype(np.int64)
+        foe_moves = np.stack([c[2] for c in cts_list]).astype(np.int64)
+        foe_known = np.stack([c[3] for c in cts_list]).astype(bool)
+        foe_unrev_item = np.stack([c[4] for c in cts_list]).astype(bool)
+        foe_unrev_ability = np.stack([c[5] for c in cts_list]).astype(bool)
+    else:
+        foe_item = foe_ability = foe_moves = foe_known = foe_unrev_item = foe_unrev_ability = None
+
+    return Targets(
+        opp_comps, opp_n, opp_action, hp, faint, mask, turns, weather, terrain,
+        foe_item=foe_item, foe_ability=foe_ability, foe_moves=foe_moves,
+        foe_known=foe_known, foe_unrev_item=foe_unrev_item, foe_unrev_ability=foe_unrev_ability,
+    )
 
 
 def losses(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -202,6 +244,52 @@ def losses(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -> dict[st
     for key in ("weather", "terrain"):
         if key in out and (tg[key] >= 0).any():
             res[key] = F.cross_entropy(out[key], tg[key], ignore_index=-1)
+
+    # CTS set-inference auxiliary heads (only active when both head and CTS targets are present)
+    if "foe_known" in tg and tg["foe_known"].any():
+        fk = tg["foe_known"]  # [B, 6] bool
+        if "foe_item" in out and "foe_item" in tg:
+            logits_it = out["foe_item"]  # [B, 6, ITEM_VOCAB]
+            y_it = tg["foe_item"].clamp(0, logits_it.shape[-1] - 1)
+            ce_it = F.cross_entropy(logits_it.reshape(-1, logits_it.shape[-1]), y_it.reshape(-1), reduction="none").reshape_as(y_it)
+            unrev_it = tg["foe_unrev_item"] if "foe_unrev_item" in tg else fk
+            w_it = torch.where(unrev_it & fk, 2.0, torch.where(fk, 0.5, 0.0))
+            if w_it.sum() > 0:
+                res["foe_item"] = (ce_it * w_it).sum() / w_it.sum()
+                eval_m = (unrev_it & fk) if (unrev_it & fk).any() else fk
+                res["foe_item_acc"] = (logits_it.argmax(-1)[eval_m] == y_it[eval_m]).float().mean().detach()
+        if "foe_ability" in out and "foe_ability" in tg:
+            logits_ab = out["foe_ability"]  # [B, 6, ABILITY_VOCAB]
+            y_ab = tg["foe_ability"].clamp(0, logits_ab.shape[-1] - 1)
+            ce_ab = F.cross_entropy(logits_ab.reshape(-1, logits_ab.shape[-1]), y_ab.reshape(-1), reduction="none").reshape_as(y_ab)
+            unrev_ab = tg["foe_unrev_ability"] if "foe_unrev_ability" in tg else fk
+            w_ab = torch.where(unrev_ab & fk, 2.0, torch.where(fk, 0.5, 0.0))
+            if w_ab.sum() > 0:
+                res["foe_ability"] = (ce_ab * w_ab).sum() / w_ab.sum()
+                eval_m = (unrev_ab & fk) if (unrev_ab & fk).any() else fk
+                res["foe_ability_acc"] = (logits_ab.argmax(-1)[eval_m] == y_ab[eval_m]).float().mean().detach()
+        if "foe_moves" in out and "foe_moves" in tg:
+            logits_mv = out["foe_moves"]  # [B, 6, MOVE_VOCAB]
+            v_mv = logits_mv.shape[-1]
+            y_ids = tg["foe_moves"].clamp(0, v_mv - 1)  # [B, 6, 4]
+            multi_hot = torch.zeros_like(logits_mv)
+            multi_hot.scatter_(2, y_ids, (y_ids > 0).to(logits_mv.dtype))
+            multi_hot[:, :, 0] = 0.0  # ID 0 = empty slot, never a move
+            # Exact calibrated per-move NLL (sum over vocab / 4) -> sigmoid(logit) = P(move in set)
+            bce_mv = F.binary_cross_entropy_with_logits(logits_mv, multi_hot, reduction="none")
+            bce_mv[:, :, 0] = 0.0
+            per_mon_nll = bce_mv.sum(dim=-1) / 4.0  # [B, 6]
+            fk_f = fk.to(logits_mv.dtype)
+            res["foe_moves"] = (per_mon_nll * fk_f).sum() / fk_f.sum().clamp_min(1.0)
+            with torch.no_grad():
+                scores_mv = logits_mv.clone()
+                scores_mv[:, :, 0] = -1e9
+                top4 = scores_mv.topk(4, dim=-1).indices  # [B, 6, 4]
+                hits = multi_hot.gather(2, top4).sum(dim=-1)  # [B, 6]
+                denom = multi_hot.sum(dim=-1).clamp_min(1.0)
+                has_mv = fk & (multi_hot.sum(dim=-1) > 0.5)
+                if has_mv.any():
+                    res["foe_moves_r4"] = (hits[has_mv] / denom[has_mv]).mean()
     return res
 
 
