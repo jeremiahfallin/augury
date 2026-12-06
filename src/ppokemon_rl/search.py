@@ -192,6 +192,7 @@ class SearchResult:
     payoff_matrix: np.ndarray  # [W, K_me, K_opp] expected payoff matrices
     elapsed_ms: float
     leaves: int
+    nash_probs: np.ndarray | None = None  # [K_me] unpruned RM+ Bayesian Nash mixed strategy (before _clean_probs)
 
 
 def solve_bayesian_nash_rm_plus(
@@ -1056,7 +1057,7 @@ class MatrixSearcher:
                 probs=np.array([1.0]), value=0.0, exploitability=0.0,
                 candidates=np.array([0], dtype=np.int32),
                 payoff_matrix=np.zeros((1, 1, 1), dtype=np.float64),
-                elapsed_ms=0.0, leaves=0,
+                elapsed_ms=0.0, leaves=0, nash_probs=np.array([1.0]),
             )
 
         opp_side = 1 - side
@@ -1075,6 +1076,7 @@ class MatrixSearcher:
                 candidates=np.arange(n_choices, dtype=np.int32),
                 payoff_matrix=np.zeros((1, n_choices, 1), dtype=np.float64),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0, leaves=0,
+                nash_probs=my_probs_all,
             )
 
         k_me = min(cfg.top_k, n_choices)
@@ -1209,6 +1211,7 @@ class MatrixSearcher:
             payoff_matrix=M_solved,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             leaves=total_leaves,
+            nash_probs=p_nash,
         )
 
 
