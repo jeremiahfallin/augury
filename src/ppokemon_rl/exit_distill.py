@@ -415,11 +415,13 @@ def collect_search_nash(
         ended = bool(int(host.ended()[0])) if host is not None else bool(env.done)
         if not ended:
             continue
-        w = int(host.winners()[0]) if host is not None else env.winner
-        z_by_side = {
-            0: 1.0 if w == 0 else (-1.0 if w == 1 else 0.0),
-            1: 1.0 if w == 1 else (-1.0 if w == 0 else 0.0),
-        }
+        if host is not None:
+            w = int(host.winners()[0])
+            z0 = 1.0 if w == 0 else (-1.0 if w == 1 else 0.0)
+        else:
+            w_s = env.winner
+            z0 = 1.0 if w_s in ("p1", 0) else (-1.0 if w_s in ("p2", 1) else 0.0)
+        z_by_side = {0: z0, 1: -z0}
 
         cur_bid = bid
         bid += 1
@@ -471,6 +473,7 @@ def _unpack_batch(
     *,
     target_min_prob: float = 0.0,
     target_temp: float = 1.0,
+    value_key: str = "v_target",
 ) -> dict[str, Any]:
     """Slice `idx` from CSR `data` and transfer a compact padded minibatch to `device`."""
     obs_t = StructuredObs(
@@ -534,7 +537,7 @@ def _unpack_batch(
         "comps": torch.from_numpy(comps_pad).to(device=device),
         "n_legal": torch.from_numpy(n_leg).to(device=device, dtype=torch.long),
         "p_nash": torch.from_numpy(nash_dense).to(device=device, dtype=torch.float32),
-        "y_val": torch.from_numpy(np.ascontiguousarray(data["v_target"][idx])).to(device=device, dtype=torch.float32),
+        "y_val": torch.from_numpy(np.ascontiguousarray(data[value_key][idx])).to(device=device, dtype=torch.float32),
         "z": torch.from_numpy(np.ascontiguousarray(data["z_outcome"][idx])).to(device=device, dtype=torch.float32),
         "opp": opp_pack,
     }
@@ -553,20 +556,21 @@ def evaluate_exit(
     loops: int | None = None,
     target_min_prob: float = 0.0,
     target_temp: float = 1.0,
+    value_key: str = "v_target",
 ) -> dict[str, float]:
-    """Evaluate Nash-policy KL, top-1 Nash agreement, teacher KL drift, opp top-15 recall, and value EVAR."""
+    """Evaluate Nash-policy KL, top-1 Nash agreement, entropy, teacher KL drift, opp top-15 recall, and value EVAR."""
     student.eval()
     teacher.eval()
     if len(indices) == 0:
         return {}
     use_amp = resolve_amp(str(device), amp)
 
-    nash_kls, teacher_kls, top1_hits, opp_top1, opp_top15 = [], [], [], [], []
+    nash_kls, teacher_kls, top1_hits, entropies, opp_top1, opp_top15 = [], [], [], [], [], []
     s_vals, y_vals, z_vals = [], [], []
 
     for start in range(0, len(indices), batch_size):
         idx = indices[start : start + batch_size]
-        b = _unpack_batch(data, idx, device, target_min_prob=target_min_prob, target_temp=target_temp)
+        b = _unpack_batch(data, idx, device, target_min_prob=target_min_prob, target_temp=target_temp, value_key=value_key)
         width = b["comps"].shape[1]
         valid = torch.arange(width, device=device)[None, :] < b["n_legal"][:, None]
 
@@ -584,15 +588,18 @@ def evaluate_exit(
         t_logp = F.log_softmax(t_scores, dim=1)
         s_logp = F.log_softmax(s_scores, dim=1)
         t_probs = torch.where(valid, t_logp.exp(), torch.zeros_like(t_logp))
+        s_probs = torch.where(valid, s_logp.exp(), torch.zeros_like(s_logp))
 
         p_n = b["p_nash"]
         p_n_log = torch.where(p_n > 1e-8, p_n.clamp_min(1e-8).log(), torch.zeros_like(p_n))
         n_kl = torch.where(valid & (p_n > 1e-8), p_n * (p_n_log - s_logp), torch.zeros_like(s_logp)).sum(dim=1)
         t_kl = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)).sum(dim=1)
+        s_ent = -torch.where(valid, s_probs * s_logp, torch.zeros_like(s_logp)).sum(dim=1)
 
         nash_kls.append(n_kl.cpu().numpy())
         teacher_kls.append(t_kl.cpu().numpy())
         top1_hits.append((s_scores.argmax(dim=1) == p_n.argmax(dim=1)).float().cpu().numpy())
+        entropies.append(s_ent.cpu().numpy())
         s_vals.append(s_val.float().cpu().numpy())
         y_vals.append(b["y_val"].cpu().numpy())
         z_vals.append(b["z"].cpu().numpy())
@@ -614,6 +621,7 @@ def evaluate_exit(
         "nash_kl": float(np.concatenate(nash_kls).mean()),
         "teacher_kl": float(np.concatenate(teacher_kls).mean()),
         "nash_top1": float(np.concatenate(top1_hits).mean()),
+        "entropy": float(np.concatenate(entropies).mean()),
         "val_mse": float(np.mean((sv - yv) ** 2)),
         "val_evar": _explained_variance(yv, sv),
         "z_evar": _explained_variance(zv, sv),
@@ -668,6 +676,8 @@ def train_exit_distill(
     target_min_prob: float = 0.0,
     target_temp: float = 1.0,
     kl_coef: float = 0.15,
+    kl_mode: str = "forward",
+    value_key: str = "v_target",
     vf_coef: float = 0.5,
     opp_coef: float = 0.3,
     anchor_coef: float = 0.5,
@@ -742,11 +752,11 @@ def train_exit_distill(
 
     base_m = evaluate_exit(
         student, teacher, data, eval_idx, dev, batch_size=batch_size, amp=amp, loops=loops,
-        target_min_prob=target_min_prob, target_temp=target_temp,
+        target_min_prob=target_min_prob, target_temp=target_temp, value_key=value_key,
     )
     print(
         f"[exit] Epoch 0 (baseline): nash_kl={base_m['nash_kl']:.4f} nash_top1={base_m['nash_top1']:.1%} "
-        f"val_mse={base_m['val_mse']:.4f} val_evar={base_m['val_evar']:.4f} z_evar={base_m['z_evar']:.4f} "
+        f"ent={base_m['entropy']:.3f} val_mse={base_m['val_mse']:.4f} val_evar={base_m['val_evar']:.4f} "
         f"opp_top15={base_m['opp_top15']:.1%} opp_top1={base_m['opp_top1']:.1%}",
         flush=True,
     )
@@ -771,7 +781,10 @@ def train_exit_distill(
 
         for start in range(0, len(order), batch_size):
             idx = order[start : start + batch_size]
-            b = _unpack_batch(train_data, idx, dev, target_min_prob=target_min_prob, target_temp=target_temp)
+            b = _unpack_batch(
+                train_data, idx, dev,
+                target_min_prob=target_min_prob, target_temp=target_temp, value_key=value_key,
+            )
             width = b["comps"].shape[1]
             valid = torch.arange(width, device=dev)[None, :] < b["n_legal"][:, None]
             sw = torch.from_numpy(sample_w[idx]).to(device=dev, dtype=torch.float32)
@@ -801,7 +814,11 @@ def train_exit_distill(
 
             target_p = (1.0 - smooth_teacher) * b["p_nash"] + smooth_teacher * t_probs
             pol_row = torch.where(valid, -target_p * s_logp, torch.zeros_like(s_logp)).sum(dim=1)
-            kl_row = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)).sum(dim=1)
+            if kl_mode == "reverse":
+                s_probs = torch.where(valid, s_logp.exp(), torch.zeros_like(s_logp))
+                kl_row = torch.where(valid, s_probs * (s_logp - t_logp.clamp_min(-30.0)), torch.zeros_like(s_logp)).sum(dim=1)
+            else:
+                kl_row = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)).sum(dim=1)
             pol_loss = (pol_row * sw).sum() / sw_sum
             kl_loss = (kl_row * sw).sum() / sw_sum
             vw_sum = vw.sum()
@@ -872,7 +889,7 @@ def train_exit_distill(
 
         val_m = evaluate_exit(
             student, teacher, data, eval_idx, dev, batch_size=batch_size, amp=amp, loops=loops,
-            target_min_prob=target_min_prob, target_temp=target_temp,
+            target_min_prob=target_min_prob, target_temp=target_temp, value_key=value_key,
         )
         history.append({"epoch": ep, "val": val_m})
         mark = ""
@@ -888,7 +905,7 @@ def train_exit_distill(
             mark = " *BEST*"
         print(
             f"[exit] Epoch {ep:2d}/{epochs}: pol={np.mean(tr_pol):.3f} t_kl={np.mean(tr_kl):.4f} "
-            f"val_nash_kl={val_m['nash_kl']:.4f} top1={val_m['nash_top1']:.1%} "
+            f"val_nash_kl={val_m['nash_kl']:.4f} top1={val_m['nash_top1']:.1%} ent={val_m['entropy']:.3f} "
             f"drift_kl={val_m['teacher_kl']:.4f} vmse={val_m['val_mse']:.4f} evar={val_m['val_evar']:.4f} "
             f"opp15={val_m['opp_top15']:.1%}{mark}",
             flush=True,
@@ -955,6 +972,10 @@ def main() -> None:
     ap.add_argument("--target-min-prob", type=float, default=0.0, help="prune RM+ Nash tails below this before distilling")
     ap.add_argument("--target-temp", type=float, default=1.0, help="sharpen Nash target distribution (e.g. 0.5)")
     ap.add_argument("--kl-coef", type=float, default=0.15)
+    ap.add_argument("--kl-mode", choices=("forward", "reverse"), default="forward",
+                    help="teacher trust-region KL direction ('reverse' KL(s||t) is mode-seeking and avoids entropy inflation)")
+    ap.add_argument("--value-key", choices=("v_target", "v_search", "z_outcome"), default="v_target",
+                    help="which value column in the dataset to distill ('v_search' uses pure unbiased SearchResult.raw_value)")
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--opp-coef", type=float, default=0.3)
     ap.add_argument("--anchor-coef", type=float, default=0.5)
@@ -1061,7 +1082,7 @@ def main() -> None:
         lr=args.lr, lr_end=args.lr_end, weight_decay=args.weight_decay,
         smooth_teacher=args.smooth_teacher,
         target_min_prob=args.target_min_prob, target_temp=args.target_temp,
-        kl_coef=args.kl_coef,
+        kl_coef=args.kl_coef, kl_mode=args.kl_mode, value_key=args.value_key,
         vf_coef=args.vf_coef, opp_coef=args.opp_coef,
         anchor_coef=args.anchor_coef, aux_coef=args.aux_coef,
         anchor_rollout=anchor,

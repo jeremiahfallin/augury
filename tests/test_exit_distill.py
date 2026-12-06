@@ -120,8 +120,9 @@ def test_collect_merge_and_train_exit_distill(tmp_path: Path):
     assert int(merged["comp_off"][-1]) == len(merged["comp_flat"])
     assert int(merged["cand_off"][-1]) == len(merged["cand_idx_flat"])
     assert int(merged["opp_comp_off"][-1]) == len(merged["opp_comp_flat"])
-    # Must contain search-vs-search and opponent action indices
+    # Must contain search-vs-search, non-zero real battle outcomes (catching env.winner string vs int), and opp actions
     assert (merged["source"] == SRC_SELF_SEARCH).any()
+    assert (merged["z_outcome"][merged["source"] == SRC_SELF_SEARCH] != 0.0).any()
     assert (merged["opp_action_idx"] >= 0).any()
     assert np.all(np.abs(merged["v_target"]) <= 1.0)
 
@@ -155,15 +156,17 @@ def test_collect_merge_and_train_exit_distill(tmp_path: Path):
     assert res.choice in env.legal_choices(0)
     assert np.isfinite(res.value)
 
-    # Also test multi-round replay buffer with replay_val_weight=0.0 (ignoring legacy PiKL-shifted replay values)
+    # Also test multi-round replay buffer with reverse KL, v_search target, and replay_val_weight=0.0
     rep_dir = tmp_path / "exit_replay_run"
     rep_summary = train_exit_distill(
         ckpt_path, d1, rep_dir,
         device=dev, epochs=3, batch_size=8, lr=2e-3, lr_end=2e-4,
         target_min_prob=0.12, target_temp=0.5,
-        kl_coef=0.1, vf_coef=0.5, opp_coef=0.3, anchor_coef=0.2,
+        kl_coef=0.1, kl_mode="reverse", value_key="v_search",
+        vf_coef=0.5, opp_coef=0.3, anchor_coef=0.2,
         anchor_rollout=anchor, replay_data=d2, replay_weight=0.4, replay_val_weight=0.0,
         val_frac=0.25, seed=11, amp=False,
     )
     assert rep_summary["replay_samples"] == len(d2["v_target"])
     assert rep_summary["best"]["nash_kl"] <= rep_summary["baseline"]["nash_kl"]
+    assert rep_summary["best"]["entropy"] >= 0.0
