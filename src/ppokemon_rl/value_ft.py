@@ -846,7 +846,8 @@ def collect_search_and_child_mc(
                 c_me = res_me.choice
                 if both_move and res_me.leaves > 0:
                     o0, o1 = _observe_pair(env)
-                    v_s0 = float(np.clip(res_me.value, -0.98, 0.98)) * (1.0 if my_side == 0 else -1.0)
+                    v_raw = res_me.raw_value if res_me.raw_value is not None else res_me.value
+                    v_s0 = float(np.clip(v_raw, -0.98, 0.98)) * (1.0 if my_side == 0 else -1.0)
                     traj.append((o0, o1, v_s0))
 
             if host is None and opp_choices:
@@ -1378,6 +1379,7 @@ def main() -> None:
     ap.add_argument("--offpolicy-battles", type=int, default=8000, help="Stream A: clean strong symmetric battles (self + exploiters)")
     ap.add_argument("--offpolicy-mc-positions", type=int, default=4000, help="Stream C2: off-policy heuristic/perturbed/exploiter states labeled via MC-R")
     ap.add_argument("--search-battles", type=int, default=200, help="Stream B: full MatrixSearcher battles (strong symmetric)")
+    ap.add_argument("--search-value-ckpt", default="", help="optional calibrated value critic for Stream B search")
     ap.add_argument("--children-per-battle", type=int, default=3, help="Stream C: MC-R child states per search battle")
     ap.add_argument("--mc-rollouts", type=int, default=32, help="Stream C/C2: parallel symmetric rollouts per position")
     ap.add_argument("--envs", type=int, default=64, help="parallel VecEnv slots for Stream A")
@@ -1494,13 +1496,14 @@ def main() -> None:
         # Stream B + C: strong symmetric search-backed trajectories + search-child MC-R rollouts
         if args.search_battles > 0:
             t_b = time.perf_counter()
+            val_agent = load_agent(args.search_value_ckpt, dev)[0] if args.search_value_ckpt else None
             scfg = SearchConfig(
                 top_k=8, opp_top_k=10, seeds=8, worlds=2, crn=True,
                 determinize=True, determinize_spreads=True,
                 opp_prior_weight=0.0, prior_bonus=0.03, opp_source="blend",
                 search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
             )
-            searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 555))
+            searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 555), value_agent=val_agent)
             s_done, c_pairs, bid = collect_search_and_child_mc(
                 buf, searcher, base_player, mc_labeler,
                 battles=args.search_battles, team_pool=team_pool, opp_players=opp_players,
