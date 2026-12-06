@@ -44,7 +44,7 @@ from .engine import engine_commit, random_seed
 from .features import REQUEST_STATE, check_engine
 from .ppo import Config as PPOConfig
 from .ppo import Rollout, collect, resolve_amp
-from .search import MatrixSearcher, SearchConfig
+from .search import MatrixSearcher, SearchConfig, _clean_probs
 from .structured import (
     EXTRA_DIM,
     FIELD_DIM,
@@ -464,6 +464,9 @@ def _unpack_batch(
     data: dict[str, np.ndarray],
     idx: np.ndarray,
     device: torch.device,
+    *,
+    target_min_prob: float = 0.0,
+    target_temp: float = 1.0,
 ) -> dict[str, Any]:
     """Slice `idx` from CSR `data` and transfer a compact padded minibatch to `device`."""
     obs_t = StructuredObs(
@@ -492,6 +495,8 @@ def _unpack_batch(
         clo, chi = int(ca_off[i]), int(ca_off[i + 1])
         ci = ca_idx[clo:chi]
         cp = ca_pr[clo:chi]
+        if target_min_prob > 0.0 or target_temp != 1.0:
+            cp = _clean_probs(cp, min_prob=target_min_prob, temp=target_temp).astype(np.float32)
         nash_dense[row, ci] = cp
         rs = float(nash_dense[row].sum())
         if rs > 1e-8:
@@ -542,6 +547,8 @@ def evaluate_exit(
     batch_size: int = 512,
     amp: bool = True,
     loops: int | None = None,
+    target_min_prob: float = 0.0,
+    target_temp: float = 1.0,
 ) -> dict[str, float]:
     """Evaluate Nash-policy KL, top-1 Nash agreement, teacher KL drift, opp top-15 recall, and value EVAR."""
     student.eval()
@@ -555,7 +562,7 @@ def evaluate_exit(
 
     for start in range(0, len(indices), batch_size):
         idx = indices[start : start + batch_size]
-        b = _unpack_batch(data, idx, device)
+        b = _unpack_batch(data, idx, device, target_min_prob=target_min_prob, target_temp=target_temp)
         width = b["comps"].shape[1]
         valid = torch.arange(width, device=device)[None, :] < b["n_legal"][:, None]
 
@@ -652,6 +659,8 @@ def train_exit_distill(
     lr_end: float = 4e-6,
     weight_decay: float = 1e-2,
     smooth_teacher: float = 0.08,
+    target_min_prob: float = 0.0,
+    target_temp: float = 1.0,
     kl_coef: float = 0.15,
     vf_coef: float = 0.5,
     opp_coef: float = 0.3,
@@ -703,7 +712,10 @@ def train_exit_distill(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * steps_per_ep), eta_min=lr_end)
     use_amp = resolve_amp(str(dev), amp)
 
-    base_m = evaluate_exit(student, teacher, data, eval_idx, dev, batch_size=batch_size, amp=amp, loops=loops)
+    base_m = evaluate_exit(
+        student, teacher, data, eval_idx, dev, batch_size=batch_size, amp=amp, loops=loops,
+        target_min_prob=target_min_prob, target_temp=target_temp,
+    )
     print(
         f"[exit] Epoch 0 (baseline): nash_kl={base_m['nash_kl']:.4f} nash_top1={base_m['nash_top1']:.1%} "
         f"val_evar={base_m['val_evar']:.4f} opp_top15={base_m['opp_top15']:.1%} opp_top1={base_m['opp_top1']:.1%}",
@@ -730,7 +742,7 @@ def train_exit_distill(
 
         for start in range(0, len(order), batch_size):
             idx = order[start : start + batch_size]
-            b = _unpack_batch(data, idx, dev)
+            b = _unpack_batch(data, idx, dev, target_min_prob=target_min_prob, target_temp=target_temp)
             width = b["comps"].shape[1]
             valid = torch.arange(width, device=dev)[None, :] < b["n_legal"][:, None]
 
@@ -804,8 +816,7 @@ def train_exit_distill(
                 as_logp = F.log_softmax(as_sc, dim=1)
                 a_kl_row = torch.where(a_valid, at_p * (at_logp - as_logp), torch.zeros_like(as_logp)).sum(dim=1)
                 a_kl = (a_kl_row * a_wt).sum() / a_wt.sum().clamp_min(1e-6)
-                a_v = F.mse_loss(as_val.float(), at_val.float())
-                anc_loss = a_kl + 0.5 * a_v
+                anc_loss = a_kl
 
                 if as_aux is not None and anc_pack["targets"] is not None:
                     mb_tg = {k: v[a_idx] for k, v in anc_pack["targets"].items()}
@@ -820,7 +831,10 @@ def train_exit_distill(
             opt.step()
             sched.step()
 
-        val_m = evaluate_exit(student, teacher, data, eval_idx, dev, batch_size=batch_size, amp=amp, loops=loops)
+        val_m = evaluate_exit(
+            student, teacher, data, eval_idx, dev, batch_size=batch_size, amp=amp, loops=loops,
+            target_min_prob=target_min_prob, target_temp=target_temp,
+        )
         history.append({"epoch": ep, "val": val_m})
         mark = ""
         if val_m["nash_kl"] < best_kl:
@@ -888,6 +902,8 @@ def main() -> None:
     ap.add_argument("--lr-end", type=float, default=4e-6)
     ap.add_argument("--weight-decay", type=float, default=1e-2)
     ap.add_argument("--smooth-teacher", type=float, default=0.08)
+    ap.add_argument("--target-min-prob", type=float, default=0.0, help="prune RM+ Nash tails below this before distilling")
+    ap.add_argument("--target-temp", type=float, default=1.0, help="sharpen Nash target distribution (e.g. 0.5)")
     ap.add_argument("--kl-coef", type=float, default=0.15)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--opp-coef", type=float, default=0.3)
@@ -980,7 +996,9 @@ def main() -> None:
         args.checkpoint, data, out_dir,
         device=dev, epochs=args.epochs, batch_size=args.batch_size,
         lr=args.lr, lr_end=args.lr_end, weight_decay=args.weight_decay,
-        smooth_teacher=args.smooth_teacher, kl_coef=args.kl_coef,
+        smooth_teacher=args.smooth_teacher,
+        target_min_prob=args.target_min_prob, target_temp=args.target_temp,
+        kl_coef=args.kl_coef,
         vf_coef=args.vf_coef, opp_coef=args.opp_coef,
         anchor_coef=args.anchor_coef, aux_coef=args.aux_coef,
         anchor_rollout=anchor, val_frac=args.val_frac,

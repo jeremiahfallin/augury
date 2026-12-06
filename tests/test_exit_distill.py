@@ -103,11 +103,12 @@ def test_collect_merge_and_train_exit_distill(tmp_path: Path):
     )
     assert len(anchor) >= 8
 
-    # Train ExIt distillation and verify held-out Nash KL decreases cleanly
+    # Train ExIt distillation with Search v4 target sharpening and verify held-out Nash KL decreases cleanly
     out_dir = tmp_path / "exit_run"
     summary = train_exit_distill(
         ckpt_path, merged, out_dir,
         device=dev, epochs=4, batch_size=8, lr=2e-3, lr_end=2e-4,
+        target_min_prob=0.12, target_temp=0.5,
         kl_coef=0.1, vf_coef=0.5, opp_coef=0.3, anchor_coef=0.3,
         anchor_rollout=anchor, val_frac=0.25, seed=9, amp=False,
     )
