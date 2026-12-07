@@ -188,6 +188,7 @@ class SearchConfig:
     amp: bool = True  # BF16 autocast on CUDA
     cts: bool = False  # Closed Team Sheet (CTS) mode: strict reveal masking + honest neural CTS world sampling
     cts_belief_temp: float = 1.0  # temperature for neural CTS set-inference world sampling
+    cts_prior: str = "meta"  # CTS set prior: "meta" (Reg M-C), "none" (zero prior for unseen formats), or JSON path
 
 
 @dataclass
@@ -813,6 +814,7 @@ class MatrixSearcher:
                         move_logits=cts_logits.get("moves") if cts_logits else None,
                         row_by_ti=row_by_ti,
                         temp=cfg.cts_belief_temp,
+                        cts_prior=cfg.cts_prior,
                     )
                     # Replace every hidden opponent set field in `st_mod` so ZERO hidden info survives!
                     for i, m_mod in enumerate(opp_mons_mod):
@@ -1579,6 +1581,7 @@ def eval_search_match(
                     act = np.array([-1], dtype=np.int32)
                 host.step(act)
                 step += 1
+            searcher.clear_battle(host.env(0))
             if int(host.failed()[0]):
                 host.take_errors()
                 panics += 1

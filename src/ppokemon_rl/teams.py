@@ -165,20 +165,23 @@ def sample_species_overrides(species_names: set[str], rng: random.Random, stat_s
 
 
 def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
-                    pool_size: int = 2048, meta_frac: float = 0.7) -> tuple[ppk_py.TeamPool | None, set[str]]:
+                    pool_size: int = 2048, meta_frac: float = 0.7,
+                    swap_prob: float = 0.08) -> tuple[ppk_py.TeamPool | None, set[str]]:
     """Build a `TeamPool` (or `None` for pure engine `"random"`) and the set of species
     names in it (for R05 `species_overrides`).
 
     When `spec == "mix"`, combines `meta_frac` Reg M-C tournament teams (weighted by tournament
-    share) with `1 - meta_frac` fresh `random_team` sets. When `mutate_frac > 0`, that fraction
-    of pool entries are Nessie-style set mutations.
+    share) with `1 - meta_frac` fresh `random_team` sets without duplicate resampling.
+    When `mutate_frac > 0`, that fraction of pool entries are Nessie-style set mutations.
     """
+    unique_exact = False
     if spec == "random":
         if mutate_frac <= 0:
             return None, set()
         # Materialize a pool of random legal teams so we can mutate sets and collect species.
         base = [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(pool_size)]
         weights = [1.0] * len(base)
+        unique_exact = True
     elif spec == "meta":
         base, weights = load_teams_json(META_POOL_PATH)
     elif spec == "mix":
@@ -189,19 +192,28 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         rand_teams = [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(pool_size - len(meta_expanded))]
         base = meta_expanded + rand_teams
         weights = [1.0] * len(base)
+        unique_exact = True
     else:
         base, weights = load_teams_json(Path(spec))
 
     items, abilities, moves, species = _pool_vocab(base)
     n_mut = int(round(pool_size * mutate_frac)) if mutate_frac > 0 else 0
     n_clean = max(0, pool_size - n_mut)
-    if n_clean == 0:
-        teams = []
-    elif n_clean >= len(base):
-        teams = expand_weighted(base, weights, n_clean, rng)
+    if unique_exact and len(base) == pool_size:
+        # Preserve 100% of freshly generated random teams without lossy with-replacement draws.
+        order = list(base)
+        rng.shuffle(order)
+        teams = order[:n_clean]
+        mut_sources = order[n_clean:]
     else:
-        teams = rng.choices(base, weights=weights, k=n_clean)
-    if n_mut > 0:
+        if n_clean == 0:
+            teams = []
+        elif n_clean >= len(base):
+            teams = expand_weighted(base, weights, n_clean, rng)
+        else:
+            teams = rng.choices(base, weights=weights, k=n_clean)
+        mut_sources = rng.choices(base, weights=weights, k=n_mut) if n_mut > 0 else []
+    if mut_sources:
         # Enrich mutation vocab with random legal sets if the base pool is small.
         if len(items) < 20:
             extra_items, extra_ab, extra_mv, _ = _pool_vocab(
@@ -210,13 +222,14 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
             items = sorted(set(items) | set(extra_items))
             abilities = sorted(set(abilities) | set(extra_ab))
             moves = sorted(set(moves) | set(extra_mv))
-        for src in rng.choices(base, weights=weights, k=n_mut):
-            teams.append(mutate_team(src, rng, items, abilities, moves))
+        for src in mut_sources:
+            teams.append(mutate_team(src, rng, items, abilities, moves, swap_prob=swap_prob))
     return ppk_py.TeamPool(teams), species
 
 
 def build_species_overrides_list(n: int, species: set[str], mutate_frac: float,
-                                 rng: random.Random) -> list[dict | None] | None:
+                                 rng: random.Random, *, stat_sigma: float = 0.05,
+                                 type_prob: float = 0.05) -> list[dict | None] | None:
     """Per-slot `species_overrides` list for `VecEnv(..., species_overrides=...)`: `mutate_frac`
     of slots get independent R05 base-stat/type mutations, the rest get `None`."""
     if mutate_frac <= 0 or not species:
@@ -227,7 +240,10 @@ def build_species_overrides_list(n: int, species: set[str], mutate_frac: float,
     # Share a handful of distinct mutated dexes across mutated slots so VecEnv startup stays fast
     # while still exposing the policy to many different mutated Pokémon per update.
     n_variants = min(n_mut, 32)
-    variants = [sample_species_overrides(species, rng) for _ in range(n_variants)]
+    variants = [
+        sample_species_overrides(species, rng, stat_sigma=stat_sigma, type_prob=type_prob)
+        for _ in range(n_variants)
+    ]
     out: list[dict | None] = [None] * n
     for i in range(n_mut):
         out[i] = variants[i % n_variants]

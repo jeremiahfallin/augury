@@ -64,6 +64,9 @@ class Config:
     meta_frac: float = 0.7  # with --teams mix: fraction of Reg M-C meta teams (rest are random)
     pool_size: int = 2048  # materialized TeamPool size for meta/mix/mutated pools
     mutate_frac: float = 0.0  # fraction of training teams/slots with Nessie-style set & R05 species mutations
+    mutate_swap_prob: float = 0.08  # per-mon item/ability/move swap probability in set mutations
+    r05_stat_sigma: float = 0.05  # R05 species baseStat multiplicative Gaussian sigma
+    r05_type_prob: float = 0.05  # R05 species single-type mutation probability
     refresh_every: int = 200  # regenerate mutated TeamPool & R05 species overrides every N updates (0 disables)
     eval_teams: str = ""  # primary eval team spec (default: "meta" when --teams mix, else --teams)
     league_frac: float = 0.5  # with --opponent league: the share of battles against a snapshot
@@ -380,9 +383,13 @@ def build_training_arena(
     if league is not None:
         league.reset_in_play()
     train_pool, pool_species = build_team_pool(
-        cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
+        cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size,
+        meta_frac=cfg.meta_frac, swap_prob=cfg.mutate_swap_prob,
     )
-    overrides = build_species_overrides_list(cfg.envs, pool_species, cfg.mutate_frac, rng)
+    overrides = build_species_overrides_list(
+        cfg.envs, pool_species, cfg.mutate_frac, rng,
+        stat_sigma=cfg.r05_stat_sigma, type_prob=cfg.r05_type_prob,
+    )
     arena = make_arena(cfg, learner, rng, league, samples=samples,
                        panic_log=panic_log, team_pool=train_pool, species_overrides=overrides)
     arena._species_overrides = overrides  # reused by exploiter_arena when active

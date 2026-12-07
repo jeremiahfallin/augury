@@ -24,7 +24,7 @@ from .engine import engine_commit
 from .features import check_engine
 from .samples import SampleWriter
 from .search import MatrixSearcher, SearchConfig, eval_search_match
-from .teams import build_team_pool
+from .teams import build_species_overrides_list, build_team_pool
 
 ALL_BASELINES = ("random", "max_base_power", "simple_heuristics")
 
@@ -38,6 +38,7 @@ def play_match(
     max_decisions: int = 400,
     *,
     team_pool: ppk_py.TeamPool | None = None,
+    species_overrides: list[dict | None] | None = None,
     threads: int | None = None,
     fast_rng: bool = True,
     samples: SampleWriter | None = None,
@@ -58,10 +59,16 @@ def play_match(
     builtin = normalize_builtin_opponent(b) if isinstance(b, str) else None
     b_cts = cts if opp_cts is None else bool(opp_cts)
     n = min(envs, max(1, (battles + 1) // 2) if (paired and builtin is not None) else battles)
+    so = (
+        species_overrides[:n]
+        if isinstance(species_overrides, list) and len(species_overrides) > n
+        else species_overrides
+    )
     if builtin is not None:
         arena = Arena(
             n, None, rng, max_decisions, total=battles, samples=samples,
-            team_pool=team_pool, builtin_opponent=builtin, learner=a,
+            team_pool=team_pool, species_overrides=so,
+            builtin_opponent=builtin, learner=a,
             threads=threads, fast_rng=fast_rng, paired_matchups=paired,
             cts=cts,
         )
@@ -72,6 +79,7 @@ def play_match(
         arena = Arena(
             n, lambda k: (a, b) if k % 2 == 0 else (b, a), rng, max_decisions,
             total=battles, samples=samples, team_pool=team_pool,
+            species_overrides=so,
             threads=threads, fast_rng=fast_rng, paired_matchups=paired,
             cts=cts_all, cts_players=cts_players or None,
         )
@@ -118,6 +126,11 @@ def main() -> None:
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--threads", type=int, default=0, help="Rust VecEnv threads (0 = auto)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
+    ap.add_argument("--meta-frac", type=float, default=0.7, help="meta fraction when --teams mix")
+    ap.add_argument("--mutate-frac", type=float, default=0.0, help="fraction of teams with Nessie set mutations (e.g. 1.0 for unseen set stress test)")
+    ap.add_argument("--mutate-swap-prob", type=float, default=0.08, help="per-mon item/ability/move swap prob when --mutate-frac > 0")
+    ap.add_argument("--r05", action=argparse.BooleanOptionalAction, default=False,
+                    help="also apply R05 species baseStat/type mutations to --envs slots (requires --mutate-frac > 0)")
     ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True,
                     help="swap teams and seats across paired battles so both sides play each matchup")
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
@@ -126,6 +139,8 @@ def main() -> None:
                     help="Closed Team Sheet mode (default: auto-enable if checkpoint was trained with --cts)")
     ap.add_argument("--opp-cts", action=argparse.BooleanOptionalAction, default=None,
                     help="whether a checkpoint opponent also plays under CTS (default: same as --cts)")
+    ap.add_argument("--cts-prior", default="meta",
+                    help="CTS world-sampling prior: 'meta' (Reg M-C pool), 'none' (zero sheet prior for unseen formats like Reg M-D), or a JSON pool path")
     ap.add_argument("--search-cts-temp", type=float, default=1.0, help="temperature for neural CTS world sampling")
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True, help="BF16 mixed precision on CUDA")
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
@@ -165,7 +180,13 @@ def main() -> None:
     use_opp_cts = use_cts if args.opp_cts is None else bool(args.opp_cts)
     cts_note = f" | mode={'CTS' if use_cts else 'OTS'} vs {'CTS' if use_opp_cts else 'OTS'}" if (use_cts or use_opp_cts) else ""
     print(f"Engine now {engine_commit()}; {args.checkpoint} was trained on {info.get('engine_commit')}{cts_note}")
-    team_pool, _ = build_team_pool(args.teams, rng)
+    team_pool, pool_species = build_team_pool(
+        args.teams, rng, mutate_frac=args.mutate_frac, meta_frac=args.meta_frac,
+        swap_prob=args.mutate_swap_prob,
+    )
+    species_overrides = None
+    if args.r05 and args.mutate_frac > 0 and pool_species:
+        species_overrides = build_species_overrides_list(args.envs, pool_species, args.mutate_frac, rng)
 
     if args.opponent == "all":
         targets = [(name, name) for name in ALL_BASELINES]
@@ -206,6 +227,7 @@ def main() -> None:
             amp=args.amp,
             cts=use_cts,
             cts_belief_temp=args.search_cts_temp,
+            cts_prior=args.cts_prior,
         )
         val_agent = load_agent(args.search_value_ckpt, args.device)[0] if args.search_value_ckpt else None
         searcher = MatrixSearcher(
@@ -230,7 +252,8 @@ def main() -> None:
         t0 = time.perf_counter()
         match_rng = random.Random(f"{args.seed}-{label}")
         r = play_match(player, opp, args.battles, match_rng, envs=args.envs,
-                       team_pool=team_pool, threads=args.threads, paired=args.paired,
+                       team_pool=team_pool, species_overrides=species_overrides,
+                       threads=args.threads, paired=args.paired,
                        cts=use_cts, opp_cts=use_opp_cts)
         tag = "[CTS]" if use_cts else ""
         print(_format_result(f"{args.checkpoint}{tag} vs {label} ({args.teams})", r, time.perf_counter() - t0))

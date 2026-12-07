@@ -46,6 +46,7 @@ from .actions import COMPONENTS, TEAM_PREVIEW, encode_env_actions, encode_vec_ro
 from .agent import choice_logits, load_agent, make_agent, pad_flat_choices, save_agent
 from .arena import PolicyPlayer, normalize_builtin_opponent
 from .belief import SpreadBeliefTracker
+from .cts import SingleEnvCTSTracker, VecCTSTracker
 from .engine import engine_commit, random_seed
 from .features import OBS_LEN, REQUEST_STATE, check_engine
 from .search import MAX_ROWS_PER_SIDE, MatrixSearcher, SearchConfig
@@ -265,9 +266,13 @@ def collect_offpolicy_vec(
     amp: bool = True,
     loops: int | None = None,
     max_steps: int = 12000,
+    cts: bool = False,
 ) -> tuple[int, int]:
     """Stream A: fast parallel `VecEnv` collector for off-policy / exploiter / heuristic / perturbed
     battles. Records paired `(p0, p1)` Move-turn `StructuredObs` with `z` + `TD(λ)` targets.
+
+    When `cts=True`, maintains a `VecCTSTracker` across both sides of every battle so all recorded
+    observations and CTS policy inputs stay strictly zero-leakage CTS-masked.
 
     Returns `(battles_collected, updated_next_battle_id)`.
     """
@@ -275,6 +280,7 @@ def collect_offpolicy_vec(
         return 0, next_battle_id
     n_envs = max(1, min(envs, battles))
     builtin = normalize_builtin_opponent(opponent) if isinstance(opponent, str) else None
+    opp_is_cts = bool(cts if opponent is agent else getattr(opponent, "cts", False))
     master = random_seed(rng)
     common = dict(
         threads=threads or None,
@@ -298,6 +304,7 @@ def collect_offpolicy_vec(
     turns = np.zeros(n_envs, dtype=np.int32)
     venv.bind(obs=obs, rows=rows, offsets=offsets, ended=ended, winners=winners, turns=turns)
     sbuf = StructuredBuffers(n_envs)
+    cts_vec = VecCTSTracker(n_envs) if (cts or opp_is_cts) else None
 
     # Initial observations & legal actions before step 0
     venv.observe_into(obs)
@@ -310,7 +317,10 @@ def collect_offpolicy_vec(
 
     while done_battles < battles and step < max_steps:
         step += 1
-        s_all = sbuf.observe(venv, obs)
+        s_raw = sbuf.observe(venv, obs)
+        s_cts = cts_vec.update_and_mask(s_raw, obs)[0] if cts_vec is not None else s_raw
+        s_rec = s_cts if cts else s_raw
+        s_opp = s_cts if opp_is_cts else s_raw
         counts = np.diff(offsets)
         is_preview = obs[:, REQUEST_STATE] == TEAM_PREVIEW
         flat_comps = encode_vec_rows(rows, offsets, is_preview)
@@ -327,7 +337,7 @@ def collect_offpolicy_vec(
             active_mask = counts[my_rows] > 0
             act_rows = my_rows[active_mask]
             picks, vals_me = _sample_actions_vec(
-                agent, obs, s_all, flat_comps, offsets, act_rows, device,
+                agent, obs, s_rec, flat_comps, offsets, act_rows, device,
                 temp=temp_me, perturb_prob=perturb_me, amp=amp, loops=loops, rng=rng,
             )
             val_map = np.zeros(2 * n_envs, dtype=np.float32)
@@ -339,7 +349,7 @@ def collect_offpolicy_vec(
                     s_me = int(my_sides[i])
                     v_m = float(val_map[2 * i + s_me])
                     v0 = v_m if s_me == 0 else -v_m
-                    ep_buf[i].append((_copy_row(s_all, 2 * i), _copy_row(s_all, 2 * i + 1), v0, -v0))
+                    ep_buf[i].append((_copy_row(s_rec, 2 * i), _copy_row(s_rec, 2 * i + 1), v0, -v0))
             actions = np.full(n_envs, -1, dtype=np.int32)
             actions[active_mask] = picks
         else:
@@ -356,11 +366,11 @@ def collect_offpolicy_vec(
             opp_act_rows = opp_rows[opp_act_mask]
 
             my_picks, vals_me = _sample_actions_vec(
-                agent, obs, s_all, flat_comps, offsets, my_act_rows, device,
+                agent, obs, s_rec, flat_comps, offsets, my_act_rows, device,
                 temp=temp_me, perturb_prob=perturb_me, amp=amp, loops=loops, rng=rng,
             )
             opp_picks, _ = _sample_actions_vec(
-                opponent, obs, s_all, flat_comps, offsets, opp_act_rows, device,
+                opponent, obs, s_opp, flat_comps, offsets, opp_act_rows, device,
                 temp=temp_opp, perturb_prob=perturb_opp, amp=amp, loops=loops, rng=rng,
             )
 
@@ -372,7 +382,7 @@ def collect_offpolicy_vec(
                     s_me = int(my_sides[i])
                     v_m = float(val_map[2 * i + s_me])
                     v0 = v_m if s_me == 0 else -v_m
-                    ep_buf[i].append((_copy_row(s_all, 2 * i), _copy_row(s_all, 2 * i + 1), v0, -v0))
+                    ep_buf[i].append((_copy_row(s_rec, 2 * i), _copy_row(s_rec, 2 * i + 1), v0, -v0))
 
             actions = np.full(2 * n_envs, -1, dtype=np.int32)
             actions[my_act_rows] = my_picks
@@ -384,6 +394,8 @@ def collect_offpolicy_vec(
             venv.take_errors()
 
         done_slots = np.where(ended != 0)[0]
+        if cts_vec is not None and len(done_slots) > 0:
+            cts_vec.reset_envs(done_slots)
         for i in done_slots:
             ep = ep_buf[i]
             ep_buf[i] = []
@@ -427,6 +439,7 @@ class MCRolloutLabeler:
         amp: bool = True,
         loops: int | None = None,
         rng: random.Random | None = None,
+        cts: bool = False,
     ):
         self.agent = agent.eval()
         self.device = device
@@ -435,6 +448,7 @@ class MCRolloutLabeler:
         self.amp = amp
         self.loops = loops
         self.rng = rng or random.Random(1)
+        self.cts = bool(cts)
         self._venv: ppk_py.VecEnv | None = None
         self._obs: np.ndarray | None = None
         self._rows: np.ndarray | None = None
@@ -443,6 +457,7 @@ class MCRolloutLabeler:
         self._winners: np.ndarray | None = None
         self._turns: np.ndarray | None = None
         self._sbuf: StructuredBuffers | None = None
+        self._cts_vec: VecCTSTracker | None = None
 
     def _ensure(self, env: ppk_py.Env) -> ppk_py.VecEnv:
         if self._venv is not None:
@@ -464,9 +479,17 @@ class MCRolloutLabeler:
         self._winners = winners
         self._turns = turns
         self._sbuf = StructuredBuffers(r) if getattr(self.agent, "needs_structured", False) else None
+        self._cts_vec = VecCTSTracker(r) if (self.cts and self._sbuf is not None) else None
         return venv
 
-    def label(self, env: ppk_py.Env, *, max_steps: int = 120) -> float:
+    def label(
+        self,
+        env: ppk_py.Env,
+        *,
+        max_steps: int = 120,
+        cts0: SingleEnvCTSTracker | None = None,
+        cts1: SingleEnvCTSTracker | None = None,
+    ) -> float:
         """Roll `env` out `self.rollouts` times with independent `fast,<hex>` seeds.
         Returns unbiased expected outcome for side 0 (`p1`) in `[-1, 1]`."""
         venv = self._ensure(env)
@@ -478,6 +501,15 @@ class MCRolloutLabeler:
         venv.observe_into(self._obs)
         venv.legal_actions_into(self._rows, self._offsets)
 
+        if self._cts_vec is not None:
+            if cts0 is not None:
+                self._cts_vec.seed_from_single(cts0, cts1, side=0)
+                if cts1 is None:
+                    self._cts_vec.side_mask[1::2] = True
+            else:
+                self._cts_vec.reset_envs(list(range(r)))
+                self._cts_vec.side_mask[:] = True
+
         done_mask = np.zeros(r, dtype=bool)
         outcomes = np.zeros(r, dtype=np.float32)
 
@@ -487,6 +519,8 @@ class MCRolloutLabeler:
             if len(alive_rows) == 0:
                 break
             s_all = self._sbuf.observe(venv, self._obs) if self._sbuf is not None else None
+            if s_all is not None and self._cts_vec is not None:
+                s_all, _ = self._cts_vec.update_and_mask(s_all, self._obs)
             is_preview = self._obs[:, REQUEST_STATE] == TEAM_PREVIEW
             flat_comps = encode_vec_rows(self._rows, self._offsets, is_preview)
 
@@ -523,6 +557,7 @@ def _step_to_next_move(
     policy: PolicyPlayer,
     *,
     max_switches: int = 3,
+    cts_pair: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None = None,
 ) -> ppk_py.Env | None:
     """Clone `env`, step by `(c0, c1)`, resolve up to `max_switches` greedy `forceSwitch`es,
     and return the resulting Move-turn `Env` (or `None` if battle ended/panicked)."""
@@ -538,13 +573,15 @@ def _step_to_next_move(
             ch0 = child.legal_choices(0)
             ch1 = child.legal_choices(1)
             a0 = a1 = None
+            o0_cts = cts_pair[0].observe(child, 0) if cts_pair is not None else None
+            o1_cts = cts_pair[1].observe(child, 1) if cts_pair is not None else None
             if ch0:
                 if len(ch0) == 1:
                     a0 = ch0[0]
                 else:
                     o0 = np.frombuffer(child.observation_array(0), dtype=np.float32).copy()
                     c0_arr = encode_env_actions(child, 0, o0)
-                    o0_in = observe_env_structured(child, 0, o0) if policy.needs_structured else o0
+                    o0_in = (o0_cts if o0_cts is not None else observe_env_structured(child, 0, o0)) if policy.needs_structured else o0
                     a0 = ch0[policy.act_single(o0_in, c0_arr)[0]]
             if ch1:
                 if len(ch1) == 1:
@@ -552,7 +589,7 @@ def _step_to_next_move(
                 else:
                     o1 = np.frombuffer(child.observation_array(1), dtype=np.float32).copy()
                     c1_arr = encode_env_actions(child, 1, o1)
-                    o1_in = observe_env_structured(child, 1, o1) if policy.needs_structured else o1
+                    o1_in = (o1_cts if o1_cts is not None else observe_env_structured(child, 1, o1)) if policy.needs_structured else o1
                     a1 = ch1[policy.act_single(o1_in, c1_arr)[0]]
             child.step(a0, a1)
     except Exception:
@@ -582,6 +619,7 @@ def collect_offpolicy_mc(
     weight: float = 3.0,
     max_decisions: int = 120,
     spread_aug_prob: float = 0.0,
+    cts: bool = False,
     verbose: bool = True,
 ) -> tuple[int, int]:
     """Stream C2: generate diverse off-policy & tactical child states from heuristics,
@@ -640,9 +678,18 @@ def collect_offpolicy_mc(
             opp_side = 1 - my_side
 
         opp_ckpt = rng.choice(opp_players) if (kind == "ckpt" and opp_players) else base_player
-        candidates: list[tuple[ppk_py.Env, list[dict[str, Any]] | None, list[dict[str, Any]] | None]] = []
+        opp_uses_cts = bool(cts if opp_ckpt is base_player else getattr(opp_ckpt.agent, "cts", False))
+        candidates: list[tuple[
+            ppk_py.Env,
+            list[dict[str, Any]] | None,
+            list[dict[str, Any]] | None,
+            SingleEnvCTSTracker | None,
+            SingleEnvCTSTracker | None,
+        ]] = []
         tr0 = SpreadBeliefTracker() if spread_aug_prob > 0.0 else None
         tr1 = SpreadBeliefTracker() if spread_aug_prob > 0.0 else None
+        cts0 = SingleEnvCTSTracker() if cts else None
+        cts1 = SingleEnvCTSTracker() if cts else None
 
         for _ in range(max_decisions):
             if host is not None:
@@ -652,19 +699,24 @@ def collect_offpolicy_mc(
             elif env.done:
                 break
 
+            s_cts_step: tuple[StructuredObs, StructuredObs] | None = None
+            if cts0 is not None and cts1 is not None:
+                s_cts_step = (cts0.observe(env, 0), cts1.observe(env, 1))
             if tr0 is not None and tr1 is not None:
-                tr0.observe(env, 0)
-                tr1.observe(env, 1)
+                tr0.observe(env, 0, cts_tracker=cts0)
+                tr1.observe(env, 1, cts_tracker=cts1)
 
             both_move = env.request_state(0) == "move" and env.request_state(1) == "move"
             my_choices = env.legal_choices(my_side)
             opp_choices = env.legal_choices(opp_side)
 
             if both_move and rng.random() < 0.65:
+                c0_snap = cts0.snapshot() if cts0 is not None else None
+                c1_snap = cts1.snapshot() if cts1 is not None else None
                 if tr0 is not None and tr1 is not None and rng.random() < spread_aug_prob:
-                    candidates.append((env.clone(), tr1.sample_posterior(rng), tr0.sample_posterior(rng)))
+                    candidates.append((env.clone(), tr1.sample_posterior(rng), tr0.sample_posterior(rng), c0_snap, c1_snap))
                 else:
-                    candidates.append((env.clone(), None, None))
+                    candidates.append((env.clone(), None, None, c0_snap, c1_snap))
 
             # Pick actions to advance this off-policy state generator battle
             idx_me = -1
@@ -676,7 +728,10 @@ def collect_offpolicy_mc(
                 else:
                     o_f = np.frombuffer(env.observation_array(my_side), dtype=np.float32).copy()
                     o_c = encode_env_actions(env, my_side, o_f)
-                    o_in = observe_env_structured(env, my_side, o_f) if base_player.needs_structured else o_f
+                    if base_player.needs_structured:
+                        o_in = s_cts_step[my_side] if s_cts_step is not None else observe_env_structured(env, my_side, o_f)
+                    else:
+                        o_in = o_f
                     idx_me = base_player.act_single(o_in, o_c)[0]
                 c_me = my_choices[idx_me]
 
@@ -686,7 +741,14 @@ def collect_offpolicy_mc(
                 else:
                     o_f = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
                     o_c = encode_env_actions(env, opp_side, o_f)
-                    o_in = observe_env_structured(env, opp_side, o_f) if opp_ckpt.needs_structured else o_f
+                    if opp_ckpt.needs_structured:
+                        o_in = (
+                            s_cts_step[opp_side]
+                            if (opp_uses_cts and s_cts_step is not None)
+                            else observe_env_structured(env, opp_side, o_f)
+                        )
+                    else:
+                        o_in = o_f
                     c_opp = opp_choices[opp_ckpt.act_single(o_in, o_c)[0]]
 
             # Also occasionally branch one off-policy (exploratory_me, opp) 1-ply child state!
@@ -694,12 +756,15 @@ def collect_offpolicy_mc(
                 alt_me = rng.choice(my_choices)
                 alt_opp = c_opp if c_opp is not None else rng.choice(opp_choices)
                 cc0, cc1 = (alt_me, alt_opp) if my_side == 0 else (alt_opp, alt_me)
-                ch = _step_to_next_move(env, cc0, cc1, greedy_player)
+                ch_cts = (cts0.snapshot(), cts1.snapshot()) if (cts0 is not None and cts1 is not None) else None
+                ch = _step_to_next_move(env, cc0, cc1, greedy_player, cts_pair=ch_cts)
                 if ch is not None:
+                    c0_ch = ch_cts[0] if ch_cts is not None else None
+                    c1_ch = ch_cts[1] if ch_cts is not None else None
                     if tr0 is not None and tr1 is not None and rng.random() < spread_aug_prob:
-                        candidates.append((ch, tr1.sample_posterior(rng), tr0.sample_posterior(rng)))
+                        candidates.append((ch, tr1.sample_posterior(rng), tr0.sample_posterior(rng), c0_ch, c1_ch))
                     else:
-                        candidates.append((ch, None, None))
+                        candidates.append((ch, None, None, c0_ch, c1_ch))
 
             try:
                 if host is not None:
@@ -716,12 +781,17 @@ def collect_offpolicy_mc(
             continue
         k_take = min(len(candidates), samples_per_battle, positions - labeled)
         picked = rng.sample(candidates, k_take)
-        for st_env, sp0, sp1 in picked:
+        for st_env, sp0, sp1, c_tr0, c_tr1 in picked:
             if sp0 is not None and sp1 is not None:
                 st_env.set_spreads(0, sp0)
                 st_env.set_spreads(1, sp1)
-            co0, co1 = _observe_pair(st_env)
-            z_mc0 = mc_labeler.label(st_env)
+            if c_tr0 is not None and c_tr1 is not None:
+                co0 = c_tr0.observe(st_env, 0)
+                co1 = c_tr1.observe(st_env, 1)
+                z_mc0 = mc_labeler.label(st_env, cts0=c_tr0, cts1=c_tr1)
+            else:
+                co0, co1 = _observe_pair(st_env)
+                z_mc0 = mc_labeler.label(st_env)
             buf.add_pair(
                 co0, co1,
                 target0=z_mc0, target1=-z_mc0,
@@ -821,6 +891,10 @@ def collect_search_and_child_mc(
             env = ppk_py.Env(random_seed(rng), t1, t2)
 
         opp_ckpt = rng.choice(opp_players) if (kind == "ckpt" and opp_players) else base_player
+        use_cts = bool(searcher.cfg.cts)
+        opp_uses_cts = bool(use_cts if opp_ckpt is base_player else getattr(opp_ckpt.agent, "cts", False))
+        cts0 = SingleEnvCTSTracker() if use_cts else None
+        cts1 = SingleEnvCTSTracker() if use_cts else None
         traj: list[tuple[StructuredObs, StructuredObs, float]] = []  # (o0, o1, v_search_for_p0)
         child_budget = children_per_battle if mc_labeler is not None else 0
         panicked = False
@@ -832,6 +906,10 @@ def collect_search_and_child_mc(
                 env = host.env(0)
             elif env.done:
                 break
+
+            s_cts_step: tuple[StructuredObs, StructuredObs] | None = None
+            if cts0 is not None and cts1 is not None:
+                s_cts_step = (cts0.observe(env, 0), cts1.observe(env, 1))
 
             my_choices = env.legal_choices(my_side)
             opp_choices = env.legal_choices(opp_side)
@@ -845,7 +923,7 @@ def collect_search_and_child_mc(
                 res_me = searcher.decide(env, my_side, my_choices)
                 c_me = res_me.choice
                 if both_move and res_me.leaves > 0:
-                    o0, o1 = _observe_pair(env)
+                    o0, o1 = s_cts_step if s_cts_step is not None else _observe_pair(env)
                     v_raw = res_me.raw_value if res_me.raw_value is not None else res_me.value
                     v_s0 = float(np.clip(v_raw, -0.98, 0.98)) * (1.0 if my_side == 0 else -1.0)
                     traj.append((o0, o1, v_s0))
@@ -860,7 +938,14 @@ def collect_search_and_child_mc(
                     else:
                         o_f = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
                         o_c = encode_env_actions(env, opp_side, o_f)
-                        o_in = observe_env_structured(env, opp_side, o_f) if opp_ckpt.needs_structured else o_f
+                        if opp_ckpt.needs_structured:
+                            o_in = (
+                                s_cts_step[opp_side]
+                                if (opp_uses_cts and s_cts_step is not None)
+                                else observe_env_structured(env, opp_side, o_f)
+                            )
+                        else:
+                            o_in = o_f
                         c_opp = opp_choices[opp_ckpt.act_single(o_in, o_c)[0]]
 
             # Stream C: label 1-2 off-policy search-matrix child states from this Move turn via MC-R
@@ -877,10 +962,16 @@ def collect_search_and_child_mc(
                 alt_my = my_choices[int(rng.choice(res_me.candidates))]
                 alt_opp = c_opp if (c_opp is not None and rng.random() < 0.5) else rng.choice(opp_choices)
                 cc0, cc1 = (alt_my, alt_opp) if my_side == 0 else (alt_opp, alt_my)
-                child_env = _step_to_next_move(env, cc0, cc1, greedy_player)
+                ch_cts = (cts0.snapshot(), cts1.snapshot()) if (cts0 is not None and cts1 is not None) else None
+                child_env = _step_to_next_move(env, cc0, cc1, greedy_player, cts_pair=ch_cts)
                 if child_env is not None:
-                    co0, co1 = _observe_pair(child_env)
-                    z_mc0 = mc_labeler.label(child_env)
+                    if ch_cts is not None:
+                        co0 = ch_cts[0].observe(child_env, 0)
+                        co1 = ch_cts[1].observe(child_env, 1)
+                        z_mc0 = mc_labeler.label(child_env, cts0=ch_cts[0], cts1=ch_cts[1])
+                    else:
+                        co0, co1 = _observe_pair(child_env)
+                        z_mc0 = mc_labeler.label(child_env)
                     buf.add_pair(
                         co0, co1,
                         target0=z_mc0, target1=-z_mc0,
@@ -899,6 +990,8 @@ def collect_search_and_child_mc(
             except Exception:
                 panicked = True
                 break
+
+        searcher.clear_battle(host.env(0) if host is not None else env)
 
         if host is not None:
             if int(host.failed()[0]):
@@ -1375,6 +1468,15 @@ def main() -> None:
     ap.add_argument("--dataset", default="", help="existing dataset.pt to load (skips collection when set)")
     ap.add_argument("--collect-only", action="store_true", help="collect & save dataset.pt without training")
     ap.add_argument("--teams", default="meta", help="'meta', 'mix', 'random', or JSON pool path")
+    ap.add_argument("--meta-frac", type=float, default=0.7, help="meta fraction when --teams mix")
+    ap.add_argument("--mutate-frac", type=float, default=0.0, help="Nessie set-mutation fraction during collection")
+    ap.add_argument("--pool-size", type=int, default=2048, help="TeamPool size when --teams is mix/mutated")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="Closed Team Sheet mode (default: auto-enable if checkpoint was trained with --cts)")
+    ap.add_argument("--cts-prior", default="meta",
+                    help="CTS search world prior: 'meta', 'none' (zero prior for unseen formats), or JSON pool path")
+    ap.add_argument("--search-worlds", type=int, default=0,
+                    help="determinized search worlds in Stream B (0 = auto: 4 for CTS, 2 for OTS)")
     ap.add_argument("--opp-ckpts", nargs="*", default=[], help="opponent checkpoints / exploiter dirs for Stream A & B")
     ap.add_argument("--offpolicy-battles", type=int, default=8000, help="Stream A: clean strong symmetric battles (self + exploiters)")
     ap.add_argument("--offpolicy-mc-positions", type=int, default=4000, help="Stream C2: off-policy heuristic/perturbed/exploiter states labeled via MC-R")
@@ -1425,11 +1527,15 @@ def main() -> None:
     else:
         t_start = time.perf_counter()
         agent, _ = load_agent(args.checkpoint, dev)
-        team_pool, _ = build_team_pool(args.teams, rng)
+        use_cts = bool(getattr(agent, "cts", False)) if args.cts is None else bool(args.cts)
+        team_pool, _ = build_team_pool(
+            args.teams, rng, mutate_frac=args.mutate_frac, pool_size=args.pool_size, meta_frac=args.meta_frac,
+        )
         ckpt_paths = _discover_checkpoints(args.opp_ckpts, limit=12)
         print(
             f"Collecting value calibration dataset on {args.teams} "
-            f"(strong_vec={args.offpolicy_battles}, offpol_mc={args.offpolicy_mc_positions}, "
+            f"(mode={'CTS' if use_cts else 'OTS'}, meta_frac={args.meta_frac:.2f}, mutate={args.mutate_frac:.2f}, "
+            f"strong_vec={args.offpolicy_battles}, offpol_mc={args.offpolicy_mc_positions}, "
             f"search={args.search_battles}, opp_ckpts={len(ckpt_paths)}, mc_rollouts={args.mc_rollouts})",
             flush=True,
         )
@@ -1440,6 +1546,7 @@ def main() -> None:
             MCRolloutLabeler(
                 agent, dev, rollouts=args.mc_rollouts, threads=args.threads,
                 amp=args.amp, loops=loops, rng=random.Random(args.seed + 999),
+                cts=use_cts,
             )
             if (args.offpolicy_mc_positions > 0 or (args.search_battles > 0 and args.children_per_battle > 0))
             else None
@@ -1459,7 +1566,7 @@ def main() -> None:
                 buf, agent, agent, battles=n_self, team_pool=team_pool, device=dev, rng=rng,
                 next_battle_id=bid, envs=args.envs, threads=args.threads,
                 temp_me=1.0, temp_opp=1.0, perturb_me=0.0, perturb_opp=0.0,
-                amp=args.amp, loops=loops,
+                amp=args.amp, loops=loops, cts=use_cts,
             )
             print(f"  [Stream A] clean self-play: {done} battles ({len(buf)} samples)", flush=True)
 
@@ -1471,7 +1578,7 @@ def main() -> None:
                         buf, agent, om, battles=per_m, team_pool=team_pool, device=dev, rng=rng,
                         next_battle_id=bid, envs=args.envs, threads=args.threads,
                         temp_me=1.0, temp_opp=1.0, perturb_me=0.0, perturb_opp=0.0,
-                        amp=args.amp, loops=loops,
+                        amp=args.amp, loops=loops, cts=use_cts,
                     )
                     tot_c += done
                 print(f"  [Stream A] vs {len(opp_models)} strong opp ckpts: {tot_c} battles ({len(buf)} samples)", flush=True)
@@ -1485,7 +1592,7 @@ def main() -> None:
                 buf, base_player, mc_labeler,
                 positions=args.offpolicy_mc_positions, team_pool=team_pool,
                 opp_players=opp_players, rng=rng, next_battle_id=bid,
-                spread_aug_prob=args.world_spread_aug,
+                spread_aug_prob=args.world_spread_aug, cts=use_cts,
             )
             print(
                 f"  [Stream C2] complete in {time.perf_counter() - t_c2:.1f}s: "
@@ -1497,11 +1604,13 @@ def main() -> None:
         if args.search_battles > 0:
             t_b = time.perf_counter()
             val_agent = load_agent(args.search_value_ckpt, dev)[0] if args.search_value_ckpt else None
+            eff_worlds = args.search_worlds if args.search_worlds > 0 else (4 if use_cts else 2)
             scfg = SearchConfig(
-                top_k=8, opp_top_k=10, seeds=8, worlds=2, crn=True,
+                top_k=8, opp_top_k=10, seeds=max(8, eff_worlds * 2), worlds=eff_worlds, crn=True,
                 determinize=True, determinize_spreads=True,
                 opp_prior_weight=0.0, prior_bonus=0.03, opp_source="blend",
                 search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
+                cts=use_cts, cts_prior=args.cts_prior,
             )
             searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 555), value_agent=val_agent)
             s_done, c_pairs, bid = collect_search_and_child_mc(

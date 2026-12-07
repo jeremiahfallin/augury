@@ -22,6 +22,7 @@ import random
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -116,87 +117,22 @@ def _is_mega_stone_name(it: str) -> bool:
     return n.endswith("ite") or n.endswith("itex") or n.endswith("itey") or n.endswith("itez")
 
 
-@lru_cache(maxsize=1)
-def cts_dex_maps() -> CTSDexMaps:
-    """Build and cache exact `name <-> mon_id (+1)` maps and competitive set priors once."""
-    sup_path = ENGINE_DIR / "supported.json"
-    sup = json.loads(sup_path.read_text(encoding="utf-8")) if sup_path.is_file() else {}
-    sup_items: list[str] = list(sup.get("items") or ())
-    sup_abilities: list[str] = list(sup.get("abilities") or ())
-    sup_moves: list[str] = list(sup.get("moves") or ())
-    sup_species: list[str] = list(sup.get("species") or ())
-
-    # Also harvest every species/item/ability/move appearing in teams_meta.json
-    meta_sets_by_species: dict[str, list[dict[str, Any]]] = {}
-    sp_moves: dict[str, set[str]] = {}
-    sp_abilities: dict[str, set[str]] = {}
-    sp_items: dict[str, set[str]] = {}
-    extra_items: set[str] = set()
-    extra_abilities: set[str] = set()
-    extra_moves: set[str] = set()
-    extra_species: set[str] = set()
-
-    if META_POOL_PATH.is_file():
-        meta_teams, _ = load_teams_json(META_POOL_PATH)
-        for team in meta_teams:
-            for mon in team:
-                sp = _norm(mon.get("species"))
-                if not sp:
-                    continue
-                extra_species.add(mon["species"])
-                meta_sets_by_species.setdefault(sp, []).append(mon)
-                it = mon.get("item") or ""
-                ab = mon.get("ability") or ""
-                if it:
-                    extra_items.add(it)
-                    sp_items.setdefault(sp, set()).add(_norm(it))
-                if ab:
-                    extra_abilities.add(ab)
-                    sp_abilities.setdefault(sp, set()).add(_norm(ab))
-                for mv in mon.get("moves") or ():
-                    if mv:
-                        extra_moves.add(mv)
-                        sp_moves.setdefault(sp, set()).add(_norm(mv))
-
-    # 1. Direct dex_lookup for species (including otherFormes / Mega formes!) and moves
-    species_to_id: dict[str, int] = {}
-    id_to_species: dict[int, str] = {}
-    all_sp_names: set[str] = set(sup_species) | extra_species
-    for sp_name in list(all_sp_names):
-        try:
-            sd = ppk_py.species_data(sp_name)
-        except Exception:
-            continue
-        all_sp_names.add(sd["name"])
-        for of in sd.get("otherFormes") or ():
-            all_sp_names.add(of)
-    for sp_name in sorted(all_sp_names):
-        idx = ppk_py.dex_lookup("species", _norm(sp_name))
-        if idx is not None and idx > 0:
-            n = _norm(sp_name)
-            species_to_id[n] = int(idx)
-            id_to_species.setdefault(int(idx), n)
-
-    move_to_id: dict[str, int] = {}
-    id_to_move: dict[int, str] = {}
-    for mv_name in sorted(set(sup_moves) | extra_moves):
-        n = _norm(mv_name)
-        idx = ppk_py.dex_lookup("move", n)
-        if idx is not None and idx > 0:
-            move_to_id[n] = int(idx)
-            id_to_move.setdefault(int(idx), n)
-
-    # 2. Exact item & ability (+1) IDs probed via tiny dummy ppk_py.Env batches (~10ms once)
-    all_items = sorted({_norm(x): x for x in (list(sup_items) + list(extra_items)) if _norm(x)}.values())
-    all_abilities = sorted({_norm(x): x for x in (list(sup_abilities) + list(extra_abilities)) if _norm(x)}.values())
-    item_to_id: dict[str, int] = {}
-    id_to_item: dict[int, str] = {}
-    ability_to_id: dict[str, int] = {}
-    id_to_ability: dict[int, str] = {}
-
+def _probe_item_ability_ids(
+    items: list[str],
+    abilities: list[str],
+    item_to_id: dict[str, int],
+    id_to_item: dict[int, str],
+    ability_to_id: dict[str, int],
+    id_to_ability: dict[int, str],
+) -> None:
+    """Probe exact Rust R17 `mon_ids` (+1) indices for `items` and `abilities` via dummy `ppk_py.Env`."""
+    probe_items = sorted({_norm(x): x for x in items if _norm(x) and _norm(x) not in item_to_id}.values())
+    probe_abilities = sorted({_norm(x): x for x in abilities if _norm(x) and _norm(x) not in ability_to_id}.values())
+    n_probes = max(len(probe_items), len(probe_abilities))
+    if n_probes == 0:
+        return
     probe_species = "Dragonite"
     probe_move = "Protect"
-    n_probes = max(len(all_items), len(all_abilities))
     field_b = np.zeros(42, dtype=np.float32)
     ids_b = np.zeros((12, 10), dtype=np.int32)
     feats_b = np.zeros((12, 237), dtype=np.float32)
@@ -204,8 +140,8 @@ def cts_dex_maps() -> CTSDexMaps:
     dummy_t2 = [{"species": probe_species, "level": 50, "moves": [probe_move]}] * 6
 
     for start in range(0, n_probes, 6):
-        chunk_it = all_items[start : start + 6]
-        chunk_ab = all_abilities[start : start + 6]
+        chunk_it = probe_items[start : start + 6]
+        chunk_ab = probe_abilities[start : start + 6]
         team1 = []
         for j in range(6):
             it_str = chunk_it[j] if j < len(chunk_it) else ""
@@ -252,11 +188,187 @@ def cts_dex_maps() -> CTSDexMaps:
                     ability_to_id[n] = int(ids_b[0, 2])
                     id_to_ability.setdefault(int(ids_b[0, 2]), n)
 
+
+@lru_cache(maxsize=1)
+def _base_dex_id_maps() -> tuple[
+    dict[str, int], dict[int, str],
+    dict[str, int], dict[int, str],
+    dict[str, int], dict[int, str],
+    dict[str, int], dict[int, str],
+]:
+    """Build and cache canonical `name <-> mon_id (+1)` maps once from `supported.json` + `teams_meta.json`."""
+    sup_path = ENGINE_DIR / "supported.json"
+    sup = json.loads(sup_path.read_text(encoding="utf-8")) if sup_path.is_file() else {}
+    sup_items: list[str] = list(sup.get("items") or ())
+    sup_abilities: list[str] = list(sup.get("abilities") or ())
+    sup_moves: list[str] = list(sup.get("moves") or ())
+    sup_species: list[str] = list(sup.get("species") or ())
+
+    extra_items: set[str] = set()
+    extra_abilities: set[str] = set()
+    extra_moves: set[str] = set()
+    extra_species: set[str] = set()
+    if META_POOL_PATH.is_file():
+        meta_teams, _ = load_teams_json(META_POOL_PATH)
+        for team in meta_teams:
+            for mon in team:
+                if mon.get("species"):
+                    extra_species.add(mon["species"])
+                if mon.get("item"):
+                    extra_items.add(mon["item"])
+                if mon.get("ability"):
+                    extra_abilities.add(mon["ability"])
+                for mv in mon.get("moves") or ():
+                    if mv:
+                        extra_moves.add(mv)
+
+    # 1. Direct dex_lookup for species (including otherFormes / Mega formes!) and moves
+    species_to_id: dict[str, int] = {}
+    id_to_species: dict[int, str] = {}
+    all_sp_names: set[str] = set(sup_species) | extra_species
+    for sp_name in list(all_sp_names):
+        try:
+            sd = ppk_py.species_data(sp_name)
+        except Exception:
+            continue
+        all_sp_names.add(sd["name"])
+        for of in sd.get("otherFormes") or ():
+            all_sp_names.add(of)
+    for sp_name in sorted(all_sp_names):
+        idx = ppk_py.dex_lookup("species", _norm(sp_name))
+        if idx is not None and idx > 0:
+            n = _norm(sp_name)
+            species_to_id[n] = int(idx)
+            id_to_species.setdefault(int(idx), n)
+
+    move_to_id: dict[str, int] = {}
+    id_to_move: dict[int, str] = {}
+    for mv_name in sorted(set(sup_moves) | extra_moves):
+        n = _norm(mv_name)
+        idx = ppk_py.dex_lookup("move", n)
+        if idx is not None and idx > 0:
+            move_to_id[n] = int(idx)
+            id_to_move.setdefault(int(idx), n)
+
+    # 2. Exact item & ability (+1) IDs probed via tiny dummy ppk_py.Env batches (~10ms once)
+    item_to_id: dict[str, int] = {}
+    id_to_item: dict[int, str] = {}
+    ability_to_id: dict[str, int] = {}
+    id_to_ability: dict[int, str] = {}
+    _probe_item_ability_ids(
+        list(sup_items) + list(extra_items),
+        list(sup_abilities) + list(extra_abilities),
+        item_to_id, id_to_item, ability_to_id, id_to_ability,
+    )
     if not item_to_id or not ability_to_id:
         raise RuntimeError(
             f"cts_dex_maps() failed to probe item/ability IDs "
             f"(items={len(item_to_id)}, abilities={len(ability_to_id)})"
         )
+    return (
+        item_to_id, id_to_item,
+        ability_to_id, id_to_ability,
+        move_to_id, id_to_move,
+        species_to_id, id_to_species,
+    )
+
+
+def _normalize_prior_key(prior: str | Path | None) -> str:
+    if prior is None:
+        return "meta"
+    s = str(prior).strip()
+    low = s.lower()
+    if low in ("", "meta"):
+        return "meta"
+    if low in ("none", "off", "zero"):
+        return "none"
+    return str(Path(s).resolve())
+
+
+@lru_cache(maxsize=8)
+def _cts_dex_maps_cached(prior_key: str) -> CTSDexMaps:
+    (
+        b_item_to_id, b_id_to_item,
+        b_ability_to_id, b_id_to_ability,
+        b_move_to_id, b_id_to_move,
+        b_species_to_id, b_id_to_species,
+    ) = _base_dex_id_maps()
+
+    item_to_id = dict(b_item_to_id)
+    id_to_item = dict(b_id_to_item)
+    ability_to_id = dict(b_ability_to_id)
+    id_to_ability = dict(b_id_to_ability)
+    move_to_id = dict(b_move_to_id)
+    id_to_move = dict(b_id_to_move)
+    species_to_id = dict(b_species_to_id)
+    id_to_species = dict(b_id_to_species)
+
+    meta_sets_by_species: dict[str, list[dict[str, Any]]] = {}
+    sp_moves: dict[str, set[str]] = {}
+    sp_abilities: dict[str, set[str]] = {}
+    sp_items: dict[str, set[str]] = {}
+
+    pool_path: Path | None = None
+    if prior_key == "meta":
+        if META_POOL_PATH.is_file():
+            pool_path = META_POOL_PATH
+    elif prior_key != "none":
+        pool_path = Path(prior_key)
+        if not pool_path.is_file():
+            raise FileNotFoundError(f"CTS prior team pool not found: {pool_path}")
+
+    if pool_path is not None:
+        pool_teams, _ = load_teams_json(pool_path)
+        new_items: list[str] = []
+        new_abilities: list[str] = []
+        new_moves: set[str] = set()
+        new_species: set[str] = set()
+        for team in pool_teams:
+            for mon in team:
+                sp_raw = mon.get("species") or ""
+                sp = _norm(sp_raw)
+                if not sp:
+                    continue
+                if sp not in species_to_id:
+                    new_species.add(sp_raw)
+                meta_sets_by_species.setdefault(sp, []).append(mon)
+                it = mon.get("item") or ""
+                ab = mon.get("ability") or ""
+                if it:
+                    sp_items.setdefault(sp, set()).add(_norm(it))
+                    if _norm(it) not in item_to_id:
+                        new_items.append(it)
+                if ab:
+                    sp_abilities.setdefault(sp, set()).add(_norm(ab))
+                    if _norm(ab) not in ability_to_id:
+                        new_abilities.append(ab)
+                for mv in mon.get("moves") or ():
+                    if mv:
+                        sp_moves.setdefault(sp, set()).add(_norm(mv))
+                        if _norm(mv) not in move_to_id:
+                            new_moves.add(mv)
+        # Register any brand-new Reg M-D species/moves/items/abilities not yet in supported.json
+        for sp_name in sorted(new_species):
+            cands = [sp_name]
+            try:
+                sd = ppk_py.species_data(sp_name)
+                cands.extend(sd.get("otherFormes") or ())
+            except Exception:
+                pass
+            for cand in cands:
+                idx = ppk_py.dex_lookup("species", _norm(cand))
+                if idx is not None and idx > 0:
+                    n = _norm(cand)
+                    species_to_id[n] = int(idx)
+                    id_to_species.setdefault(int(idx), n)
+        for mv_name in sorted(new_moves):
+            n = _norm(mv_name)
+            idx = ppk_py.dex_lookup("move", n)
+            if idx is not None and idx > 0:
+                move_to_id[n] = int(idx)
+                id_to_move.setdefault(int(idx), n)
+        if new_items or new_abilities:
+            _probe_item_ability_ids(new_items, new_abilities, item_to_id, id_to_item, ability_to_id, id_to_ability)
 
     banner_ids = frozenset(
         ability_to_id[n] for n in SWITCH_IN_BANNER_ABILITIES if n in ability_to_id
@@ -284,6 +396,17 @@ def cts_dex_maps() -> CTSDexMaps:
         all_supported_items=tuple(sorted(item_to_id)),
         all_supported_abilities=tuple(sorted(ability_to_id)),
     )
+
+
+def cts_dex_maps(prior: str | Path | None = "meta") -> CTSDexMaps:
+    """Build and cache exact `name <-> mon_id (+1)` maps and pluggable set priors.
+
+    Args:
+        prior: `"meta"` (Reg M-C pool, default), `"none"` (zero team-sheet prior — pure neural
+            CTS heads + Pokédex/supported fallback for Day-1 unseen formats like Reg M-D), or a
+            path to a JSON team pool file (e.g. a Reg M-D tournament pool).
+    """
+    return _cts_dex_maps_cached(_normalize_prior_key(prior))
 
 
 @dataclass
@@ -722,6 +845,7 @@ def sample_cts_world_sets(
     move_logits: np.ndarray | None = None,
     row_by_ti: dict[int, int] | None = None,
     temp: float = 1.0,
+    cts_prior: str | Path | None = "meta",
 ) -> list[dict[str, Any]]:
     """Sample a 100% honest hypothetical opponent team consistent with all public CTS reveals.
 
@@ -732,12 +856,13 @@ def sample_cts_world_sets(
         item_logits / ability_logits / move_logits: optional neural CTS aux head outputs
             `[6, VOCAB]` aligned with `foe_entries` rows `0..5`.
         row_by_ti: mapping `foe_team_index -> foe_row (0..5)` in the current observation.
+        cts_prior: `"meta"`, `"none"`, or a JSON team pool path for format-specific priors.
 
     Returns:
         List of complete set dicts `(species, item, ability, moves, level, gender)` ready to
         inject into a determinized search world (before `SpreadBeliefTracker` fills EV spreads).
     """
-    dex = cts_dex_maps()
+    dex = cts_dex_maps(cts_prior)
     out: list[dict[str, Any]] = []
     used_items: set[str] = set()  # respect VGC Item Clause across sampled world!
 

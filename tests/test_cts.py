@@ -272,3 +272,58 @@ def test_cts_search_bit_identical_zero_leakage_and_matches():
     opp_pol = PolicyPlayer(agent, "cpu", greedy=True, amp=False)
     res_p = eval_search_match(sa, opp_pol, battles=2, rng=random.Random(306), team_pool=pool, opp_cts=True)
     assert res_p["panics"] == 0 and res_p["decisions"] > 0
+
+
+def test_cts_pluggable_priors_none_and_custom_json(tmp_path: Path):
+    import json
+
+    dex_meta = cts_dex_maps("meta")
+    dex_none = cts_dex_maps("none")
+    assert len(dex_meta.meta_sets_by_species) > 0
+    assert dex_none.meta_sets_by_species == {}
+    assert dex_none.species_items == {}
+    assert dex_none.species_abilities == {}
+    assert dex_none.species_moves == {}
+    assert dex_none.item_to_id == dex_meta.item_to_id
+    assert dex_none.ability_to_id == dex_meta.ability_to_id
+    assert dex_none.move_to_id == dex_meta.move_to_id
+
+    # Custom Reg M-D style JSON pool loads ONLY its own sets (no Reg M-C leakage)
+    custom_team = _make_team_variant(1)
+    custom_path = tmp_path / "reg_md_sample.json"
+    custom_path.write_text(json.dumps({"teams": [custom_team]}), encoding="utf-8")
+    dex_custom = cts_dex_maps(custom_path)
+    assert set(dex_custom.meta_sets_by_species.keys()) == {
+        "dragonite", "gholdengo", "kingambit", "archaludon", "garchomp", "primarina",
+    }
+    assert dex_custom.species_items["dragonite"] == ["loadeddice"]
+    assert dex_custom.species_abilities["dragonite"] == ["innerfocus"]
+
+    # World sampling with cts_prior="none" honors revealed moves, Item Clause, and runs inside MatrixSearcher
+    t1 = _make_team_variant(0)
+    t2 = _make_team_variant(1)
+    env = ppk_py.Env("41,42,43,44", t1, t2)
+    env.step("team 1234", "team 1234")
+    tracker = SingleEnvCTSTracker()
+    tracker.observe(env, 0)
+    public_mons = [
+        {"species": m["species"], "level": 50, "gender": "", "teamIndex": i, "itemGone": False, "seenOnField": i < 2}
+        for i, m in enumerate(t2)
+    ]
+    sampled = sample_cts_world_sets(public_mons, tracker, random.Random(7), cts_prior="none")
+    assert len(sampled) == 6
+    items_used = [m["item"] for m in sampled if m["item"]]
+    assert len(items_used) == len(set(items_used)), "Item Clause violated under cts_prior='none'"
+    assert all(len(m["moves"]) == 4 for m in sampled)
+
+    agent = _tiny_cts_transformer(cts=True, aux_spec="all,cts").eval()
+    scfg = SearchConfig(
+        top_k=3, opp_top_k=3, seeds=4, worlds=2, crn=True,
+        cts=True, cts_prior="none", search_preview=False, threads=2, amp=False,
+    )
+    res = MatrixSearcher(agent, "cpu", scfg, rng=random.Random(8)).decide(env, side=0)
+    assert res.choice in env.legal_choices(0) and res.leaves > 0
+
+    # Verify non-repeating mix pool preserves full size cleanly with mutate_frac > 0
+    pool_mix, sp_mix = build_team_pool("mix", random.Random(9), mutate_frac=0.6, pool_size=64, meta_frac=0.25)
+    assert pool_mix is not None and len(pool_mix) == 64 and len(sp_mix) >= 20

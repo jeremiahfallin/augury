@@ -303,3 +303,65 @@ def test_vworld_training_autodetect_and_honest_search(tmp_path: Path):
     r_fast = s_fast.decide(env_fast, side=0)
     r_slow = s_slow.decide(env_slow, side=0)
     assert not np.allclose(r_fast.payoff_matrix, r_slow.payoff_matrix, atol=1e-6)
+
+
+def test_cts_value_ft_streams_and_critic_only(tmp_path: Path):
+    torch.manual_seed(0)
+    cts_agent = make_agent(AgentConfig(
+        arch="transformer", d_model=32, n_heads=4,
+        prelude_layers=1, core_layers=1, loops=2, pair_dim=16,
+        aux=auxiliary.parse_heads("all,cts"), cts=True,
+    )).eval()
+    ckpt_path = tmp_path / "cts_base.pt"
+    save_agent(ckpt_path, cts_agent, engine_commit="test")
+
+    rng = random.Random(51)
+    pool, _ = build_team_pool("mix", rng, mutate_frac=0.5, pool_size=32, meta_frac=0.5)
+    dev = torch.device("cpu")
+    buf = SampleBuffer()
+    bid = 0
+
+    done_a, bid = collect_offpolicy_vec(
+        buf, cts_agent, cts_agent, battles=4, team_pool=pool, device=dev, rng=rng,
+        next_battle_id=bid, envs=2, threads=2, amp=False, cts=True,
+    )
+    assert done_a == 4
+    base_player = PolicyPlayer(cts_agent, dev, greedy=False, amp=False)
+    mc_labeler = MCRolloutLabeler(cts_agent, dev, rollouts=4, threads=2, amp=False, rng=random.Random(52), cts=True)
+    c2_done, bid = collect_offpolicy_mc(
+        buf, base_player, mc_labeler,
+        positions=4, team_pool=pool, opp_players=[base_player],
+        rng=rng, next_battle_id=bid, samples_per_battle=2, cts=True, verbose=False,
+    )
+    assert c2_done == 4
+
+    scfg = SearchConfig(
+        top_k=3, opp_top_k=3, seeds=4, worlds=2, crn=True,
+        cts=True, cts_prior="none", search_preview=False, threads=2, amp=False,
+    )
+    searcher = MatrixSearcher(cts_agent, dev, scfg, rng=random.Random(53))
+    s_done, c_pairs, bid = collect_search_and_child_mc(
+        buf, searcher, base_player, mc_labeler,
+        battles=3, team_pool=pool, opp_players=[base_player],
+        rng=rng, next_battle_id=bid, children_per_battle=2, verbose=False,
+    )
+    assert s_done >= 2 and c_pairs >= 1
+
+    data = buf.to_dict()
+    assert len(data["target"]) % 2 == 0
+    # Strict CTS masking: most foe item/ability/move entries must stay 0 (unrevealed)
+    assert (data["mon_ids"][:, 6:12, 1:7] == 0).mean() > 0.50
+
+    out_c = tmp_path / "vcal_cts"
+    summary = train_value_ft(
+        ckpt_path, data, out_c, mode="critic-only", device=dev,
+        epochs=2, batch_pairs=8, val_focus="mc", val_frac=0.25, seed=54, amp=False,
+    )
+    loaded, info = load_agent(summary["best_path"], dev)
+    assert loaded.cts is True
+    assert info["value_ft_mode"] == "critic-only"
+    dec_searcher = MatrixSearcher(cts_agent, dev, scfg, rng=random.Random(55), value_agent=loaded)
+    env = ppk_py.Env("5,6,7,8", pool.team(0), pool.team(1))
+    env.step(env.legal_choices(0)[0], env.legal_choices(1)[0])
+    res = dec_searcher.decide(env, 0)
+    assert res.choice in env.legal_choices(0) and np.isfinite(res.value)

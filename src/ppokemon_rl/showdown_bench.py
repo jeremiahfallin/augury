@@ -383,7 +383,7 @@ def policy_decider(
         if searcher.value_world_stats:
             print(f"[search] V_world belief-conditioned leaf critic active ({value_checkpoint})", flush=True)
         if use_cts:
-            print("[search] Closed Team Sheet (CTS) honest masking & world sampling active", flush=True)
+            print(f"[search] Closed Team Sheet (CTS) honest masking & world sampling active (prior={search_cfg.cts_prior})", flush=True)
         stats = {"ms": 0.0, "decisions": 0, "leaves": 0}
 
         def decide_search(env: ppk_py.Env, side: int, choices: list[str]) -> str:
@@ -566,6 +566,8 @@ def main() -> None:
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = default)")
     ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
                     help="Closed Team Sheet mode (default: auto-enable if checkpoint was trained with --cts)")
+    ap.add_argument("--cts-prior", default="meta",
+                    help="CTS world-sampling prior: 'meta' (Reg M-C pool), 'none' (zero prior for unseen formats like Reg M-D), or a JSON pool path")
     ap.add_argument("--search-cts-temp", type=float, default=1.0, help="temperature for neural CTS world sampling")
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
     ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions for `side` in matrix search")
@@ -638,6 +640,7 @@ def main() -> None:
             loops=args.loops or None,
             cts=bool(args.cts) if args.cts is not None else False,
             cts_belief_temp=args.search_cts_temp,
+            cts_prior=args.cts_prior,
         )
 
     if args.checkpoint == "random":
@@ -667,6 +670,7 @@ def main() -> None:
             "depth2_cells": search_cfg.depth2_cells, "depth2_k": search_cfg.depth2_k,
             "depth2_seeds": search_cfg.depth2_seeds,
             "search_preview": search_cfg.search_preview,
+            "cts_prior": search_cfg.cts_prior,
             "value_checkpoint": args.search_value_ckpt,
         }
     (out / "config.json").write_text(json.dumps(config, indent=1))

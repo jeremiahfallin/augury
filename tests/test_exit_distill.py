@@ -170,3 +170,58 @@ def test_collect_merge_and_train_exit_distill(tmp_path: Path):
     assert rep_summary["replay_samples"] == len(d2["v_target"])
     assert rep_summary["best"]["nash_kl"] <= rep_summary["baseline"]["nash_kl"]
     assert rep_summary["best"]["entropy"] >= 0.0
+
+
+def test_cts_exit_collect_anchor_and_train_preserves_belief_heads(tmp_path: Path):
+    torch.manual_seed(0)
+    cts_agent = make_agent(AgentConfig(
+        arch="transformer", d_model=32, n_heads=4,
+        prelude_layers=1, core_layers=1, loops=2, pair_dim=16,
+        aux=auxiliary.parse_heads("all,cts"), cts=True,
+    )).eval()
+    ckpt_path = tmp_path / "cts_base.pt"
+    save_agent(ckpt_path, cts_agent, engine_commit="test")
+
+    dev = torch.device("cpu")
+    pool, _ = build_team_pool("meta", random.Random(71))
+    scfg = SearchConfig(
+        top_k=3, opp_top_k=3, seeds=4, worlds=2, crn=True,
+        determinize=True, determinize_spreads=True, belief_tracking=True,
+        cts=True, cts_prior="none", search_preview=False, threads=2, amp=False,
+    )
+    searcher = MatrixSearcher(cts_agent, dev, scfg, rng=random.Random(72))
+    opp_player = PolicyPlayer(cts_agent, "cpu", greedy=False, amp=False)
+
+    buf = SearchNashBuffer()
+    b_done, _ = collect_search_nash(
+        buf, searcher, battles=4, team_pool=pool, opp_players=[opp_player],
+        rng=random.Random(73), self_frac=0.5, ckpt_frac=0.25, verbose=False,
+    )
+    assert b_done == 4 and len(buf) >= 6
+    data = buf.to_dict()
+    # CTS observations must have unrevealed foe moves/items/abilities masked to 0
+    assert (data["mon_ids"][:, 6:12, 1:7] == 0).mean() > 0.50
+
+    anchor = collect_anchor_rollout(
+        cts_agent, device=dev, teams="mix", rng=random.Random(74),
+        envs=4, rounds=6, threads=2, amp=False, meta_frac=0.5, mutate_frac=0.5, pool_size=32, cts=True,
+    )
+    assert len(anchor) >= 8
+    assert anchor.targets is not None and anchor.targets.foe_item is not None
+    assert anchor.targets.foe_ability is not None and anchor.targets.foe_moves is not None
+
+    out_dir = tmp_path / "exit_cts"
+    before_mv = cts_agent.aux["foe_moves"].weight.detach().clone()
+    summary = train_exit_distill(
+        ckpt_path, data, out_dir,
+        device=dev, epochs=3, batch_size=8, lr=2e-3, lr_end=2e-4,
+        target_temp=0.5, kl_coef=0.2, vf_coef=0.5, opp_coef=0.3,
+        anchor_coef=0.5, aux_coef=0.25, anchor_rollout=anchor,
+        val_frac=0.25, seed=75, amp=False,
+    )
+    loaded, _ = load_agent(summary["best_path"], dev)
+    assert loaded.cts is True
+    assert set(loaded.aux.keys()) == set(auxiliary.ALL_HEADS.keys())
+    # CTS belief heads must stay finite and receive real anchor gradients!
+    assert torch.isfinite(loaded.aux["foe_moves"].weight).all()
+    assert not torch.allclose(loaded.aux["foe_moves"].weight, before_mv)

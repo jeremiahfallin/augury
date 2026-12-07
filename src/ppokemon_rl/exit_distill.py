@@ -40,6 +40,7 @@ from . import auxiliary
 from .actions import COMPONENTS, NULL, TEAM_PREVIEW, encode_env_actions
 from .agent import choice_logits, load_agent, pad_choices, save_agent
 from .arena import Arena, PolicyPlayer, normalize_builtin_opponent
+from .cts import SingleEnvCTSTracker
 from .engine import engine_commit, random_seed
 from .features import REQUEST_STATE, check_engine
 from .ppo import Config as PPOConfig
@@ -306,6 +307,11 @@ def collect_search_nash(
             opp_side = 1 - my_side
 
         opp_ckpt = rng.choice(opp_players) if (mode == "ckpt" and opp_players) else None
+        use_cts = bool(searcher.cfg.cts)
+        opp_uses_cts = bool(
+            use_cts if opp_ckpt is None else getattr(opp_ckpt.agent, "cts", False)
+        )
+        cts_tr = (SingleEnvCTSTracker(), SingleEnvCTSTracker()) if use_cts else None
         # Per-side trajectory buffer: (obs, comps, cands, nash_probs, opp_comps, opp_act, v_search)
         traj: dict[int, list[tuple[StructuredObs, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int, float]]] = {
             0: [], 1: [],
@@ -324,13 +330,26 @@ def collect_search_nash(
             ch0, ch1 = env.legal_choices(0), env.legal_choices(1)
             both_move = (r0 == "move" and r1 == "move")
 
+            # Advance CTS reveal trackers on EVERY step (Team Preview, forceSwitch, Move) so zero reveals are lost
+            f_step: dict[int, np.ndarray] = {}
+            s_step: dict[int, StructuredObs] = {}
+            if cts_tr is not None:
+                sides_tr = (0, 1) if mode != "builtin" else (my_side,)
+                for s in sides_tr:
+                    f_s = np.frombuffer(env.observation_array(s), dtype=np.float32).copy()
+                    f_step[s] = f_s
+                    s_step[s] = cts_tr[s].observe(env, s, f_s)
+
             # Capture structured obs & comps BEFORE stepping when recording Move turns
             obs_cache: dict[int, tuple[StructuredObs, np.ndarray]] = {}
             if both_move:
                 sides_to_obs = (0, 1) if mode != "builtin" else (my_side,)
                 for s in sides_to_obs:
-                    f_s = np.frombuffer(env.observation_array(s), dtype=np.float32).copy()
-                    obs_cache[s] = (observe_env_structured(env, s, f_s), encode_env_actions(env, s, f_s))
+                    f_s = f_step.get(s)
+                    if f_s is None:
+                        f_s = np.frombuffer(env.observation_array(s), dtype=np.float32).copy()
+                    s_obs = s_step[s] if s in s_step else observe_env_structured(env, s, f_s)
+                    obs_cache[s] = (s_obs, encode_env_actions(env, s, f_s))
 
             if mode == "self_search":
                 res0 = searcher.decide(env, 0, ch0) if ch0 else None
@@ -369,9 +388,18 @@ def collect_search_nash(
                     if len(opp_ch) == 1:
                         idx_opp = 0
                     else:
-                        of_o = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
+                        of_o = f_step.get(opp_side)
+                        if of_o is None:
+                            of_o = np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy()
                         oc_o = encode_env_actions(env, opp_side, of_o)
-                        o_in = observe_env_structured(env, opp_side, of_o) if opp_ckpt.needs_structured else of_o
+                        if opp_ckpt.needs_structured:
+                            o_in = (
+                                s_step[opp_side]
+                                if (opp_uses_cts and opp_side in s_step)
+                                else observe_env_structured(env, opp_side, of_o)
+                            )
+                        else:
+                            o_in = of_o
                         idx_opp = int(opp_ckpt.act_single(o_in, oc_o)[0])
                     c_opp = opp_ch[idx_opp]
                 if both_move and res_me is not None and len(my_ch) > 1 and res_me.leaves > 0:
@@ -405,6 +433,8 @@ def collect_search_nash(
                 except Exception:
                     failed = True
                     break
+
+        searcher.clear_battle(host.env(0) if host is not None else env)
 
         if host is not None and int(host.failed()[0]):
             host.take_errors()
@@ -643,19 +673,28 @@ def collect_anchor_rollout(
     loops: int | None = None,
     meta_frac: float = 0.7,
     mutate_frac: float = 0.0,
+    pool_size: int = 2048,
+    cts: bool | None = None,
 ) -> Rollout:
-    """Collect a fresh on-policy `VecEnv` anchor rollout (Team Preview, force-switch, Move, full aux)."""
-    pool, species = build_team_pool(teams, rng, mutate_frac=mutate_frac, meta_frac=meta_frac)
-    overrides = build_species_overrides_list(envs, species, 0.0, rng)
+    """Collect a fresh on-policy `VecEnv` anchor rollout (Team Preview, force-switch, Move, full aux).
+
+    When `cts=True` (or auto-detected from `teacher.cts`), runs strictly CTS-masked `Arena` rollouts
+    whose ground-truth `cts_gt` targets automatically train & preserve the 3 neural CTS belief heads.
+    """
+    use_cts = bool(getattr(teacher, "cts", False)) if cts is None else bool(cts)
+    pool, species = build_team_pool(
+        teams, rng, mutate_frac=mutate_frac, pool_size=pool_size, meta_frac=meta_frac,
+    )
+    overrides = build_species_overrides_list(envs, species, mutate_frac, rng)
     player = PolicyPlayer(teacher, str(device), greedy=False, amp=amp, loops=loops)
     arena = Arena(
         envs, lambda _b: (player, player), rng, max_decisions=400,
         team_pool=pool, species_overrides=overrides, learner=player,
-        threads=threads, fast_rng=True,
+        threads=threads, fast_rng=True, cts=use_cts,
     )
     ppo_cfg = PPOConfig(
         envs=envs, rounds=rounds, device=str(device), amp=amp,
-        threads=threads, fast_rng=True, max_decisions=400,
+        threads=threads, fast_rng=True, max_decisions=400, cts=use_cts,
     )
     roll, _ = collect(arena, player, ppo_cfg, update_league_stats=False)
     return roll
@@ -951,8 +990,16 @@ def main() -> None:
     ap.add_argument("--teams", default="meta", help="'meta', 'mix', 'random', or JSON pool path")
     ap.add_argument("--meta-frac", type=float, default=0.7, help="meta fraction when --teams mix")
     ap.add_argument("--mutate-frac", type=float, default=0.0, help="Nessie-style mutation fraction during collection")
+    ap.add_argument("--pool-size", type=int, default=2048, help="TeamPool size during collection")
     ap.add_argument("--anchor-teams", default="meta", help="team pool for fresh VecEnv anchor rollout")
     ap.add_argument("--anchor-meta-frac", type=float, default=0.7, help="meta fraction when --anchor-teams mix")
+    ap.add_argument("--anchor-mutate-frac", type=float, default=0.0, help="Nessie/R05 mutation fraction for anchor rollout")
+    ap.add_argument("--anchor-pool-size", type=int, default=2048, help="TeamPool size for anchor rollout")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="Closed Team Sheet mode (default: auto-enable if checkpoint was trained with --cts)")
+    ap.add_argument("--cts-prior", default="meta",
+                    help="CTS search world prior: 'meta', 'none' (zero prior for unseen formats), or JSON pool path")
+    ap.add_argument("--search-cts-temp", type=float, default=1.0, help="temperature for neural CTS world sampling")
     ap.add_argument("--value-ckpt", default="", help="calibrated value critic checkpoint for Search v4 collection")
     ap.add_argument("--opp-ckpts", nargs="*", default=[], help="opponent checkpoints / exploiter dirs for collection")
     ap.add_argument("--battles", type=int, default=600, help="Search-Nash battles to collect per shard")
@@ -1022,8 +1069,11 @@ def main() -> None:
     else:
         t_start = time.perf_counter()
         agent, _ = load_agent(args.checkpoint, dev)
+        use_cts = bool(getattr(agent, "cts", False)) if args.cts is None else bool(args.cts)
         val_agent = load_agent(args.value_ckpt, dev)[0] if args.value_ckpt else None
-        team_pool, _ = build_team_pool(args.teams, rng, mutate_frac=args.mutate_frac, meta_frac=args.meta_frac)
+        team_pool, _ = build_team_pool(
+            args.teams, rng, mutate_frac=args.mutate_frac, pool_size=args.pool_size, meta_frac=args.meta_frac,
+        )
         ckpt_paths = _discover_checkpoints(args.opp_ckpts, limit=12)
         opp_players = [
             PolicyPlayer(load_agent(p, dev)[0], str(dev), greedy=False, amp=args.amp, loops=loops)
@@ -1041,10 +1091,12 @@ def main() -> None:
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,
             search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
+            cts=use_cts, cts_belief_temp=args.search_cts_temp, cts_prior=args.cts_prior,
         )
         searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 777), value_agent=val_agent)
         print(
-            f"Collecting Search-Nash dataset on {args.teams} (meta_frac={args.meta_frac:.2f}, mutate={args.mutate_frac:.2f}): "
+            f"Collecting Search-Nash dataset on {args.teams} (mode={'CTS' if use_cts else 'OTS'}, "
+            f"cts_prior={args.cts_prior}, meta_frac={args.meta_frac:.2f}, mutate={args.mutate_frac:.2f}): "
             f"battles={args.battles} (self={args.self_frac:.0%}, ckpt={args.ckpt_frac:.0%}, opp_ckpts={len(opp_players)}, "
             f"value_ckpt={args.value_ckpt or 'native'})",
             flush=True,
@@ -1083,12 +1135,19 @@ def main() -> None:
     if args.anchor_coef > 0.0 and args.anchor_envs > 0 and args.anchor_rounds > 0:
         t_anc = time.perf_counter()
         teacher_anc, _ = load_agent(args.checkpoint, dev)
+        anc_cts = bool(getattr(teacher_anc, "cts", False)) if args.cts is None else bool(args.cts)
         anchor = collect_anchor_rollout(
             teacher_anc, device=dev, teams=args.anchor_teams, rng=random.Random(args.seed + 2025),
             envs=args.anchor_envs, rounds=args.anchor_rounds, threads=args.threads, amp=args.amp, loops=loops,
-            meta_frac=args.anchor_meta_frac,
+            meta_frac=args.anchor_meta_frac, mutate_frac=args.anchor_mutate_frac,
+            pool_size=args.anchor_pool_size, cts=anc_cts,
         )
-        print(f"Collected {len(anchor)} anchor frames on {args.anchor_teams} in {time.perf_counter() - t_anc:.1f}s", flush=True)
+        print(
+            f"Collected {len(anchor)} anchor frames on {args.anchor_teams} "
+            f"(mode={'CTS' if anc_cts else 'OTS'}, mutate={args.anchor_mutate_frac:.2f}) "
+            f"in {time.perf_counter() - t_anc:.1f}s",
+            flush=True,
+        )
 
     train_exit_distill(
         args.checkpoint, data, out_dir,
