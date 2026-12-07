@@ -19,6 +19,7 @@ import ppk_py
 import torch
 
 from .agent import load_agent
+from .cts_belief import load_belief_model
 from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent, summarize_match
 from .engine import engine_commit
 from .features import check_engine
@@ -168,6 +169,7 @@ def main() -> None:
     ap.add_argument("--search-depth2-seeds", type=int, default=4, help="CRN seeds per cell at ply 2")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
+    ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -230,9 +232,13 @@ def main() -> None:
             cts_prior=args.cts_prior,
         )
         val_agent = load_agent(args.search_value_ckpt, args.device)[0] if args.search_value_ckpt else None
+        belief_model = load_belief_model(args.search_belief_ckpt, args.device)[0] if args.search_belief_ckpt else None
         searcher = MatrixSearcher(
-            agent, args.device, scfg, rng=random.Random(args.seed + 777), value_agent=val_agent,
+            agent, args.device, scfg, rng=random.Random(args.seed + 777),
+            value_agent=val_agent, belief_model=belief_model,
         )
+        if belief_model is not None:
+            print(f"[search] Ataraxos autoregressive CTS belief model active ({args.search_belief_ckpt})", flush=True)
         if searcher.value_world_stats:
             print(f"[search] V_world belief-conditioned leaf critic active ({args.search_value_ckpt})", flush=True)
         for label, opp in targets:

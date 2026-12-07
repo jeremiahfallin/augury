@@ -402,9 +402,11 @@ class MatrixSearcher:
         rng: random.Random | None = None,
         value_agent: torch.nn.Module | None = None,
         value_world_stats: bool | None = None,
+        belief_model: torch.nn.Module | None = None,
     ):
         self.agent = agent.eval()
         self.value_agent = value_agent.eval() if value_agent is not None else self.agent
+        self.belief_model = belief_model.eval() if belief_model is not None else None
         self.device = torch.device(device)
         self.cfg = cfg or SearchConfig()
         self.rng = rng or random.Random(1)
@@ -680,6 +682,7 @@ class MatrixSearcher:
         cts_tracker: SingleEnvCTSTracker | None = None,
         cts_logits: dict[str, np.ndarray | None] | None = None,
         row_by_ti: dict[int, int] | None = None,
+        root_struct: StructuredObs | None = None,
     ) -> list[ppk_py.Env]:
         """Build `n_worlds` honest determinized clones of `env` (OTS or Closed Team Sheets):
 
@@ -786,6 +789,21 @@ class MatrixSearcher:
                     for _ in range(n_worlds)
                 ]
 
+        batched_cts_worlds: list[list[dict[str, Any]]] | None = None
+        if is_cts and self.belief_model is not None and root_struct is not None:
+            assert cts_tracker is not None and public_opp_mons is not None
+            batched_cts_worlds = self.belief_model.sample_worlds(
+                root_struct,
+                public_opp_mons,
+                cts_tracker,
+                row_by_ti,
+                n_worlds=n_worlds,
+                temp=cfg.cts_belief_temp,
+                cts_prior=cfg.cts_prior,
+                rng=self.rng,
+                amp=self.amp,
+            )
+
         world_envs = []
         for w in range(n_worlds):
             if is_cts or need_bench:
@@ -805,17 +823,20 @@ class MatrixSearcher:
 
                 if is_cts:
                     assert cts_tracker is not None and public_opp_mons is not None
-                    opp_w_sets = sample_cts_world_sets(
-                        public_opp_mons,
-                        cts_tracker,
-                        self.rng,
-                        item_logits=cts_logits.get("item") if cts_logits else None,
-                        ability_logits=cts_logits.get("ability") if cts_logits else None,
-                        move_logits=cts_logits.get("moves") if cts_logits else None,
-                        row_by_ti=row_by_ti,
-                        temp=cfg.cts_belief_temp,
-                        cts_prior=cfg.cts_prior,
-                    )
+                    if batched_cts_worlds is not None:
+                        opp_w_sets = batched_cts_worlds[w]
+                    else:
+                        opp_w_sets = sample_cts_world_sets(
+                            public_opp_mons,
+                            cts_tracker,
+                            self.rng,
+                            item_logits=cts_logits.get("item") if cts_logits else None,
+                            ability_logits=cts_logits.get("ability") if cts_logits else None,
+                            move_logits=cts_logits.get("moves") if cts_logits else None,
+                            row_by_ti=row_by_ti,
+                            temp=cfg.cts_belief_temp,
+                            cts_prior=cfg.cts_prior,
+                        )
                     # Replace every hidden opponent set field in `st_mod` so ZERO hidden info survives!
                     for i, m_mod in enumerate(opp_mons_mod):
                         cset = opp_w_sets[i]
@@ -1339,6 +1360,7 @@ class MatrixSearcher:
         world_envs = self._build_world_envs(
             env, opp_side, req_worlds, side=side, tracker=tracker,
             cts_tracker=me_cts, cts_logits=cts_logits, row_by_ti=row_by_ti,
+            root_struct=root_struct,
         )
         n_worlds = len(world_envs)
         seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))

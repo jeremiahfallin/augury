@@ -1206,6 +1206,7 @@ def train_value_ft(
     loops: int | None = None,
     world_stats: bool = False,
     world_stat_jitter: float = 0.0,
+    huber_delta: float = 0.0,
 ) -> dict[str, Any]:
     """Fine-tune `V_hat` on `data` in mode `'head'`, `'trunk-kl'`, or `'critic-only'`."""
     if mode not in ("head", "trunk-kl", "critic-only"):
@@ -1366,7 +1367,12 @@ def train_value_ft(
                             ref_logits, _, ref_pair = ref_agent(obs_t, aux=False, loops=loops)
 
                 v_f = vals.float()
-                val_loss = torch.sum(w_t * (v_f - y_t) ** 2) / torch.clamp(torch.sum(w_t), min=1e-6)
+                if huber_delta > 0.0:
+                    # MIRAS/Yaad robust Huber regression (2x scaled so |err|<=delta matches MSE curvature)
+                    err_elem = 2.0 * F.huber_loss(v_f, y_t, reduction="none", delta=float(huber_delta))
+                else:
+                    err_elem = (v_f - y_t) ** 2
+                val_loss = torch.sum(w_t * err_elem) / torch.clamp(torch.sum(w_t), min=1e-6)
                 sym_loss = torch.mean((v_f[0::2] + v_f[1::2]) ** 2)
                 loss = val_loss + sym_coef * sym_loss
 
@@ -1494,6 +1500,8 @@ def main() -> None:
     ap.add_argument("--lr-trunk", type=float, default=1e-5)
     ap.add_argument("--weight-decay", type=float, default=1e-3)
     ap.add_argument("--sym-coef", type=float, default=0.25)
+    ap.add_argument("--huber-delta", type=float, default=0.0,
+                    help="MIRAS/Yaad robust Huber delta on value targets (0.0 = MSE; e.g. 0.5–1.0 reduces crit/RNG outlier variance)")
     ap.add_argument("--pol-anchor", type=float, default=1.0)
     ap.add_argument("--source-weights", type=float, nargs=3, default=None,
                     help="override loss weights for (offpol, search_traj, child_mc)")
@@ -1657,6 +1665,7 @@ def main() -> None:
         loops=loops,
         world_stats=args.world_stats,
         world_stat_jitter=args.world_stat_jitter,
+        huber_delta=args.huber_delta,
     )
 
 

@@ -96,6 +96,9 @@ class Config:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float = 0.05  # stop an update's epochs early past this KL
+    magnet_coef: float = 0.0  # Ataraxos dynamic damping: initial KL weight toward EMA magnet policy (0 disables)
+    magnet_coef_end: float = 0.004  # final magnet KL weight annealed linearly alongside --lr -> --lr-end
+    magnet_tau: float = 0.98  # EMA decay for the moving magnet policy parameters per update
     eval_every: int = 10
     eval_battles: int = 400
     save_every: int = 25
@@ -263,7 +266,23 @@ def collect(
     return roll, stats
 
 
-def ppo_update(agent: torch.nn.Module, opt: torch.optim.Optimizer, roll: Rollout, cfg: Config) -> dict:
+def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, tau: float) -> None:
+    """In-place exponential moving average update: `ema <- tau * ema + (1 - tau) * model`."""
+    alpha = 1.0 - float(tau)
+    with torch.no_grad():
+        for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+            p_ema.lerp_(p, alpha)
+
+
+def ppo_update(
+    agent: torch.nn.Module,
+    opt: torch.optim.Optimizer,
+    roll: Rollout,
+    cfg: Config,
+    *,
+    magnet_agent: torch.nn.Module | None = None,
+    magnet_coef: float = 0.0,
+) -> dict:
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
     adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda)
@@ -307,6 +326,20 @@ def ppo_update(agent: torch.nn.Module, opt: torch.optim.Optimizer, roll: Rollout
             policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a).mean()
             value_loss = 0.5 * (value - ret[mb]).pow(2).mean()
             loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy
+            if magnet_agent is not None and magnet_coef > 0.0:
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        m_logits, _, m_pair = magnet_agent(obs_mb)
+                    m_scores = choice_logits(
+                        m_logits.float(), comps[mb, :width], n_legal[mb], m_pair.float(), magnet_agent.pair_emb,
+                    )
+                    m_logp = torch.log_softmax(m_scores, 1)
+                legal_m = torch.isfinite(logp_all)
+                p_cur = torch.where(legal_m, logp_all.exp(), 0.0)
+                kl_diff = torch.where(legal_m, logp_all - m_logp, 0.0)
+                magnet_kl = (p_cur * kl_diff).sum(dim=1).mean()
+                loss = loss + magnet_coef * magnet_kl
+                stats.setdefault("magnet_kl", []).append(magnet_kl.item())
             if targets is not None:
                 aux = auxiliary.losses(aux_out, {k: v[mb] for k, v in targets.items()})
                 loss = loss + cfg.aux_coef * auxiliary.total(aux)
@@ -674,17 +707,28 @@ def main() -> None:
     tourney_ledger = TournamentLedger(teams=eval_teams_name) if cfg.tourney_every > 0 else None
     can_refresh = cfg.refresh_every > 0 and (cfg.mutate_frac > 0 or cfg.teams in ("mix", "vgc", "vgc_mix"))
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
+    magnet_agent: torch.nn.Module | None = None
+    if cfg.magnet_coef > 0.0:
+        magnet_agent = copy.deepcopy(agent).eval()
+        for p in magnet_agent.parameters():
+            p.requires_grad_(False)
+        log(f"Dynamic damping enabled: magnet_coef={cfg.magnet_coef}->{cfg.magnet_coef_end}, tau={cfg.magnet_tau}")
     total_decisions = 0
     t_start = time.perf_counter()
 
     for update in range(1, cfg.updates + 1):
-        lr = cfg.lr + (cfg.lr_end - cfg.lr) * (update - 1) / max(cfg.updates - 1, 1)
+        frac = (update - 1) / max(cfg.updates - 1, 1)
+        lr = cfg.lr + (cfg.lr_end - cfg.lr) * frac
+        magnet_coef_t = max(0.0, cfg.magnet_coef + (cfg.magnet_coef_end - cfg.magnet_coef) * frac) if magnet_agent is not None else 0.0
         for group in opt.param_groups:
             group["lr"] = lr
         t0 = time.perf_counter()
         roll, stats = collect(arena, learner, cfg)
         t1 = time.perf_counter()
-        stats |= ppo_update(agent, opt, roll, cfg)
+        stats |= ppo_update(agent, opt, roll, cfg, magnet_agent=magnet_agent, magnet_coef=magnet_coef_t)
+        if magnet_agent is not None:
+            update_ema(magnet_agent, agent, cfg.magnet_tau)
+            stats["magnet_coef"] = magnet_coef_t
         t2 = time.perf_counter()
         total_decisions += len(roll)
         stats |= {"update": update, "lr": lr, "decisions": len(roll), "total_decisions": total_decisions,

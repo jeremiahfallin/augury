@@ -40,6 +40,7 @@ from .actions import encode_env_actions
 from .agent import load_agent
 from .arena import PolicyPlayer
 from .cts import SingleEnvCTSTracker
+from .cts_belief import load_belief_model
 from .engine import active_format_id, engine_commit, random_seed
 from .features import check_engine
 from .search import MatrixSearcher, SearchConfig
@@ -366,6 +367,7 @@ def policy_decider(
     search_cfg: SearchConfig | None = None,
     seed: int = 1,
     value_checkpoint: str = "",
+    belief_checkpoint: str = "",
     cts: bool | None = None,
 ) -> tuple[Decide, dict]:
     check_engine()
@@ -373,13 +375,17 @@ def policy_decider(
     use_cts = bool(getattr(agent, "cts", False)) if cts is None else bool(cts)
     info["_cts_active"] = use_cts
     val_agent = load_agent(value_checkpoint, device)[0] if value_checkpoint else None
+    belief_model = load_belief_model(belief_checkpoint, device)[0] if belief_checkpoint else None
     if getattr(agent, "needs_structured", False) or getattr(val_agent, "needs_structured", False):
         check_structured_engine()
     if search_cfg is not None:
         search_cfg.cts = use_cts
         searcher = MatrixSearcher(
-            agent, device, search_cfg, rng=random.Random(seed + 777), value_agent=val_agent,
+            agent, device, search_cfg, rng=random.Random(seed + 777),
+            value_agent=val_agent, belief_model=belief_model,
         )
+        if belief_model is not None:
+            print(f"[search] Ataraxos autoregressive CTS belief model active ({belief_checkpoint})", flush=True)
         if searcher.value_world_stats:
             print(f"[search] V_world belief-conditioned leaf critic active ({value_checkpoint})", flush=True)
         if use_cts:
@@ -594,6 +600,7 @@ def main() -> None:
     ap.add_argument("--search-depth2-seeds", type=int, default=4, help="CRN seeds per cell at ply 2")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
+    ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--save-replays", choices=("none", "losses", "all"), default="none",
@@ -648,7 +655,8 @@ def main() -> None:
     else:
         decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None,
                                       search_cfg=search_cfg, seed=args.seed,
-                                      value_checkpoint=args.search_value_ckpt, cts=args.cts)
+                                      value_checkpoint=args.search_value_ckpt,
+                                      belief_checkpoint=args.search_belief_ckpt, cts=args.cts)
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
@@ -672,6 +680,7 @@ def main() -> None:
             "search_preview": search_cfg.search_preview,
             "cts_prior": search_cfg.cts_prior,
             "value_checkpoint": args.search_value_ckpt,
+            "belief_checkpoint": args.search_belief_ckpt,
         }
     (out / "config.json").write_text(json.dumps(config, indent=1))
     print(f"Engine {config['engine_commit']}; {args.checkpoint} trained on {config['trained_on']}", flush=True)
