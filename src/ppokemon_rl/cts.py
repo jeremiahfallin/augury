@@ -50,6 +50,11 @@ _EV_MEGA = 4
 _EV_ITEM = 10
 _EV_ABILITY = 11
 
+# Strict upper bounds for valid +1 dex IDs (filters out flat R07 `NO_ID + 1 == 65536` sentinels!)
+_MOVE_VOCAB = int(ppk_py.MOVE_VOCAB)
+_ITEM_VOCAB = int(ppk_py.ITEM_VOCAB)
+_ABILITY_VOCAB = int(ppk_py.ABILITY_VOCAB)
+
 # Showdown/Champions abilities that publicly print an `|-ability|` banner upon entering the field.
 SWITCH_IN_BANNER_ABILITIES: frozenset[str] = frozenset({
     "intimidate", "drought", "drizzle", "sandstream", "snowwarning",
@@ -597,7 +602,7 @@ class VecCTSTracker:
             self.side_mask[opp_slots] = False
 
     def _add_revealed_move(self, slot: int, ti: int, mid: int) -> None:
-        if mid <= 0:
+        if mid <= 0 or mid >= _MOVE_VOCAB:
             return
         cnt = int(self.rev_move_cnt[slot, ti])
         row = self.rev_moves[slot, ti]
@@ -689,17 +694,19 @@ class VecCTSTracker:
                         continue
                     ti = int(ti_r[j])
                     arg = int(hist_r[h_i, 4])
-                    if kind == _EV_MOVE and arg > 0:
+                    if kind == _EV_MOVE and 0 < arg < _MOVE_VOCAB:
                         self._add_revealed_move(s, ti, arg)
-                    elif kind == _EV_ITEM and arg > 0:
+                    elif kind == _EV_ITEM and 0 < arg < _ITEM_VOCAB:
                         self.rev_item[s, ti] = arg
-                    elif kind == _EV_ABILITY and arg > 0:
+                    elif kind == _EV_ABILITY and 0 < arg < _ABILITY_VOCAB:
                         self.rev_ability[s, ti] = arg
                     elif kind == _EV_MEGA:
-                        if gt_item[r_idx, j] > 0:
-                            self.rev_item[s, ti] = gt_item[r_idx, j]
-                        if gt_ability[r_idx, j] > 0:
-                            self.rev_ability[s, ti] = gt_ability[r_idx, j]
+                        gi = int(gt_item[r_idx, j])
+                        ga = int(gt_ability[r_idx, j])
+                        if 0 < gi < _ITEM_VOCAB:
+                            self.rev_item[s, ti] = gi
+                        if 0 < ga < _ABILITY_VOCAB:
+                            self.rev_ability[s, ti] = ga
 
             # 2. Check per-row public R07 / active reveals and apply CTS mask
             for j in range(TEAM_SIZE):
@@ -709,19 +716,21 @@ class VecCTSTracker:
                 ti = int(ti_r[j])
                 if rq != TEAM_PREVIEW:
                     lm = int(last_mvs[r_idx, j])
-                    if lm > 0:
+                    if 0 < lm < _MOVE_VOCAB:
                         self._add_revealed_move(s, ti, lm)
                     ca = int(curr_abs[r_idx, j])
-                    if ca > 0:
+                    if 0 < ca < _ABILITY_VOCAB:
                         self.rev_ability[s, ti] = ca
                     if is_mega[r_idx, j]:
-                        if gt_item[r_idx, j] > 0:
-                            self.rev_item[s, ti] = gt_item[r_idx, j]
-                        if gt_ability[r_idx, j] > 0:
-                            self.rev_ability[s, ti] = gt_ability[r_idx, j]
+                        gi = int(gt_item[r_idx, j])
+                        ga = int(gt_ability[r_idx, j])
+                        if 0 < gi < _ITEM_VOCAB:
+                            self.rev_item[s, ti] = gi
+                        if 0 < ga < _ABILITY_VOCAB:
+                            self.rev_ability[s, ti] = ga
                     if is_active[r_idx, j]:
                         ab_gt = int(gt_ability[r_idx, j])
-                        if ab_gt in banner_ab:
+                        if ab_gt in banner_ab and 0 < ab_gt < _ABILITY_VOCAB:
                             self.rev_ability[s, ti] = ab_gt
 
                 ri = int(self.rev_item[s, ti])

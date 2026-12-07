@@ -342,3 +342,12 @@ def test_cts_pluggable_priors_none_and_custom_json(tmp_path: Path):
         assert all(len(mon["moves"]) == 4 for mon in tm)
         its = [mon["item"] for mon in tm if mon.get("item")]
         assert len(its) == len(set(its)), "VGC Item Clause violated in synthetic vgc_mix team"
+
+    # Regression test: flat R07 `NO_ID + 1 == 65536` sentinel in lastMove/currentAbility must not overflow int16!
+    from ppokemon_rl.features import R07_FOE_BASE, R07_FOE_STRIDE
+
+    flat_sentinel = np.frombuffer(env.observation_array(0), dtype=np.float32).copy()
+    flat_sentinel[R07_FOE_BASE + 1] = 65536.0
+    flat_sentinel[R07_FOE_BASE + 2] = 65536.0
+    s_sent = tracker.observe(env, 0, flat_sentinel)
+    assert int(s_sent.mon_ids[6, 2]) == 0 and int(s_sent.mon_ids[6, 3]) == 0
