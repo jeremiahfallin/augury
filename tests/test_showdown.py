@@ -127,8 +127,10 @@ def test_canonical_request_of_a_wait():
 
 
 def test_validator_refuses_battle_bond_greninja():
+    from ppokemon_rl.engine import greninja_bond_legal
+
     greninja = {"species": "Greninja", "ability": "Battle Bond", "moves": ["Surf"]}
-    assert validator_refuses(SETS[:2] + [greninja])
+    assert validator_refuses(SETS[:2] + [greninja]) is (not greninja_bond_legal())
     assert not validator_refuses(SETS[:2] + [dict(greninja, ability="Protean")])
     assert not validator_refuses(SETS)
 

@@ -25,6 +25,8 @@ import re
 
 import ppk_py
 
+from .engine import greninja_bond_legal
+
 STATS = ("hp", "atk", "def", "spa", "spd", "spe")
 
 
@@ -66,9 +68,11 @@ def pack_team(team: list[dict]) -> str:
 
 def validator_refuses(team: list[dict]) -> bool:
     """Teams the engine's generator makes but the server's team validator refuses. The bench
-    can't use them (poke-env never retries a refused challenge, so the run stalls). Battle Bond
-    Greninja: the validator turns it into Greninja-Bond (sim/team-validator.ts), which this
-    format doesn't have. About 1 team in 125 from `random_team`."""
+    can't use them (poke-env never retries a refused challenge, so the run stalls). Under Reg M-C,
+    Battle Bond Greninja rewrites to Greninja-Bond (`sim/team-validator.ts`), which M-C bans
+    (about 1 team in 125 from `random_team`). Under Reg M-D, Greninja-Bond is legal."""
+    if greninja_bond_legal():
+        return False
     return any(pack_name(s["species"]).lower() == "greninja" and pack_name(s["ability"]).lower() == "battlebond"
                for s in team)
 

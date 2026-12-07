@@ -40,7 +40,7 @@ from .actions import encode_env_actions
 from .agent import load_agent
 from .arena import PolicyPlayer
 from .cts import SingleEnvCTSTracker
-from .engine import engine_commit, random_seed
+from .engine import active_format_id, engine_commit, random_seed
 from .features import check_engine
 from .search import MatrixSearcher, SearchConfig
 from .showdown import (
@@ -57,7 +57,7 @@ from .showdown import (
 from .structured import check_structured_engine, observe_env_structured
 from .teams import META_POOL_PATH, build_team_pool, load_teams_json
 
-FORMAT = "gen9championsvgc2026regmc"
+FORMAT = active_format_id()
 DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
 OPPONENTS = {"random": RandomPlayer, "maxbp": MaxBasePowerPlayer, "heuristic": SimpleHeuristicsPlayer}
 

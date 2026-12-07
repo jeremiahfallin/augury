@@ -40,7 +40,8 @@ import torch
 
 from . import auxiliary
 from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
-                    masked_entropy, pad_choices, save_agent)
+                    masked_entropy, pad_choices, remap_state_dict_vocab, save_agent,
+                    sync_cts_aux_widths)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import ALL_BASELINES, play_match
@@ -439,6 +440,8 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
         ckpt_cfg.setdefault("arch", "mlp")
         ckpt_cfg.setdefault("world_stats", False)
         ckpt_cfg.setdefault("cts", False)
+        if "aux" in ckpt_cfg and ckpt_cfg["aux"]:
+            ckpt_cfg["aux"] = sync_cts_aux_widths(ckpt_cfg["aux"])
         normalized = dataclasses.asdict(AgentConfig(**ckpt_cfg))
         cur_cfg = dataclasses.asdict(agent.config)
         if normalized != cur_cfg:
@@ -454,25 +457,35 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
                     f"--resume checkpoint config {normalized} does not match current agent config "
                     f"{cur_cfg}"
                 )
+    remapped_model, remap_info = remap_state_dict_vocab(
+        ckpt["model"], agent, src_vocab=ckpt.get("dex_vocab"),
+    )
+    vocab_remapped = bool(remap_info.get("remapped"))
     if warm_aux_only:
-        incompat = agent.load_state_dict(ckpt["model"], strict=False)
+        incompat = agent.load_state_dict(remapped_model, strict=False)
         if incompat.unexpected_keys or any(not k.startswith("aux.") for k in incompat.missing_keys):
             raise SystemExit(
                 f"--resume warm-start mismatch: missing={incompat.missing_keys}, "
                 f"unexpected={incompat.unexpected_keys}"
             )
-        return {
+        out = {
             "update": ckpt.get("update"),
             "run": ckpt.get("run"),
             "optimizer": False,
             "warm_start_missing": list(incompat.missing_keys),
         }
-    agent.load_state_dict(ckpt["model"])
+        if vocab_remapped:
+            out["vocab_remapped"] = remap_info
+        return out
+    agent.load_state_dict(remapped_model)
     resumed_opt = False
-    if "optimizer" in ckpt:
+    if "optimizer" in ckpt and not vocab_remapped:
         opt.load_state_dict(ckpt["optimizer"])
         resumed_opt = True
-    return {"update": ckpt.get("update"), "run": ckpt.get("run"), "optimizer": resumed_opt}
+    out = {"update": ckpt.get("update"), "run": ckpt.get("run"), "optimizer": resumed_opt}
+    if vocab_remapped:
+        out["vocab_remapped"] = remap_info
+    return out
 
 
 def parse_args() -> Config:
@@ -588,8 +601,13 @@ def main() -> None:
     if cfg.resume:
         info = load_resume(cfg.resume, agent, opt, cfg.device)
         warm_note = f", fresh_aux={len(info['warm_start_missing'])} tensors" if info.get("warm_start_missing") else ""
+        remap = info.get("vocab_remapped")
+        remap_note = (
+            f", vocab_remapped(matched={remap['matched']}, added={remap['added']})"
+            if remap else ""
+        )
         log(f"Resumed from {cfg.resume} (run={info['run']}, update={info['update']}, "
-            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note})")
+            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note}{remap_note})")
 
     anchor_player = None
     anchor_label = None

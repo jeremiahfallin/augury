@@ -18,12 +18,15 @@ loss) for the side the observation is from.
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import ppk_py
 import torch
 from torch import nn
 
 from .actions import COMPONENTS, N_LOGITS, NULL
+from .engine import active_dex_vocab, infer_checkpoint_vocab
 from .features import TEAM_SIZE, ObsEncoder
 
 
@@ -183,10 +186,141 @@ def make_agent(config: AgentConfig | None = None) -> nn.Module:
     return agent
 
 
+_VOCAB_PARAM_NS: tuple[tuple[str, str], ...] = (
+    ("species_emb.weight", "species"),
+    ("item_emb.weight", "items"),
+    ("ability_emb.weight", "abilities"),
+    ("move_enc.id_emb.weight", "moves"),
+    ("cond_emb.weight", "conditions"),
+    ("aux.foe_item.weight", "items"),
+    ("aux.foe_item.bias", "items"),
+    ("aux.foe_ability.weight", "abilities"),
+    ("aux.foe_ability.bias", "abilities"),
+    ("aux.foe_moves.weight", "moves"),
+    ("aux.foe_moves.bias", "moves"),
+    ("encoder.embeddings.species.weight", "species"),
+    ("encoder.embeddings.item.weight", "items"),
+    ("encoder.embeddings.ability.weight", "abilities"),
+    ("encoder.embeddings.move.weight", "moves"),
+    ("encoder.embeddings.cond.weight", "conditions"),
+)
+
+_CTS_AUX_VOCAB_ATTR: dict[str, str] = {
+    "foe_item": "ITEM_VOCAB",
+    "foe_ability": "ABILITY_VOCAB",
+    "foe_moves": "MOVE_VOCAB",
+}
+
+
+def remap_state_dict_vocab(
+    state_dict: dict[str, torch.Tensor],
+    target_agent: nn.Module,
+    *,
+    src_vocab: dict[str, list[str]] | None = None,
+    dst_vocab: dict[str, list[str]] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Remap vocab-indexed embeddings and CTS heads by canonical Showdown ID across regulations.
+
+    When upgrading between regulations (e.g. Reg M-C -> Reg M-D), Rust `Dex::build()` adds new
+    species/items/abilities/moves/conditions in sorted order, both growing `*_VOCAB` and shifting
+    existing interned IDs. This copies every previously known entity's weights to its new index
+    while preserving `target_agent`'s fresh initialization for newly added entities.
+    """
+    target_sd = target_agent.state_dict()
+    vocab_keys = [(k, ns) for k, ns in _VOCAB_PARAM_NS if k in state_dict and k in target_sd]
+    if not vocab_keys:
+        return state_dict, {"remapped": False}
+
+    shape_mismatch = any(state_dict[k].shape != target_sd[k].shape for k, _ in vocab_keys)
+    dst = dst_vocab if dst_vocab is not None else active_dex_vocab()
+    src = src_vocab
+    if src is None and shape_mismatch:
+        src = infer_checkpoint_vocab(state_dict)
+
+    # Fast path: identical shapes and identical (or unrecorded) vocab tables -> no-op.
+    if not shape_mismatch:
+        if not src or not dst:
+            return state_dict, {"remapped": False}
+        relevant_ns = {ns for _, ns in vocab_keys}
+        if all(src.get(ns) == dst.get(ns) for ns in relevant_ns):
+            return state_dict, {"remapped": False}
+
+    if not src or not dst:
+        mismatched = [
+            f"{k}: ckpt={tuple(state_dict[k].shape)} vs engine={tuple(target_sd[k].shape)}"
+            for k, _ in vocab_keys
+            if state_dict[k].shape != target_sd[k].shape
+        ]
+        raise RuntimeError(
+            "Checkpoint vocab sizes differ from the active engine, and canonical vocab tables "
+            f"could not be resolved for remapping ({', '.join(mismatched)})."
+        )
+
+    out = dict(state_dict)
+    matched_counts: dict[str, int] = {}
+    added_counts: dict[str, int] = {}
+    remapped_keys: list[str] = []
+
+    for key, ns in vocab_keys:
+        src_t = state_dict[key]
+        dst_t = target_sd[key]
+        src_names = src.get(ns) or []
+        dst_names = dst.get(ns) or []
+        if src_t.shape == dst_t.shape and src_names == dst_names:
+            continue
+        if src_t.shape[1:] != dst_t.shape[1:]:
+            raise RuntimeError(
+                f"Cannot remap {key}: trailing dimensions differ "
+                f"({tuple(src_t.shape)} vs {tuple(dst_t.shape)})"
+            )
+        new_t = dst_t.detach().clone().to(device=src_t.device, dtype=src_t.dtype)
+        # Preserve row 0 (padding / unknown / none class weights & bias).
+        if src_t.shape[0] > 0 and new_t.shape[0] > 0:
+            new_t[0] = src_t[0]
+        old_idx_by_name = {name: i for i, name in enumerate(src_names) if i > 0 and name}
+        n_matched = 0
+        n_added = 0
+        for new_idx, name in enumerate(dst_names):
+            if new_idx == 0 or new_idx >= new_t.shape[0] or not name:
+                continue
+            old_idx = old_idx_by_name.get(name)
+            if old_idx is not None and old_idx < src_t.shape[0]:
+                new_t[new_idx] = src_t[old_idx]
+                n_matched += 1
+            else:
+                n_added += 1
+        out[key] = new_t
+        remapped_keys.append(key)
+        matched_counts[ns] = max(matched_counts.get(ns, 0), n_matched)
+        added_counts[ns] = max(added_counts.get(ns, 0), n_added)
+
+    return out, {
+        "remapped": bool(remapped_keys),
+        "keys": remapped_keys,
+        "matched": matched_counts,
+        "added": added_counts,
+    }
+
+
+def sync_cts_aux_widths(aux: dict[str, int] | None) -> dict[str, int]:
+    """Update CTS vocab-sized aux head widths (`foe_item`/`foe_ability`/`foe_moves`) to the active engine."""
+    out = dict(aux or {})
+    for name, attr in _CTS_AUX_VOCAB_ATTR.items():
+        if name in out:
+            out[name] = int(getattr(ppk_py, attr))
+    return out
+
+
 def save_agent(path: Path, agent: nn.Module, **extra) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    torch.save({"agent_config": asdict(agent.config), "model": agent.state_dict(), **extra}, tmp)
+    payload = {"agent_config": asdict(agent.config), "model": agent.state_dict()}
+    if "dex_vocab" not in extra:
+        vocab = active_dex_vocab()
+        if vocab:
+            payload["dex_vocab"] = vocab
+    payload.update(extra)
+    torch.save(payload, tmp)
     tmp.replace(path)
 
 
@@ -198,8 +332,16 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg.setdefault("arch", "mlp")  # pre-R17 checkpoints were flat-obs MLPs
     cfg.setdefault("world_stats", False)  # pre-V_world checkpoints have no foe stat adapter
     cfg.setdefault("cts", False)  # pre-CTS checkpoints were trained under Open Team Sheets
+    if "aux" in cfg and cfg["aux"]:
+        cfg["aux"] = sync_cts_aux_widths(cfg["aux"])
     agent = make_agent(AgentConfig(**cfg)).to(device)
-    agent.load_state_dict(ckpt.pop("model"))
+    raw_model = ckpt.pop("model")
+    remapped, remap_info = remap_state_dict_vocab(
+        raw_model, agent, src_vocab=ckpt.get("dex_vocab"),
+    )
+    agent.load_state_dict(remapped)
+    if remap_info.get("remapped"):
+        ckpt["_vocab_remapped"] = remap_info
     agent.world_stats = bool(cfg["world_stats"] or ckpt.get("world_stats", False))
     agent.cts = bool(cfg["cts"])
     agent.eval()

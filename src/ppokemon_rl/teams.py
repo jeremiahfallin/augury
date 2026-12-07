@@ -26,7 +26,7 @@ from typing import Any
 
 import ppk_py
 
-from .engine import ENGINE_DIR, random_seed
+from .engine import ENGINE_DIR, active_regulation_dir, greninja_bond_legal, random_seed
 
 STATS = ("hp", "atk", "def", "spa", "spd", "spe")
 TYPES = (
@@ -81,7 +81,8 @@ _TOP_VGC_ABILITIES = frozenset({
     "thickfat", "magicguard", "serenegrace", "naturalcure", "compoundeyes",
     "filter", "solidrock", "furcoat", "fluffy", "iceface", "psychicsurge",
     "weakarmor", "unburden", "angerpoint", "guarddog", "moxie", "beastboost",
-    "chillingneigh", "grimneigh", "download", "trace", "drizzle", "drought",
+    "chillingneigh", "grimneigh", "download", "trace", "commander", "specialorder",
+    "watercompaction", "transistor", "dragonsmaw", "toxicboost", "waterveil",
 })
 _WEATHER_SETTER_AB = {
     "rain": frozenset({"drizzle"}),
@@ -104,15 +105,17 @@ _WEATHER_TYPES = {
 _COMP_ITEMS_OFF_FAST = (
     "Focus Sash", "Life Orb", "Clear Amulet", "Choice Scarf", "Covert Cloak",
     "Choice Band", "Choice Specs", "Expert Belt", "Safety Goggles", "Sitrus Berry",
+    "Mirror Herb", "Adrenaline Orb",
 )
 _COMP_ITEMS_OFF_BULK = (
     "Assault Vest", "Life Orb", "Sitrus Berry", "Clear Amulet", "Leftovers",
     "Choice Band", "Choice Specs", "Safety Goggles", "Covert Cloak",
-    "Weakness Policy", "Expert Belt", "Rocky Helmet",
+    "Weakness Policy", "Expert Belt", "Rocky Helmet", "Mirror Herb",
 )
 _COMP_ITEMS_SUPPORT = (
     "Sitrus Berry", "Leftovers", "Rocky Helmet", "Mental Herb", "Covert Cloak",
     "Safety Goggles", "Focus Sash", "Light Clay", "Eject Button", "Eject Pack",
+    "Mirror Herb", "Adrenaline Orb",
 )
 
 
@@ -157,14 +160,10 @@ class _VGCDex:
 @lru_cache(maxsize=1)
 def _vgc_dex() -> _VGCDex | None:
     """Load active regulation Pokédex data once for competitive synthetic VGC team generation."""
-    gen_root = ENGINE_DIR / "data" / "gen"
     sup_path = ENGINE_DIR / "supported.json"
-    if not gen_root.is_dir() or not sup_path.is_file():
+    reg_dir = active_regulation_dir()
+    if reg_dir is None or not sup_path.is_file():
         return None
-    reg_dirs = [d for d in sorted(gen_root.iterdir()) if d.is_dir() and (d / "species.json").is_file()]
-    if not reg_dirs:
-        return None
-    reg_dir = reg_dirs[-1]
     mp_path = ENGINE_DIR / "data" / "movepools" / f"{reg_dir.name}.json"
     if not mp_path.is_file():
         return None
@@ -219,17 +218,18 @@ def _vgc_dex() -> _VGCDex | None:
 
     movepools = json.loads(mp_path.read_text(encoding="utf-8"))
 
+    allow_greninja_bond = greninja_bond_legal()
     entries: list[_VGCSpeciesEntry] = []
     for sp_id in sorted(leg_sp):
         r = sp_raw_by_id.get(sp_id)
         if r is None:
             continue
-        # Only pick legal abilities present in supported.json (skip Battle Bond Greninja which validator refuses)
+        # Only pick legal abilities present in supported.json (skip Battle Bond Greninja on M-C where validator refuses)
         ab_names: list[str] = []
         ab_ids: list[str] = []
         for ab_n in (r.get("abilities") or {}).values():
             aid = _norm_id(ab_n)
-            if sp_id == "greninja" and aid == "battlebond":
+            if sp_id == "greninja" and aid == "battlebond" and not allow_greninja_bond:
                 continue
             if aid in leg_ab and aid not in ab_ids:
                 ab_names.append(ab_n)
@@ -373,6 +373,7 @@ def _synthesize_vgc_mon(
             w = 4.0
         ab_w.append(w)
     ability = rng.choices(entry.abilities, weights=ab_w, k=1)[0]
+    ab_id = _norm_id(ability)
 
     atk, spa, spe = eff_stats["atk"], eff_stats["spa"], eff_stats["spe"]
     bulk = eff_stats["hp"] + eff_stats["def"] + eff_stats["spd"]
@@ -465,6 +466,10 @@ def _synthesize_vgc_mon(
     # 4. Pick competitive VGC item (respecting Item Clause and move compatibility!)
     if chosen_mega is not None:
         item_name = chosen_mega[0]
+    elif ab_id in ("guts", "marvelscale", "quickfeet") and "flameorb" in dex.supported_items_by_id and dex.supported_items_by_id["flameorb"] not in used_items and rng.random() < 0.70:
+        item_name = dex.supported_items_by_id["flameorb"]
+    elif ab_id in ("poisonheal", "toxicboost") and "toxicorb" in dex.supported_items_by_id and dex.supported_items_by_id["toxicorb"] not in used_items and rng.random() < 0.75:
+        item_name = dex.supported_items_by_id["toxicorb"]
     else:
         if is_support:
             cand_items = list(_COMP_ITEMS_SUPPORT)

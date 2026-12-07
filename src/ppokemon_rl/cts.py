@@ -29,7 +29,7 @@ import numpy as np
 import ppk_py
 
 from .actions import REQUEST_STATE, TEAM_PREVIEW
-from .engine import ENGINE_DIR
+from .engine import ENGINE_DIR, active_regulation_dir
 from .features import FOE_BASE, FOE_STRIDE, R07_FOE_BASE, R07_FOE_STRIDE, TEAM_SIZE
 from .structured import (
     MON_ACTIVE_A_COL,
@@ -70,13 +70,14 @@ SWITCH_IN_BANNER_ABILITIES: frozenset[str] = frozenset({
     "screencleaner", "slowstart", "teraformzero", "comatose", "asoneglastrier",
     "asonespectrier", "desolateland", "primordialsea", "deltastream",
     "aurabreak", "darkaura", "fairyaura", "supremeoverlord", "chillingneigh",
-    "grimneigh",
+    "grimneigh", "specialorder",
 })
 
 _FALLBACK_COMPETITIVE_ITEMS = (
     "sitrusberry", "focussash", "lifeorb", "leftovers", "assaultvest",
     "choicescarf", "choiceband", "choicespecs", "covertcloak", "safetygoggles",
     "clearamulet", "rockyhelmet", "boosterenergy", "mentalherb", "lightclay",
+    "weaknesspolicy", "mirrorherb", "flameorb", "toxicorb", "adrenalineorb",
 )
 
 _FOE_TEAM_IDX_COLS = np.array([FOE_BASE + FOE_STRIDE * j for j in range(TEAM_SIZE)], dtype=np.int64)
@@ -302,12 +303,7 @@ def _load_regulation_legal_dex() -> tuple[
 ]:
     """Load 100% public Pokédex legal tables (species->abilities, species->movepool, species->megaStones)
     from the engine's active regulation data directory (`data/gen/<reg>/`, `data/movepools/<reg>.json`)."""
-    gen_root = ENGINE_DIR / "data" / "gen"
-    reg_dir: Path | None = None
-    if gen_root.is_dir():
-        cands = [d for d in sorted(gen_root.iterdir()) if d.is_dir() and (d / "species.json").is_file()]
-        if cands:
-            reg_dir = cands[-1]
+    reg_dir = active_regulation_dir()
     if reg_dir is None:
         return {}, {}, {}
 
