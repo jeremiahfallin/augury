@@ -324,6 +324,21 @@ def test_cts_pluggable_priors_none_and_custom_json(tmp_path: Path):
     res = MatrixSearcher(agent, "cpu", scfg, rng=random.Random(8)).decide(env, side=0)
     assert res.choice in env.legal_choices(0) and res.leaves > 0
 
-    # Verify non-repeating mix pool preserves full size cleanly with mutate_frac > 0
+    # Verify non-repeating mix & competitive synthetic vgc_mix pools + exact legal-dex grounding under cts_prior="none"
+    assert "multiscale" in dex_none.legal_abilities_by_species.get("dragonite", ())
+    assert "extremespeed" in dex_none.legal_moves_by_species.get("dragonite", frozenset())
+    assert "garchompite" in dex_none.mega_stones_by_species.get("garchomp", ())
+    assert all(
+        m["ability"] in dex_none.legal_abilities_by_species.get(m["species"].lower().replace("-", ""), (m["ability"],))
+        for m in sampled
+    )
     pool_mix, sp_mix = build_team_pool("mix", random.Random(9), mutate_frac=0.6, pool_size=64, meta_frac=0.25)
     assert pool_mix is not None and len(pool_mix) == 64 and len(sp_mix) >= 20
+    pool_vgc, sp_vgc = build_team_pool("vgc_mix", random.Random(10), mutate_frac=0.4, pool_size=64, meta_frac=0.4)
+    assert pool_vgc is not None and len(pool_vgc) == 64 and len(sp_vgc) >= 50
+    for k in range(10):
+        tm = pool_vgc.team(k)
+        assert len(tm) == 6
+        assert all(len(mon["moves"]) == 4 for mon in tm)
+        its = [mon["item"] for mon in tm if mon.get("item")]
+        assert len(its) == len(set(its)), "VGC Item Clause violated in synthetic vgc_mix team"

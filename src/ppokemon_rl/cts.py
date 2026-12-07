@@ -101,10 +101,14 @@ class CTSDexMaps:
     mega_stone_ids: frozenset[int]
     # Competitive meta prior indexed by normalized species name
     meta_sets_by_species: dict[str, list[dict[str, Any]]]
-    # Species -> legal/observed moves & abilities & items from meta pool + supported.json
+    # Species -> observed moves & abilities & items from meta/custom prior pool
     species_moves: dict[str, list[str]]
     species_abilities: dict[str, list[str]]
     species_items: dict[str, list[str]]
+    # Public Pokédex legal tables from active engine regulation (used even when prior="none"!)
+    legal_abilities_by_species: dict[str, tuple[str, ...]]
+    legal_moves_by_species: dict[str, frozenset[str]]
+    mega_stones_by_species: dict[str, tuple[str, ...]]
     all_supported_moves: tuple[str, ...]
     all_supported_items: tuple[str, ...]
     all_supported_abilities: tuple[str, ...]
@@ -285,6 +289,64 @@ def _normalize_prior_key(prior: str | Path | None) -> str:
     return str(Path(s).resolve())
 
 
+@lru_cache(maxsize=1)
+def _load_regulation_legal_dex() -> tuple[
+    dict[str, tuple[str, ...]],
+    dict[str, frozenset[str]],
+    dict[str, tuple[str, ...]],
+]:
+    """Load 100% public Pokédex legal tables (species->abilities, species->movepool, species->megaStones)
+    from the engine's active regulation data directory (`data/gen/<reg>/`, `data/movepools/<reg>.json`)."""
+    gen_root = ENGINE_DIR / "data" / "gen"
+    reg_dir: Path | None = None
+    if gen_root.is_dir():
+        cands = [d for d in sorted(gen_root.iterdir()) if d.is_dir() and (d / "species.json").is_file()]
+        if cands:
+            reg_dir = cands[-1]
+    if reg_dir is None:
+        return {}, {}, {}
+
+    legal_abs: dict[str, tuple[str, ...]] = {}
+    sp_path = reg_dir / "species.json"
+    if sp_path.is_file():
+        for entry in json.loads(sp_path.read_text(encoding="utf-8")):
+            sp_n = _norm(entry.get("id") or entry.get("name"))
+            if not sp_n:
+                continue
+            ab_map = entry.get("abilities") or {}
+            abs_seen: list[str] = []
+            for ab in ab_map.values():
+                an = _norm(ab)
+                if an and an not in abs_seen:
+                    abs_seen.append(an)
+            if abs_seen:
+                legal_abs[sp_n] = tuple(abs_seen)
+
+    mega_by_sp: dict[str, list[str]] = {}
+    it_path = reg_dir / "items.json"
+    if it_path.is_file():
+        for entry in json.loads(it_path.read_text(encoding="utf-8")):
+            ms = entry.get("megaStone")
+            it_n = _norm(entry.get("id") or entry.get("name"))
+            if isinstance(ms, dict) and it_n:
+                for base_sp in ms.keys():
+                    bn = _norm(base_sp)
+                    if bn:
+                        lst = mega_by_sp.setdefault(bn, [])
+                        if it_n not in lst:
+                            lst.append(it_n)
+
+    legal_mvs: dict[str, frozenset[str]] = {}
+    mp_path = ENGINE_DIR / "data" / "movepools" / f"{reg_dir.name}.json"
+    if mp_path.is_file():
+        for sp_k, mv_list in json.loads(mp_path.read_text(encoding="utf-8")).items():
+            sp_n = _norm(sp_k)
+            if sp_n and isinstance(mv_list, list):
+                legal_mvs[sp_n] = frozenset(_norm(m) for m in mv_list if _norm(m))
+
+    return legal_abs, legal_mvs, {k: tuple(v) for k, v in mega_by_sp.items()}
+
+
 @lru_cache(maxsize=8)
 def _cts_dex_maps_cached(prior_key: str) -> CTSDexMaps:
     (
@@ -373,8 +435,26 @@ def _cts_dex_maps_cached(prior_key: str) -> CTSDexMaps:
     banner_ids = frozenset(
         ability_to_id[n] for n in SWITCH_IN_BANNER_ABILITIES if n in ability_to_id
     )
+    raw_legal_abs, raw_legal_mvs, raw_mega_sp = _load_regulation_legal_dex()
+    legal_abilities_by_species = {
+        sp: tuple(a for a in abs_t if a in ability_to_id)
+        for sp, abs_t in raw_legal_abs.items()
+    }
+    legal_abilities_by_species = {sp: v for sp, v in legal_abilities_by_species.items() if v}
+    legal_moves_by_species = {
+        sp: frozenset(m for m in mvs if m in move_to_id)
+        for sp, mvs in raw_legal_mvs.items()
+    }
+    legal_moves_by_species = {sp: v for sp, v in legal_moves_by_species.items() if v}
+    mega_stones_by_species = {
+        sp: tuple(it for it in its if it in item_to_id)
+        for sp, its in raw_mega_sp.items()
+    }
+    mega_stones_by_species = {sp: v for sp, v in mega_stones_by_species.items() if v}
+    all_reg_mega_names = {it for its in mega_stones_by_species.values() for it in its}
     mega_stone_ids = frozenset(
-        iid for name, iid in item_to_id.items() if _is_mega_stone_name(name)
+        iid for name, iid in item_to_id.items()
+        if (name in all_reg_mega_names) or _is_mega_stone_name(name)
     )
 
     return CTSDexMaps(
@@ -392,6 +472,9 @@ def _cts_dex_maps_cached(prior_key: str) -> CTSDexMaps:
         species_moves={k: sorted(v) for k, v in sp_moves.items()},
         species_abilities={k: sorted(v) for k, v in sp_abilities.items()},
         species_items={k: sorted(v) for k, v in sp_items.items()},
+        legal_abilities_by_species=legal_abilities_by_species,
+        legal_moves_by_species=legal_moves_by_species,
+        mega_stones_by_species=mega_stones_by_species,
         all_supported_moves=tuple(sorted(move_to_id)),
         all_supported_items=tuple(sorted(item_to_id)),
         all_supported_abilities=tuple(sorted(ability_to_id)),
@@ -883,15 +966,19 @@ def sample_cts_world_sets(
         ri, ra, rm_ids = tracker.revealed_for_team_index(ti)
         meta_cands = dex.meta_sets_by_species.get(sp_norm, [])
 
-        # Check whether this species has any Mega forme (only allow Mega Stones for Mega-capable species)
-        has_mega_forme = False
-        try:
-            sd = ppk_py.species_data(sp_raw)
-            has_mega_forme = any("mega" in _norm(of) for of in (sd.get("otherFormes") or ()))
-        except Exception:
-            pass
+        # Exact Pokédex legal Mega Stones, abilities, and movepool for this species
+        sp_mega_stones = set(dex.mega_stones_by_species.get(sp_norm, ()))
+        sp_legal_abs = set(dex.legal_abilities_by_species.get(sp_norm, ()))
+        sp_legal_mvs = dex.legal_moves_by_species.get(sp_norm, frozenset())
+        has_mega_forme = bool(sp_mega_stones)
+        if not has_mega_forme and not dex.mega_stones_by_species:
+            try:
+                sd = ppk_py.species_data(sp_raw)
+                has_mega_forme = any("mega" in _norm(of) for of in (sd.get("otherFormes") or ()))
+            except Exception:
+                pass
 
-        # 1. Sample or fix item (honoring itemGone, revealed item, and Item Clause)
+        # 1. Sample or fix item (honoring itemGone, revealed item, species Mega Stone, and Item Clause)
         if pm.get("itemGone"):
             item_name = ""
         elif ri > 0:
@@ -900,35 +987,42 @@ def sample_cts_world_sets(
             item_name = ""
             if item_logits is not None and row is not None and 0 <= row < item_logits.shape[0]:
                 probs = _softmax_np(item_logits[row], temp=temp)
-                # Filter top neural item candidates to valid IDs respecting Item Clause & Mega eligibility
+                # Filter top neural item candidates to valid IDs respecting Item Clause & exact Mega Stone match
                 cand_ids: list[int] = []
                 cand_w: list[float] = []
-                for iid in np.argsort(-probs)[:16]:
+                for iid in np.argsort(-probs)[:24]:
                     iid_i = int(iid)
                     if iid_i == 0:
                         continue
                     iname = dex.id_to_item.get(iid_i)
                     if not iname or iname in used_items:
                         continue
-                    if iid_i in dex.mega_stone_ids and not has_mega_forme:
-                        continue
+                    if iid_i in dex.mega_stone_ids:
+                        if dex.mega_stones_by_species:
+                            if iname not in sp_mega_stones:
+                                continue
+                        elif not has_mega_forme:
+                            continue
                     cand_ids.append(iid_i)
                     cand_w.append(float(probs[iid_i]))
                 if cand_ids and sum(cand_w) > 1e-9:
                     pick = rng.choices(cand_ids, weights=cand_w, k=1)[0]
                     item_name = dex.id_to_item[pick]
             if not item_name:
-                # Fallback to meta pool sets for this species, else general competitive items
+                # Fallback to meta pool sets for this species, else species Mega Stones + competitive items
                 pool_it = [it for it in dex.species_items.get(sp_norm, ()) if it not in used_items]
                 if not pool_it:
-                    pool_it = [it for it in _FALLBACK_COMPETITIVE_ITEMS if it in dex.item_to_id and it not in used_items]
+                    pool_it = [it for it in sp_mega_stones if it not in used_items]
+                    pool_it.extend(
+                        it for it in _FALLBACK_COMPETITIVE_ITEMS
+                        if it in dex.item_to_id and it not in used_items and it not in pool_it
+                    )
                 if pool_it:
                     item_name = rng.choice(pool_it)
             if item_name:
                 used_items.add(item_name)
 
-        # 2. Sample or fix ability (if mon already entered field without printing a switch-in
-        #    banner ability, exclude all banner abilities — 100% honest deduction!)
+        # 2. Sample or fix ability (enforcing species legal abilities + honest non-banner deduction!)
         seen_on_field = bool(pm.get("seenOnField", False))
         if ra > 0:
             ab_name = dex.id_to_ability.get(ra, "")
@@ -939,27 +1033,40 @@ def sample_cts_world_sets(
                 meta_abs = set(dex.species_abilities.get(sp_norm, ()))
                 cand_ids = []
                 cand_w = []
-                for aid in np.argsort(-probs)[:12]:
-                    aid_i = int(aid)
-                    if aid_i == 0:
-                        continue
-                    if seen_on_field and aid_i in dex.banner_ability_ids:
-                        continue
-                    aname = dex.id_to_ability.get(aid_i)
-                    if not aname:
-                        continue
-                    # Boost abilities known for this species while still allowing unseen/mutated OM sets
-                    w = float(probs[aid_i]) * (2.5 if (meta_abs and aname in meta_abs) else 1.0)
-                    cand_ids.append(aid_i)
-                    cand_w.append(w)
+                # Score exact legal abilities first when Pokédex legal table is available
+                if sp_legal_abs:
+                    for aname in sp_legal_abs:
+                        aid_i = dex.ability_to_id.get(aname)
+                        if not aid_i or aid_i >= len(probs):
+                            continue
+                        if seen_on_field and aid_i in dex.banner_ability_ids:
+                            continue
+                        w = float(probs[aid_i]) * (2.5 if (meta_abs and aname in meta_abs) else 1.0)
+                        cand_ids.append(aid_i)
+                        cand_w.append(max(w, 1e-6))
+                else:
+                    for aid in np.argsort(-probs)[:12]:
+                        aid_i = int(aid)
+                        if aid_i == 0:
+                            continue
+                        if seen_on_field and aid_i in dex.banner_ability_ids:
+                            continue
+                        aname = dex.id_to_ability.get(aid_i)
+                        if not aname:
+                            continue
+                        w = float(probs[aid_i]) * (2.5 if (meta_abs and aname in meta_abs) else 1.0)
+                        cand_ids.append(aid_i)
+                        cand_w.append(w)
                 if cand_ids and sum(cand_w) > 1e-9:
                     pick = rng.choices(cand_ids, weights=cand_w, k=1)[0]
                     ab_name = dex.id_to_ability[pick]
             if not ab_name:
                 pool_ab = [
-                    a for a in dex.species_abilities.get(sp_norm, ())
+                    a for a in (dex.species_abilities.get(sp_norm, ()) or dex.legal_abilities_by_species.get(sp_norm, ()))
                     if not (seen_on_field and a in SWITCH_IN_BANNER_ABILITIES)
                 ]
+                if not pool_ab and sp_legal_abs:
+                    pool_ab = sorted(sp_legal_abs)
                 if pool_ab:
                     ab_name = rng.choice(pool_ab)
                 elif dex.all_supported_abilities:
@@ -969,7 +1076,7 @@ def sample_cts_world_sets(
                     ]
                     ab_name = rng.choice(non_banner or dex.all_supported_abilities)
 
-        # 3. Sample or fix 4 distinct moves (always keeping every revealed move!)
+        # 3. Sample or fix 4 distinct moves (always keeping every revealed move & respecting legal movepool!)
         moves: list[str] = []
         seen_mv: set[str] = set()
         for mid in rm_ids:
@@ -985,17 +1092,21 @@ def sample_cts_world_sets(
                 meta_mvs = set(dex.species_moves.get(sp_norm, ()))
                 c_names: list[str] = []
                 c_weights: list[float] = []
-                for mid in np.argsort(-mprobs)[:24]:
+                for mid in np.argsort(-mprobs)[:48]:
                     mid_i = int(mid)
                     if mid_i == 0:
                         continue
                     mname = dex.id_to_move.get(mid_i)
                     if not mname or mname in seen_mv:
                         continue
+                    if sp_legal_mvs and mname not in sp_legal_mvs:
+                        continue
                     w = float(mprobs[mid_i]) * (2.0 if (meta_mvs and mname in meta_mvs) else 1.0)
                     if w > 1e-6:
                         c_names.append(mname)
                         c_weights.append(w)
+                    if len(c_names) >= 20:
+                        break
                 while need > 0 and c_names:
                     idx_pick = rng.choices(range(len(c_names)), weights=c_weights, k=1)[0]
                     m_pick = c_names.pop(idx_pick)
@@ -1015,6 +1126,8 @@ def sample_cts_world_sets(
                         need -= 1
             if need > 0:
                 pool_mv = [m for m in dex.species_moves.get(sp_norm, ()) if m not in seen_mv]
+                if len(pool_mv) < need and sp_legal_mvs:
+                    pool_mv = [m for m in sorted(sp_legal_mvs) if m not in seen_mv]
                 if len(pool_mv) < need:
                     pool_mv = [m for m in dex.all_supported_moves if m not in seen_mv]
                 if pool_mv:

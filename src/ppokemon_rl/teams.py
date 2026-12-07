@@ -18,7 +18,11 @@ Nessie-style mutations (`mutate_frac > 0`):
 import copy
 import json
 import random
+import re
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import ppk_py
 
@@ -32,6 +36,591 @@ TYPES = (
 MAX_STAT_POINTS = 32  # Champions stat-point cap per stat
 MAX_TOTAL_POINTS = 66  # Champions total stat-point budget
 META_POOL_PATH = ENGINE_DIR / "pools" / "teams_meta.json"
+
+_PROTECT_MOVES = frozenset({
+    "protect", "detect", "spikyshield", "kingsshield", "banefulbunker",
+    "burningbulwark", "silktrap", "obstruct",
+})
+_VGC_UTILITY_MOVES = frozenset({
+    "fakeout", "tailwind", "trickroom", "followme", "ragepowder", "icywind",
+    "electroweb", "partingshot", "uturn", "voltswitch", "flipturn", "spore",
+    "sleeppowder", "willowisp", "thunderwave", "taunt", "encore", "helpinghand",
+    "wideguard", "quickguard", "haze", "clearsmog", "snarl", "strugglebug",
+    "coaching", "reflect", "lightscreen", "auroraveil", "recover", "roost",
+    "synthesis", "slackoff", "moonlight", "morningsun", "lifedew", "pollenpuff",
+    "swordsdance", "nastyplot", "calmmind", "dragondance", "quiverdance",
+    "bulkup", "shellsmash", "allyswitch", "perishsong", "yawn", "substitute",
+    "trick", "switcheroo",
+})
+_BAD_ATTACK_MOVES = frozenset({
+    "hyperbeam", "gigaimpact", "blastburn", "hydrocannon", "frenzyplant",
+    "rockwrecker", "roaroftime", "eternabeam", "focuspunch", "lastresort",
+    "dreameater", "belch", "spitup", "bide", "counter", "mirrorcoat",
+    "metalburst", "snore", "uproar", "thrash", "petaldance", "outrage",
+    "explosion", "selfdestruct", "mistyexplosion", "finalgambit", "endeavor",
+    "solarbeam", "solarblade", "skyattack", "skullbash", "razorwind", "bounce",
+    "fly", "dig", "dive", "phantomforce", "shadowforce",
+    "meteorbeam", "electroshot", "steelbeam", "mindblown", "chloroblast",
+    "round", "echoedvoice", "storedpower", "powertrip",
+})
+_TOP_VGC_ABILITIES = frozenset({
+    "intimidate", "drought", "drizzle", "sandstream", "snowwarning", "prankster",
+    "regenerator", "multiscale", "goodasgold", "defiant", "competitive",
+    "speedboost", "swiftswim", "chlorophyll", "sandrush", "slushrush",
+    "protosynthesis", "quarkdrive", "friendguard", "technician", "sheerforce",
+    "hugepower", "purepower", "unseenfist", "magicbounce", "levitate", "sturdy",
+    "flashfire", "stormdrain", "lightningrod", "waterabsorb", "voltabsorb",
+    "disguise", "moldbreaker", "guts", "contrary", "adaptability", "toughclaws",
+    "sharpness", "armortail", "dazzling", "queenlymajesty", "grassysurge",
+    "electricsurge", "psychicsurge", "mistysurge", "unaware", "stamina",
+    "galewings", "tintedlens", "skilllink", "parentalbond", "aerilate",
+    "pixilate", "refrigerate", "galvanize", "shadowtag", "neutralizinggas",
+    "innerfocus", "clearbody", "mirrorarmor", "thermalexchange", "wellbakedbody",
+    "eartheater", "windrider", "purifyingsalt", "supremeoverlord", "swordofruin",
+    "beadsofruin", "tabletsofruin", "vesselofruin", "hospitality", "costar",
+    "thickfat", "magicguard", "serenegrace", "naturalcure", "compoundeyes",
+    "filter", "solidrock", "furcoat", "fluffy", "iceface", "psychicsurge",
+    "weakarmor", "unburden", "angerpoint", "guarddog", "moxie", "beastboost",
+    "chillingneigh", "grimneigh", "download", "trace", "drizzle", "drought",
+})
+_WEATHER_SETTER_AB = {
+    "rain": frozenset({"drizzle"}),
+    "sun": frozenset({"drought"}),
+    "sand": frozenset({"sandstream"}),
+    "snow": frozenset({"snowwarning"}),
+}
+_WEATHER_ABUSER_AB = {
+    "rain": frozenset({"swiftswim", "raindish", "dryskin"}),
+    "sun": frozenset({"chlorophyll", "solarpower", "protosynthesis", "leafguard"}),
+    "sand": frozenset({"sandrush", "sandforce", "sandveil"}),
+    "snow": frozenset({"slushrush", "icebody", "snowcloak"}),
+}
+_WEATHER_TYPES = {
+    "rain": ("Water", "Electric"),
+    "sun": ("Fire", "Grass"),
+    "sand": ("Rock", "Ground", "Steel"),
+    "snow": ("Ice",),
+}
+_COMP_ITEMS_OFF_FAST = (
+    "Focus Sash", "Life Orb", "Clear Amulet", "Choice Scarf", "Covert Cloak",
+    "Choice Band", "Choice Specs", "Expert Belt", "Safety Goggles", "Sitrus Berry",
+)
+_COMP_ITEMS_OFF_BULK = (
+    "Assault Vest", "Life Orb", "Sitrus Berry", "Clear Amulet", "Leftovers",
+    "Choice Band", "Choice Specs", "Safety Goggles", "Covert Cloak",
+    "Weakness Policy", "Expert Belt", "Rocky Helmet",
+)
+_COMP_ITEMS_SUPPORT = (
+    "Sitrus Berry", "Leftovers", "Rocky Helmet", "Mental Herb", "Covert Cloak",
+    "Safety Goggles", "Focus Sash", "Light Clay", "Eject Button", "Eject Pack",
+)
+
+
+def _norm_id(s: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+
+
+@dataclass(frozen=True)
+class _VGCSpeciesEntry:
+    name: str
+    sp_id: str
+    base_species: str
+    types: tuple[str, ...]
+    base_stats: dict[str, int]
+    bst: int
+    abilities: tuple[str, ...]        # display names (legal & supported)
+    ability_ids: tuple[str, ...]      # normalized IDs
+    moves: tuple[str, ...]            # move IDs (legal & supported)
+    mega_stones: tuple[tuple[str, str, dict[str, int], tuple[str, ...]], ...]  # (item_name, mega_name, mega_stats, mega_types)
+    has_trick_room: bool
+    has_tailwind: bool
+    has_support: bool
+    weight: float
+
+
+@dataclass(frozen=True)
+class _VGCDex:
+    species: tuple[_VGCSpeciesEntry, ...]
+    weights: tuple[float, ...]
+    by_id: dict[str, _VGCSpeciesEntry]
+    moves_meta: dict[str, dict[str, Any]]
+    supported_items_by_id: dict[str, str]
+    weather_setters: dict[str, tuple[_VGCSpeciesEntry, ...]]
+    weather_abusers: dict[str, tuple[_VGCSpeciesEntry, ...]]
+    tr_setters: tuple[_VGCSpeciesEntry, ...]
+    tr_sweepers: tuple[_VGCSpeciesEntry, ...]
+    tw_setters: tuple[_VGCSpeciesEntry, ...]
+    support_mons: tuple[_VGCSpeciesEntry, ...]
+    mega_mons: tuple[_VGCSpeciesEntry, ...]
+
+
+@lru_cache(maxsize=1)
+def _vgc_dex() -> _VGCDex | None:
+    """Load active regulation Pokédex data once for competitive synthetic VGC team generation."""
+    gen_root = ENGINE_DIR / "data" / "gen"
+    sup_path = ENGINE_DIR / "supported.json"
+    if not gen_root.is_dir() or not sup_path.is_file():
+        return None
+    reg_dirs = [d for d in sorted(gen_root.iterdir()) if d.is_dir() and (d / "species.json").is_file()]
+    if not reg_dirs:
+        return None
+    reg_dir = reg_dirs[-1]
+    mp_path = ENGINE_DIR / "data" / "movepools" / f"{reg_dir.name}.json"
+    if not mp_path.is_file():
+        return None
+
+    sup = json.loads(sup_path.read_text(encoding="utf-8"))
+    sup_sp = {_norm_id(x) for x in sup.get("species") or ()}
+    sup_ab = {_norm_id(x) for x in sup.get("abilities") or ()}
+    sup_mv = {_norm_id(x) for x in sup.get("moves") or ()}
+    sup_it = {_norm_id(x) for x in sup.get("items") or ()}
+
+    leg_path = reg_dir / "legal.json"
+    if leg_path.is_file():
+        leg = json.loads(leg_path.read_text(encoding="utf-8"))
+        leg_sp = {_norm_id(x) for x in leg.get("species") or ()} & sup_sp
+        leg_ab = {_norm_id(x) for x in leg.get("abilities") or ()} & sup_ab
+        leg_mv = {_norm_id(x) for x in leg.get("moves") or ()} & sup_mv
+        leg_it = {_norm_id(x) for x in leg.get("items") or ()} & sup_it
+    else:
+        leg_sp, leg_ab, leg_mv, leg_it = sup_sp, sup_ab, sup_mv, sup_it
+
+    sp_rows = json.loads((reg_dir / "species.json").read_text(encoding="utf-8"))
+    sp_raw_by_id = {_norm_id(r.get("id") or r.get("name")): r for r in sp_rows}
+    sp_raw_by_name = {r["name"]: r for r in sp_rows if "name" in r}
+
+    it_rows = json.loads((reg_dir / "items.json").read_text(encoding="utf-8"))
+    supported_items_by_id: dict[str, str] = {}
+    mega_by_base: dict[str, list[tuple[str, str, dict[str, int], tuple[str, ...]]]] = {}
+    for r in it_rows:
+        iid = _norm_id(r.get("id") or r.get("name"))
+        if iid not in leg_it:
+            continue
+        iname = r["name"]
+        supported_items_by_id[iid] = iname
+        ms = r.get("megaStone")
+        if isinstance(ms, dict):
+            for base_name, mega_name in ms.items():
+                mega_raw = sp_raw_by_name.get(mega_name) or sp_raw_by_id.get(_norm_id(mega_name))
+                if mega_raw is not None:
+                    mega_by_base.setdefault(_norm_id(base_name), []).append((
+                        iname,
+                        mega_name,
+                        dict(mega_raw["baseStats"]),
+                        tuple(mega_raw["types"]),
+                    ))
+
+    mv_rows = json.loads((reg_dir / "moves.json").read_text(encoding="utf-8"))
+    moves_meta: dict[str, dict[str, Any]] = {}
+    for r in mv_rows:
+        mid = _norm_id(r.get("id") or r.get("name"))
+        if mid in leg_mv:
+            moves_meta[mid] = r
+
+    movepools = json.loads(mp_path.read_text(encoding="utf-8"))
+
+    entries: list[_VGCSpeciesEntry] = []
+    for sp_id in sorted(leg_sp):
+        r = sp_raw_by_id.get(sp_id)
+        if r is None:
+            continue
+        # Only pick legal abilities present in supported.json (skip Battle Bond Greninja which validator refuses)
+        ab_names: list[str] = []
+        ab_ids: list[str] = []
+        for ab_n in (r.get("abilities") or {}).values():
+            aid = _norm_id(ab_n)
+            if sp_id == "greninja" and aid == "battlebond":
+                continue
+            if aid in leg_ab and aid not in ab_ids:
+                ab_names.append(ab_n)
+                ab_ids.append(aid)
+        if not ab_names:
+            continue
+        mvs = tuple(m for m in (movepools.get(sp_id) or ()) if m in moves_meta)
+        if len(mvs) < 4:
+            continue
+        # Require at least one damaging move so generated VGC sets never deadlock
+        has_attack = any(
+            moves_meta[m].get("category") in ("Physical", "Special")
+            and int(moves_meta[m].get("basePower") or 0) >= 40
+            for m in mvs
+        )
+        if not has_attack:
+            continue
+
+        megas = tuple(mega_by_base.get(sp_id, ()))
+        bs = dict(r["baseStats"])
+        bst = int(r.get("bst") or sum(bs.values()))
+        eff_bst = max([bst] + [sum(ms[2].values()) for ms in megas])
+        mv_set = set(mvs)
+        ab_set = set(ab_ids)
+        has_tr = "trickroom" in mv_set
+        has_tw = "tailwind" in mv_set
+        has_supp = bool(
+            (mv_set & {"fakeout", "followme", "ragepowder", "spore", "partingshot", "helpinghand", "wideguard", "icywind"})
+            or (ab_set & {"intimidate", "prankster", "friendguard", "regenerator", "drizzle", "drought", "sandstream", "snowwarning"})
+        )
+        # Weight all 293 legal species smoothly toward competitive BST / VGC support roles
+        score_bst = max(eff_bst, 510 if (has_supp or has_tr or has_tw) else eff_bst)
+        w = max(0.20, ((score_bst - 330.0) / 210.0) ** 2)
+        entries.append(_VGCSpeciesEntry(
+            name=r["name"],
+            sp_id=sp_id,
+            base_species=_norm_id(r.get("baseSpecies") or r["name"]),
+            types=tuple(r["types"]),
+            base_stats=bs,
+            bst=bst,
+            abilities=tuple(ab_names),
+            ability_ids=tuple(ab_ids),
+            moves=mvs,
+            mega_stones=megas,
+            has_trick_room=has_tr,
+            has_tailwind=has_tw,
+            has_support=has_supp,
+            weight=w,
+        ))
+
+    if len(entries) < 6:
+        return None
+
+    weather_setters: dict[str, tuple[_VGCSpeciesEntry, ...]] = {}
+    weather_abusers: dict[str, tuple[_VGCSpeciesEntry, ...]] = {}
+    for w_name, s_abs in _WEATHER_SETTER_AB.items():
+        weather_setters[w_name] = tuple(e for e in entries if set(e.ability_ids) & s_abs)
+        a_abs = _WEATHER_ABUSER_AB[w_name]
+        w_types = set(_WEATHER_TYPES[w_name])
+        weather_abusers[w_name] = tuple(
+            e for e in entries
+            if (set(e.ability_ids) & a_abs) or (set(e.types) & w_types and e.bst >= 460)
+        )
+
+    return _VGCDex(
+        species=tuple(entries),
+        weights=tuple(e.weight for e in entries),
+        by_id={e.sp_id: e for e in entries},
+        moves_meta=moves_meta,
+        supported_items_by_id=supported_items_by_id,
+        weather_setters=weather_setters,
+        weather_abusers=weather_abusers,
+        tr_setters=tuple(e for e in entries if e.has_trick_room),
+        tr_sweepers=tuple(e for e in entries if e.base_stats["spe"] <= 65 and max(e.base_stats["atk"], e.base_stats["spa"]) >= 90),
+        tw_setters=tuple(e for e in entries if e.has_tailwind or "icywind" in e.moves),
+        support_mons=tuple(e for e in entries if e.has_support),
+        mega_mons=tuple(e for e in entries if e.mega_stones),
+    )
+
+
+def _score_vgc_move(
+    mid: str,
+    meta: dict[str, Any],
+    eff_types: tuple[str, ...],
+    off_cat: str,
+    other_cat_ok: bool,
+) -> float:
+    cat = meta.get("category")
+    if cat not in ("Physical", "Special"):
+        return 0.0
+    bp = int(meta.get("basePower") or 0)
+    if bp <= 0:
+        return 0.0
+    acc = meta.get("accuracy")
+    acc_f = 1.0 if acc is True else max(0.5, float(acc or 100) / 100.0)
+    score = float(bp) * acc_f
+    if meta.get("type") in eff_types:
+        score *= 1.5
+    if cat == off_cat:
+        score *= 1.40
+    elif not other_cat_ok:
+        score *= 0.15
+    tgt = meta.get("target")
+    if tgt in ("allAdjacentFoes", "allAdjacent"):
+        score *= 1.15
+    if int(meta.get("priority") or 0) > 0:
+        score *= 1.25
+    if mid in _BAD_ATTACK_MOVES:
+        score *= 0.25
+    return score
+
+
+def _synthesize_vgc_mon(
+    entry: _VGCSpeciesEntry,
+    dex: _VGCDex,
+    rng: random.Random,
+    used_items: set[str],
+    *,
+    allow_mega: bool = True,
+    trick_room: bool = False,
+    force_move: str | None = None,
+    prefer_ability_set: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    # 1. Decide whether this mon holds its exact Mega Stone
+    chosen_mega = None
+    if allow_mega and entry.mega_stones and rng.random() < 0.70:
+        avail_m = [ms for ms in entry.mega_stones if ms[0] not in used_items]
+        if avail_m:
+            chosen_mega = rng.choice(avail_m)
+
+    eff_stats = chosen_mega[2] if chosen_mega is not None else entry.base_stats
+    eff_types = chosen_mega[3] if chosen_mega is not None else entry.types
+
+    # 2. Pick legal competitive ability
+    ab_w = []
+    for aid in entry.ability_ids:
+        w = 1.0
+        if prefer_ability_set and aid in prefer_ability_set:
+            w = 12.0
+        elif aid in _TOP_VGC_ABILITIES:
+            w = 4.0
+        ab_w.append(w)
+    ability = rng.choices(entry.abilities, weights=ab_w, k=1)[0]
+
+    atk, spa, spe = eff_stats["atk"], eff_stats["spa"], eff_stats["spe"]
+    bulk = eff_stats["hp"] + eff_stats["def"] + eff_stats["spd"]
+    off_cat = "Physical" if atk >= spa else "Special"
+    mixed_ok = abs(atk - spa) <= 15
+    is_support = entry.has_support and max(atk, spa) < 95 and rng.random() < 0.65
+
+    # 3. Pick 4 distinct legal competitive moves
+    scored_atk: list[tuple[float, str, str]] = []
+    util_cands: list[str] = []
+    prot_cands: list[str] = []
+    for mid in entry.moves:
+        meta = dex.moves_meta[mid]
+        if mid in _PROTECT_MOVES:
+            prot_cands.append(mid)
+        if mid in _VGC_UTILITY_MOVES:
+            util_cands.append(mid)
+        sc = _score_vgc_move(mid, meta, eff_types, off_cat, mixed_ok)
+        if sc > 0:
+            scored_atk.append((sc, mid, str(meta.get("type") or "")))
+    scored_atk.sort(reverse=True)
+
+    picked_ids: list[str] = []
+    picked_types: set[str] = set()
+
+    def _add_mv(mid: str) -> None:
+        if mid not in picked_ids and len(picked_ids) < 4:
+            picked_ids.append(mid)
+            mt = str(dex.moves_meta[mid].get("type") or "")
+            if dex.moves_meta[mid].get("category") in ("Physical", "Special") and mt:
+                picked_types.add(mt)
+
+    if force_move and force_move in entry.moves:
+        _add_mv(force_move)
+
+    # Primary STAB (from top 3 STAB options for set variety)
+    stab_cands = [x for x in scored_atk if x[2] in eff_types and x[1] not in picked_ids]
+    if stab_cands:
+        top_stab = stab_cands[: min(3, len(stab_cands))]
+        _add_mv(rng.choices([x[1] for x in top_stab], weights=[x[0] for x in top_stab], k=1)[0])
+        # Optional second STAB of the other type on dual-type mons
+        if len(eff_types) > 1 and rng.random() < 0.80:
+            other_stab = [x for x in stab_cands if x[2] not in picked_types and x[1] not in picked_ids]
+            if other_stab:
+                top_s2 = other_stab[: min(2, len(other_stab))]
+                _add_mv(rng.choices([x[1] for x in top_s2], weights=[x[0] for x in top_s2], k=1)[0])
+
+    # Utility slot (1-2 for support mons, 0-1 for attackers)
+    n_util = 2 if is_support else (1 if (util_cands and rng.random() < 0.65) else 0)
+    avail_u = [m for m in util_cands if m not in picked_ids]
+    if n_util > 0 and avail_u:
+        for m in rng.sample(avail_u, min(n_util, len(avail_u))):
+            _add_mv(m)
+
+    # Protect slot (~72% on non-4-attackers, decided before item)
+    want_protect = bool(prot_cands and not (rng.random() < 0.25 and not is_support))
+    if want_protect and len(picked_ids) < 4:
+        p_pick = "protect" if "protect" in prot_cands else prot_cands[0]
+        if p_pick not in picked_ids:
+            # Reserve 1 slot for Protect after filling coverage
+            pass
+    else:
+        p_pick = ""
+
+    # Coverage attacks of distinct types
+    target_atk_end = 3 if (p_pick and p_pick not in picked_ids) else 4
+    cov_pool = [x for x in scored_atk if x[1] not in picked_ids]
+    while len(picked_ids) < target_atk_end and cov_pool:
+        distinct = [x for x in cov_pool if x[2] not in picked_types]
+        pool_use = distinct[:5] if distinct else cov_pool[:5]
+        pick_m = rng.choices([x[1] for x in pool_use], weights=[x[0] for x in pool_use], k=1)[0]
+        _add_mv(pick_m)
+        cov_pool = [x for x in cov_pool if x[1] not in picked_ids]
+
+    if p_pick and len(picked_ids) < 4:
+        _add_mv(p_pick)
+    # Top up any remaining slots from best remaining attacks or utility
+    for _, mid, _ in scored_atk:
+        if len(picked_ids) >= 4:
+            break
+        _add_mv(mid)
+    for mid in entry.moves:
+        if len(picked_ids) >= 4:
+            break
+        _add_mv(mid)
+
+    has_status_mv = any(dex.moves_meta[m].get("category") == "Status" for m in picked_ids)
+    has_screens = any(m in ("reflect", "lightscreen", "auroraveil") for m in picked_ids)
+
+    # 4. Pick competitive VGC item (respecting Item Clause and move compatibility!)
+    if chosen_mega is not None:
+        item_name = chosen_mega[0]
+    else:
+        if is_support:
+            cand_items = list(_COMP_ITEMS_SUPPORT)
+            if has_screens and "Light Clay" in cand_items:
+                cand_items = ["Light Clay", "Light Clay"] + cand_items
+        elif spe >= 85 and bulk < 245:
+            cand_items = list(_COMP_ITEMS_OFF_FAST)
+        else:
+            cand_items = list(_COMP_ITEMS_OFF_BULK)
+        valid_items = []
+        for it_n in cand_items:
+            iid = _norm_id(it_n)
+            if iid not in dex.supported_items_by_id:
+                continue
+            real_name = dex.supported_items_by_id[iid]
+            if real_name in used_items:
+                continue
+            if iid in ("assaultvest", "choiceband", "choicespecs", "choicescarf") and has_status_mv:
+                continue
+            if iid == "choiceband" and off_cat != "Physical":
+                continue
+            if iid == "choicespecs" and off_cat != "Special":
+                continue
+            if iid == "lightclay" and not has_screens:
+                continue
+            valid_items.append(real_name)
+        if valid_items:
+            item_name = rng.choice(valid_items)
+        else:
+            fallback = [
+                n for n in dex.supported_items_by_id.values()
+                if n not in used_items and not n.endswith(("ite", "ite X", "ite Y", "ite Z"))
+            ]
+            item_name = rng.choice(fallback) if fallback else ""
+    if item_name:
+        used_items.add(item_name)
+
+    # 5. Build synergistic Champions 66-SP spread & nature
+    off_stat = "atk" if off_cat == "Physical" else "spa"
+    dump_stat = "spa" if off_stat == "atk" else "atk"
+    ivs = {s: 31 for s in STATS}
+    evs = {s: 0 for s in STATS}
+    if trick_room and spe <= 68:
+        evs["hp"] = 32
+        evs[off_stat] = 32
+        evs[rng.choice(("def", "spd"))] = 2
+        ivs["spe"] = 0
+        nature = "Brave" if off_stat == "atk" else "Quiet"
+    elif is_support:
+        evs["hp"] = 32
+        d_sp = rng.choice((16, 20, 12, 24))
+        evs["def"] = d_sp
+        evs["spd"] = 32 - d_sp
+        evs["spe"] = 2
+        nature = rng.choice(("Bold", "Calm", "Impish", "Careful"))
+    elif spe >= 78 and rng.random() < 0.72:
+        evs[off_stat] = 32
+        evs["spe"] = 32
+        evs["hp"] = 2
+        if off_stat == "atk":
+            nature = rng.choice(("Jolly", "Adamant"))
+        else:
+            nature = rng.choice(("Timid", "Modest"))
+    else:
+        # Bulky offensive VGC spread
+        hp_sp = rng.choice((24, 28, 32, 20))
+        evs["hp"] = hp_sp
+        evs[off_stat] = 32
+        rem = MAX_TOTAL_POINTS - hp_sp - 32
+        if rem > 0:
+            evs["spe" if spe >= 70 else rng.choice(("def", "spd"))] = rem
+        nature = "Adamant" if off_stat == "atk" else "Modest"
+    if off_stat == "spa":
+        ivs["atk"] = 0 if rng.random() < 0.5 else 31
+
+    return {
+        "name": entry.name,
+        "species": entry.name,
+        "item": item_name,
+        "ability": ability,
+        "moves": [dex.moves_meta[m]["name"] for m in picked_ids],
+        "nature": nature,
+        "evs": evs,
+        "ivs": ivs,
+        "gender": "",
+        "level": 50,
+    }
+
+
+def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
+    """Generate one competitive-grade, Pokédex-legal 6-Pokémon VGC Doubles team spanning all
+    legal Champions species and Mega Stones (Species Clause, Item Clause, 4 moves, 66-SP spreads)."""
+    dex = _vgc_dex()
+    if dex is None:
+        return ppk_py.random_team(random_seed(rng), fast=True)
+
+    arch = rng.choices(("balanced", "tailwind", "weather", "trickroom"), weights=(0.30, 0.25, 0.25, 0.20), k=1)[0]
+    chosen: list[tuple[_VGCSpeciesEntry, dict[str, Any]]] = []  # (entry, set_kwargs)
+    used_base: set[str] = set()
+
+    def _try_pick(pool: tuple[_VGCSpeciesEntry, ...], kw: dict[str, Any]) -> bool:
+        cands = [e for e in pool if e.base_species not in used_base]
+        if not cands:
+            return False
+        pick = rng.choices(cands, weights=[e.weight for e in cands], k=1)[0]
+        used_base.add(pick.base_species)
+        chosen.append((pick, kw))
+        return True
+
+    if arch == "weather":
+        w_kind = rng.choice(("rain", "sun", "sand", "snow"))
+        _try_pick(dex.weather_setters.get(w_kind, ()), {"prefer_ability_set": _WEATHER_SETTER_AB[w_kind]})
+        for _ in range(rng.choice((1, 2))):
+            _try_pick(dex.weather_abusers.get(w_kind, ()), {"prefer_ability_set": _WEATHER_ABUSER_AB[w_kind]})
+    elif arch == "trickroom":
+        _try_pick(dex.tr_setters, {"force_move": "trickroom", "trick_room": True})
+        if rng.random() < 0.45:
+            _try_pick(dex.tr_setters, {"force_move": "trickroom", "trick_room": True})
+        for _ in range(2):
+            _try_pick(dex.tr_sweepers, {"trick_room": True})
+        _try_pick(dex.support_mons, {"trick_room": True})
+    elif arch == "tailwind":
+        _try_pick(dex.tw_setters, {"force_move": "tailwind"})
+        _try_pick(dex.mega_mons, {"allow_mega": True})
+        _try_pick(dex.support_mons, {})
+    else:  # balanced goodstuffs
+        _try_pick(dex.mega_mons, {"allow_mega": True})
+        _try_pick(dex.support_mons, {})
+
+    # Fill remaining slots up to 6 with weighted diverse species across the entire dex
+    while len(chosen) < 6:
+        pick = rng.choices(dex.species, weights=dex.weights, k=1)[0]
+        if pick.base_species in used_base:
+            continue
+        used_base.add(pick.base_species)
+        chosen.append((pick, {"trick_room": arch == "trickroom" and pick.base_stats["spe"] <= 65}))
+
+    # Cap Mega Stones to 1-2 per team so teams mirror real Champions Reg M rosters
+    mega_budget = rng.choices((1, 2), weights=(0.75, 0.25), k=1)[0]
+    megas_used = 0
+    used_items: set[str] = set()
+    team: list[dict[str, Any]] = []
+    for entry, kw in chosen:
+        can_mega = bool(kw.get("allow_mega", True)) and megas_used < mega_budget
+        mon = _synthesize_vgc_mon(
+            entry, dex, rng, used_items,
+            allow_mega=can_mega,
+            trick_room=bool(kw.get("trick_room", False)),
+            force_move=kw.get("force_move"),
+            prefer_ability_set=kw.get("prefer_ability_set"),
+        )
+        if any(mon["item"] == ms[0] for ms in entry.mega_stones):
+            megas_used += 1
+        team.append(mon)
+    rng.shuffle(team)
+    return team
 
 
 def load_teams_json(path: Path) -> tuple[list[list[dict]], list[float]]:
@@ -172,9 +761,14 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
 
     When `spec == "mix"`, combines `meta_frac` Reg M-C tournament teams (weighted by tournament
     share) with `1 - meta_frac` fresh `random_team` sets without duplicate resampling.
+    When `spec == "vgc"`, generates competitive synthetic VGC teams across all legal Champions
+    species & Mega Stones (`generate_vgc_team`).
+    When `spec == "vgc_mix"`, combines `meta_frac` Reg M-C tournament teams with `1 - meta_frac`
+    fresh competitive synthetic VGC teams (keeping synthetic sets Pokédex-legal under mutation).
     When `mutate_frac > 0`, that fraction of pool entries are Nessie-style set mutations.
     """
     unique_exact = False
+    is_vgc_synth = False
     if spec == "random":
         if mutate_frac <= 0:
             return None, set()
@@ -182,6 +776,11 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         base = [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(pool_size)]
         weights = [1.0] * len(base)
         unique_exact = True
+    elif spec == "vgc":
+        base = [generate_vgc_team(rng) for _ in range(pool_size)]
+        weights = [1.0] * len(base)
+        unique_exact = True
+        is_vgc_synth = True
     elif spec == "meta":
         base, weights = load_teams_json(META_POOL_PATH)
     elif spec == "mix":
@@ -193,6 +792,16 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         base = meta_expanded + rand_teams
         weights = [1.0] * len(base)
         unique_exact = True
+    elif spec == "vgc_mix":
+        meta, meta_w = load_teams_json(META_POOL_PATH)
+        n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
+        meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
+                         else rng.choices(meta, weights=meta_w, k=n_meta))
+        synth_teams = [generate_vgc_team(rng) for _ in range(pool_size - len(meta_expanded))]
+        base = meta_expanded + synth_teams
+        weights = [1.0] * len(base)
+        unique_exact = True
+        is_vgc_synth = True
     else:
         base, weights = load_teams_json(Path(spec))
 
@@ -200,7 +809,7 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
     n_mut = int(round(pool_size * mutate_frac)) if mutate_frac > 0 else 0
     n_clean = max(0, pool_size - n_mut)
     if unique_exact and len(base) == pool_size:
-        # Preserve 100% of freshly generated random teams without lossy with-replacement draws.
+        # Preserve 100% of freshly generated teams without lossy with-replacement draws.
         order = list(base)
         rng.shuffle(order)
         teams = order[:n_clean]
@@ -222,8 +831,11 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
             items = sorted(set(items) | set(extra_items))
             abilities = sorted(set(abilities) | set(extra_ab))
             moves = sorted(set(moves) | set(extra_mv))
+        # On competitive synthetic VGC pools, keep swaps off by default (EV perturbation + R05
+        # species overrides provide huge Reg M-D novelty without injecting illegal moves/abilities).
+        eff_swap = 0.0 if is_vgc_synth else swap_prob
         for src in mut_sources:
-            teams.append(mutate_team(src, rng, items, abilities, moves, swap_prob=swap_prob))
+            teams.append(mutate_team(src, rng, items, abilities, moves, swap_prob=eff_swap))
     return ppk_py.TeamPool(teams), species
 
 

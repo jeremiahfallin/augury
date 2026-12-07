@@ -544,11 +544,11 @@ def main() -> None:
     if torch.device(cfg.device).type == "cuda":
         torch.set_float32_matmul_precision("high")
     use_amp = resolve_amp(cfg.device, cfg.amp)
-    eval_teams_name = cfg.eval_teams or ("meta" if cfg.teams == "mix" else cfg.teams)
+    eval_teams_name = cfg.eval_teams or ("meta" if cfg.teams in ("mix", "vgc_mix") else cfg.teams)
 
     commit = engine_commit()
     team_desc = f"{cfg.teams} ("
-    if cfg.teams == "mix":
+    if cfg.teams in ("mix", "vgc_mix"):
         team_desc += f"meta {cfg.meta_frac:.0%}, "
     team_desc += f"mutate {cfg.mutate_frac:.0%}, pool {cfg.pool_size}, refresh {cfg.refresh_every})"
     log(f"Run {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'}), "
@@ -604,6 +604,11 @@ def main() -> None:
         eval_teams_name, random.Random(cfg.seed + 99991),
         mutate_frac=0.0, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
     )
+    eval_vgc_pool = (
+        build_team_pool("vgc", random.Random(cfg.seed + 88881), mutate_frac=0.0, pool_size=2048)[0]
+        if eval_teams_name != "vgc"
+        else None
+    )
 
     learner = PolicyPlayer(agent, cfg.device, amp=use_amp)
     league = None
@@ -649,7 +654,7 @@ def main() -> None:
             f"max_cycle_u={cfg.exploiter_max_updates}")
 
     tourney_ledger = TournamentLedger(teams=eval_teams_name) if cfg.tourney_every > 0 else None
-    can_refresh = cfg.refresh_every > 0 and (cfg.mutate_frac > 0 or cfg.teams == "mix")
+    can_refresh = cfg.refresh_every > 0 and (cfg.mutate_frac > 0 or cfg.teams in ("mix", "vgc", "vgc_mix"))
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     total_decisions = 0
     t_start = time.perf_counter()
@@ -735,6 +740,11 @@ def main() -> None:
                 stats["vs_heuristic_random"] = play_match(
                     player, "simple_heuristics", cfg.eval_battles, eval_rng, **rnd_kw
                 )["win_rate"]
+            if eval_vgc_pool is not None:
+                vgc_kw = {**eval_kw, "team_pool": eval_vgc_pool}
+                stats["vs_heuristic_vgc"] = play_match(
+                    player, "simple_heuristics", cfg.eval_battles, eval_rng, **vgc_kw
+                )["win_rate"]
             stats["eval_s"] = time.perf_counter() - t_eval
             previous = copy.deepcopy(agent)
 
@@ -816,6 +826,8 @@ def main() -> None:
                 line += f"  anc {stats['vs_anchor']:.1%}"
             if "vs_heuristic_random" in stats:
                 line += f"  hrnd {stats['vs_heuristic_random']:.1%}"
+            if "vs_heuristic_vgc" in stats:
+                line += f"  hvgc {stats['vs_heuristic_vgc']:.1%}"
         if "elo" in stats:
             line += f"  | Elo {stats['elo']:.0f}+/-{stats['elo_ci95']:.0f}"
         log(line)
