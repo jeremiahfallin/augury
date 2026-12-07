@@ -971,10 +971,21 @@ def belief_loss(
                 valid_p = pid > 0
                 prev_mask[:, :, r, :].scatter_(-1, pid.clamp(0, mv_v - 1), valid_p)
     mv_logits_f = move_logits.float().masked_fill(prev_mask, -1e9)
-    l_mv = (
-        F.cross_entropy(mv_logits_f[mv_mask], gt_mv[mv_mask], label_smoothing=ls)
-        if mv_mask.any() else zero
-    )
+    if mv_mask.any():
+        log_p = F.log_softmax(mv_logits_f[mv_mask], dim=-1)
+        tgt_m = gt_mv[mv_mask]
+        nll = -log_p.gather(-1, tgt_m.unsqueeze(-1)).squeeze(-1)
+        if ls > 0.0:
+            # Smooth ONLY over unmasked non-padding move classes (never `-1e9` masked slots!).
+            valid_c = ~prev_mask[mv_mask]
+            valid_c[:, 0] = False
+            denom = valid_c.sum(dim=-1).clamp(min=1).to(log_p.dtype)
+            smooth = -log_p.masked_fill(~valid_c, 0.0).sum(dim=-1) / denom
+            l_mv = ((1.0 - ls) * nll + ls * smooth).mean()
+        else:
+            l_mv = nll.mean()
+    else:
+        l_mv = zero
 
     # Weighted joint NLL (each hidden Pokémon has 1 item + 1 ability + 4 moves)
     total = l_it + l_ab + 2.0 * l_mv

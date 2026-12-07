@@ -82,8 +82,8 @@ def test_belief_teacher_forward_backward_and_reveal_conditioning() -> None:
         extra=torch.from_numpy(masked.extra),
     )
     it_l, ab_l, mv_l = model.forward_teacher(obs_t, gt_seq)
-    loss, st = belief_loss(it_l, ab_l, mv_l, gt_seq, it_m, ab_m, mv_m)
-    assert torch.isfinite(loss) and st["loss"] > 0.0
+    loss, st = belief_loss(it_l, ab_l, mv_l, gt_seq, it_m, ab_m, mv_m, label_smoothing=0.05)
+    assert torch.isfinite(loss) and 0.0 < st["loss"] < 100.0 and st["nll_mv"] < 20.0
     loss.backward()
     grad_norm = sum(float(p.grad.abs().sum().item()) for p in model.parameters() if p.grad is not None)
     assert grad_norm > 0.0
