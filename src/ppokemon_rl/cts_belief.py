@@ -939,6 +939,8 @@ def belief_loss(
     item_mask: torch.Tensor,
     ab_mask: torch.Tensor,
     mv_mask: torch.Tensor,
+    *,
+    label_smoothing: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact autoregressive negative log-likelihood on hidden CTS slots (with without-replacement
     move masking so previously-placed moves on the same Pokémon are excluded from the softmax)."""
@@ -947,14 +949,15 @@ def belief_loss(
     gt_it = gt6[:, :, 0]
     gt_ab = gt6[:, :, 1]
     gt_mv = gt6[:, :, 2:6]  # [B, 6, 4]
+    ls = float(label_smoothing)
 
     zero = item_logits.new_tensor(0.0)
     l_it = (
-        F.cross_entropy(item_logits[item_mask].float(), gt_it[item_mask])
+        F.cross_entropy(item_logits[item_mask].float(), gt_it[item_mask], label_smoothing=ls)
         if item_mask.any() else zero
     )
     l_ab = (
-        F.cross_entropy(ab_logits[ab_mask].float(), gt_ab[ab_mask])
+        F.cross_entropy(ab_logits[ab_mask].float(), gt_ab[ab_mask], label_smoothing=ls)
         if ab_mask.any() else zero
     )
 
@@ -969,7 +972,7 @@ def belief_loss(
                 prev_mask[:, :, r, :].scatter_(-1, pid.clamp(0, mv_v - 1), valid_p)
     mv_logits_f = move_logits.float().masked_fill(prev_mask, -1e9)
     l_mv = (
-        F.cross_entropy(mv_logits_f[mv_mask], gt_mv[mv_mask])
+        F.cross_entropy(mv_logits_f[mv_mask], gt_mv[mv_mask], label_smoothing=ls)
         if mv_mask.any() else zero
     )
 
@@ -991,6 +994,7 @@ def collect_belief_dataset(
     meta_frac: float = 0.40,
     mutate_frac: float = 0.35,
     pool_size: int = 4096,
+    pool_chunks: int = 1,
     envs: int = 64,
     threads: int = 8,
     seed: int = 1,
@@ -998,61 +1002,73 @@ def collect_belief_dataset(
     sample_prob: float = 0.50,
     amp: bool = True,
 ) -> dict[str, np.ndarray]:
-    """Collect CTS-masked `(public_obs, ground_truth_foe_sets)` frames from fast `Arena` self-play."""
+    """Collect CTS-masked `(public_obs, ground_truth_foe_sets)` frames from fast `Arena` self-play.
+
+    With `pool_chunks > 1`, rotates through `pool_chunks` freshly generated team pools & R05
+    species overrides so the belief model sees tens of thousands of distinct teams without overfitting.
+    """
     rng = random.Random(seed)
     dev = torch.device(device)
     agent, _ = load_agent(policy_ckpt, dev)
     player = PolicyPlayer(agent, str(dev), greedy=False, amp=amp)
 
-    pool, pool_species = build_team_pool(
-        teams, rng, mutate_frac=mutate_frac, pool_size=pool_size, meta_frac=meta_frac,
-    )
-    overrides = build_species_overrides_list(envs, pool_species, mutate_frac, rng)
-    arena = Arena(
-        envs,
-        lambda _k: (player, player),
-        rng,
-        max_decisions=250,
-        team_pool=pool,
-        species_overrides=overrides,
-        threads=threads,
-        fast_rng=True,
-        cts=True,
-    )
-
     fields_l, mids_l, mfeats_l, hists_l, extras_l = [], [], [], [], []
     gt_it_l, gt_ab_l, gt_mv_l, bid_l = [], [], [], []
 
-    cur_bid = np.arange(envs, dtype=np.int32)
-    next_bid = envs
-    finished = 0
+    n_chunks = max(1, int(pool_chunks))
+    per_chunk = max(1, math.ceil(battles / n_chunks))
+    next_bid = 0
+    finished_total = 0
     np_rng = np.random.default_rng(seed + 7)
     t0 = time.time()
 
-    while finished < battles:
-        acted, done_list = arena.round()
-        rd = acted.get(player)
-        if rd is not None and rd.struct is not None and rd.cts_gt is not None:
-            st = rd.struct
-            gt = rd.cts_gt
-            n_row = len(rd.slots)
-            keep = (rd.obs[:, 1] == 1.0) | (np_rng.random(n_row) < sample_prob)
-            if keep.any():
-                k_idx = np.flatnonzero(keep)
-                fields_l.append(st.field[k_idx].copy())
-                mids_l.append(st.mon_ids[k_idx].copy())
-                mfeats_l.append(st.mon_feats[k_idx].copy())
-                hists_l.append(st.history[k_idx].copy())
-                extras_l.append(st.extra[k_idx].copy())
-                gt_it_l.append(gt.foe_item[k_idx].copy())
-                gt_ab_l.append(gt.foe_ability[k_idx].copy())
-                gt_mv_l.append(gt.foe_moves[k_idx].copy())
-                bid_l.append(cur_bid[rd.slots[k_idx] // 2].copy())
-        if done_list:
-            finished += len(done_list)
-            for fin in done_list:
-                cur_bid[fin.battle] = next_bid
-                next_bid += 1
+    for ch in range(n_chunks):
+        target_ch = min(per_chunk, battles - finished_total)
+        if target_ch <= 0:
+            break
+        pool, pool_species = build_team_pool(
+            teams, rng, mutate_frac=mutate_frac, pool_size=pool_size, meta_frac=meta_frac,
+        )
+        overrides = build_species_overrides_list(envs, pool_species, mutate_frac, rng)
+        arena = Arena(
+            envs,
+            lambda _k: (player, player),
+            rng,
+            max_decisions=250,
+            team_pool=pool,
+            species_overrides=overrides,
+            threads=threads,
+            fast_rng=True,
+            cts=True,
+        )
+        cur_bid = np.arange(next_bid, next_bid + envs, dtype=np.int32)
+        next_bid += envs
+        fin_ch = 0
+        while fin_ch < target_ch:
+            acted, done_list = arena.round()
+            rd = acted.get(player)
+            if rd is not None and rd.struct is not None and rd.cts_gt is not None:
+                st = rd.struct
+                gt = rd.cts_gt
+                n_row = len(rd.slots)
+                keep = (rd.obs[:, 1] == 1.0) | (np_rng.random(n_row) < sample_prob)
+                if keep.any():
+                    k_idx = np.flatnonzero(keep)
+                    fields_l.append(st.field[k_idx].copy())
+                    mids_l.append(st.mon_ids[k_idx].copy())
+                    mfeats_l.append(st.mon_feats[k_idx].copy())
+                    hists_l.append(st.history[k_idx].copy())
+                    extras_l.append(st.extra[k_idx].copy())
+                    gt_it_l.append(gt.foe_item[k_idx].copy())
+                    gt_ab_l.append(gt.foe_ability[k_idx].copy())
+                    gt_mv_l.append(gt.foe_moves[k_idx].copy())
+                    bid_l.append(cur_bid[rd.slots[k_idx] // 2].copy())
+            if done_list:
+                fin_ch += len(done_list)
+                for fin in done_list:
+                    cur_bid[fin.battle] = next_bid
+                    next_bid += 1
+        finished_total += fin_ch
 
     dt = time.time() - t0
     out = {
@@ -1067,8 +1083,8 @@ def collect_belief_dataset(
         "battle_id": np.concatenate(bid_l, axis=0).astype(np.int32),
     }
     print(
-        f"[belief-collect] {finished} battles -> {len(out['battle_id']):,} CTS frames in {dt:.1f}s "
-        f"({finished / max(dt, 1e-6):.1f} b/s)",
+        f"[belief-collect] {finished_total} battles ({n_chunks} pool chunks) -> "
+        f"{len(out['battle_id']):,} CTS frames in {dt:.1f}s ({finished_total / max(dt, 1e-6):.1f} b/s)",
         flush=True,
     )
     return out
@@ -1162,6 +1178,7 @@ def train_belief_model(
     lr: float = 3e-4,
     weight_decay: float = 2e-2,
     reveal_drop: float = 0.15,
+    label_smoothing: float = 0.05,
     val_frac: float = 0.10,
     seed: int = 1,
     device: str = "cuda",
@@ -1236,7 +1253,9 @@ def train_belief_model(
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 it_l, ab_l, mv_l = model.forward_teacher(obs, gt_seq)
-                loss, _ = belief_loss(it_l, ab_l, mv_l, gt_seq, it_m, ab_m, mv_m)
+                loss, _ = belief_loss(
+                    it_l, ab_l, mv_l, gt_seq, it_m, ab_m, mv_m, label_smoothing=label_smoothing,
+                )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -1283,6 +1302,7 @@ def main() -> None:
     p_col.add_argument("--meta-frac", type=float, default=0.40)
     p_col.add_argument("--mutate-frac", type=float, default=0.35)
     p_col.add_argument("--pool-size", type=int, default=4096)
+    p_col.add_argument("--pool-chunks", type=int, default=5, help="number of fresh team pools rotated during collection")
     p_col.add_argument("--envs", type=int, default=64)
     p_col.add_argument("--threads", type=int, default=8)
     p_col.add_argument("--sample-prob", type=float, default=0.50)
@@ -1299,6 +1319,7 @@ def main() -> None:
     p_tr.add_argument("--dec-layers", type=int, default=3)
     p_tr.add_argument("--dropout", type=float, default=0.20)
     p_tr.add_argument("--reveal-drop", type=float, default=0.15)
+    p_tr.add_argument("--label-smoothing", type=float, default=0.05)
     p_tr.add_argument("--epochs", type=int, default=12)
     p_tr.add_argument("--batch-size", type=int, default=256)
     p_tr.add_argument("--lr", type=float, default=3e-4)
@@ -1316,6 +1337,7 @@ def main() -> None:
             meta_frac=args.meta_frac,
             mutate_frac=args.mutate_frac,
             pool_size=args.pool_size,
+            pool_chunks=args.pool_chunks,
             envs=args.envs,
             threads=args.threads,
             seed=args.seed,
@@ -1346,6 +1368,7 @@ def main() -> None:
             lr=args.lr,
             weight_decay=args.weight_decay,
             reveal_drop=args.reveal_drop,
+            label_smoothing=args.label_smoothing,
             seed=args.seed,
             device=args.device,
             amp=args.amp,
