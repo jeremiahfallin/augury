@@ -117,6 +117,14 @@ _COMP_ITEMS_SUPPORT = (
     "Safety Goggles", "Focus Sash", "Light Clay", "Eject Button", "Eject Pack",
     "Mirror Herb", "Adrenaline Orb",
 )
+_REG_MD_FEATURED_SPECIES = frozenset({
+    "heatran", "dondozo", "tatsugiri", "tatsugiridroopy", "tatsugiristretchy",
+    "latias", "latios", "terrakion", "cobalion", "virizion",
+    "regieleki", "regidrago", "registeel", "regirock", "regice", "regigigas",
+    "porygonz", "flamigo", "grafaiai", "flygon", "greninjabond",
+    "zangoose", "seviper", "grumpig", "kecleon", "cryogonal",
+})
+_FOUR_ATTACK_ITEMS = ("choiceband", "choicespecs", "assaultvest", "choicescarf")
 
 
 def _norm_id(s: Any) -> str:
@@ -260,9 +268,12 @@ def _vgc_dex() -> _VGCDex | None:
             (mv_set & {"fakeout", "followme", "ragepowder", "spore", "partingshot", "helpinghand", "wideguard", "icywind"})
             or (ab_set & {"intimidate", "prankster", "friendguard", "regenerator", "drizzle", "drought", "sandstream", "snowwarning"})
         )
-        # Weight all 293 legal species smoothly toward competitive BST / VGC support roles
+        # Weight all legal species smoothly toward competitive BST / VGC support roles
+        # (boosting Reg M-D's newly unlocked roster slightly so new threats get rich training reps).
         score_bst = max(eff_bst, 510 if (has_supp or has_tr or has_tw) else eff_bst)
         w = max(0.20, ((score_bst - 330.0) / 210.0) ** 2)
+        if allow_greninja_bond and sp_id in _REG_MD_FEATURED_SPECIES:
+            w *= 1.8
         entries.append(_VGCSpeciesEntry(
             name=r["name"],
             sp_id=sp_id,
@@ -421,15 +432,38 @@ def _synthesize_vgc_mon(
                 top_s2 = other_stab[: min(2, len(other_stab))]
                 _add_mv(rng.choices([x[1] for x in top_s2], weights=[x[0] for x in top_s2], k=1)[0])
 
-    # Utility slot (1-2 for support mons, 0-1 for attackers)
-    n_util = 2 if is_support else (1 if (util_cands and rng.random() < 0.65) else 0)
+    # Pre-commit ~30% of non-Mega, non-support attackers to a 4-attack Choice / Assault Vest role
+    # BEFORE selecting moves so Protect/utility moves don't accidentally crowd out Choice Band/Specs/AV!
+    locked_4atk_item = ""
+    if chosen_mega is None and not is_support and len(scored_atk) >= 4 and force_move is None:
+        cand_4atk: list[str] = []
+        for iid in _FOUR_ATTACK_ITEMS:
+            if iid not in dex.supported_items_by_id:
+                continue
+            rname = dex.supported_items_by_id[iid]
+            if rname in used_items:
+                continue
+            if iid == "choiceband" and off_cat != "Physical":
+                continue
+            if iid == "choicespecs" and off_cat != "Special":
+                continue
+            if iid == "assaultvest" and bulk < 235:
+                continue
+            if iid == "choicescarf" and spe < 65:
+                continue
+            cand_4atk.append(rname)
+        if cand_4atk and rng.random() < 0.30:
+            locked_4atk_item = rng.choice(cand_4atk)
+
+    # Utility slot (1-2 for support mons, 0-1 for attackers, 0 for Choice/Assault Vest)
+    n_util = 0 if locked_4atk_item else (2 if is_support else (1 if (util_cands and rng.random() < 0.65) else 0))
     avail_u = [m for m in util_cands if m not in picked_ids]
     if n_util > 0 and avail_u:
         for m in rng.sample(avail_u, min(n_util, len(avail_u))):
             _add_mv(m)
 
-    # Protect slot (~72% on non-4-attackers, decided before item)
-    want_protect = bool(prot_cands and not (rng.random() < 0.25 and not is_support))
+    # Protect slot (~72% on non-4-attackers; disabled on Choice/Assault Vest sets)
+    want_protect = bool(not locked_4atk_item and prot_cands and not (rng.random() < 0.25 and not is_support))
     if want_protect and len(picked_ids) < 4:
         p_pick = "protect" if "protect" in prot_cands else prot_cands[0]
         if p_pick not in picked_ids:
@@ -466,6 +500,8 @@ def _synthesize_vgc_mon(
     # 4. Pick competitive VGC item (respecting Item Clause and move compatibility!)
     if chosen_mega is not None:
         item_name = chosen_mega[0]
+    elif locked_4atk_item and not has_status_mv:
+        item_name = locked_4atk_item
     elif ab_id in ("guts", "marvelscale", "quickfeet") and "flameorb" in dex.supported_items_by_id and dex.supported_items_by_id["flameorb"] not in used_items and rng.random() < 0.70:
         item_name = dex.supported_items_by_id["flameorb"]
     elif ab_id in ("poisonheal", "toxicboost") and "toxicorb" in dex.supported_items_by_id and dex.supported_items_by_id["toxicorb"] not in used_items and rng.random() < 0.75:
@@ -566,7 +602,18 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
     if dex is None:
         return ppk_py.random_team(random_seed(rng), fast=True)
 
-    arch = rng.choices(("balanced", "tailwind", "weather", "trickroom"), weights=(0.30, 0.25, 0.25, 0.20), k=1)[0]
+    has_dozo = (
+        "dondozo" in dex.by_id
+        and any(t in dex.by_id for t in ("tatsugiri", "tatsugiridroopy", "tatsugiristretchy"))
+    )
+    if has_dozo:
+        arch = rng.choices(
+            ("balanced", "tailwind", "weather", "trickroom", "dozo"),
+            weights=(0.24, 0.22, 0.20, 0.16, 0.18),
+            k=1,
+        )[0]
+    else:
+        arch = rng.choices(("balanced", "tailwind", "weather", "trickroom"), weights=(0.30, 0.25, 0.25, 0.20), k=1)[0]
     chosen: list[tuple[_VGCSpeciesEntry, dict[str, Any]]] = []  # (entry, set_kwargs)
     used_base: set[str] = set()
 
@@ -579,7 +626,29 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
         chosen.append((pick, kw))
         return True
 
-    if arch == "weather":
+    if arch == "dozo":
+        dozo_e = dex.by_id["dondozo"]
+        used_base.add(dozo_e.base_species)
+        chosen.append((dozo_e, {
+            "allow_mega": False,
+            "force_move": "orderup" if "orderup" in dozo_e.moves else None,
+            "prefer_ability_set": frozenset({"unaware", "oblivious"}),
+        }))
+        tatsu_cands = [dex.by_id[t] for t in ("tatsugiri", "tatsugiridroopy", "tatsugiristretchy") if t in dex.by_id]
+        if tatsu_cands:
+            tatsu_e = rng.choice(tatsu_cands)
+            used_base.add(tatsu_e.base_species)
+            chosen.append((tatsu_e, {
+                "allow_mega": rng.random() < 0.15,
+                "prefer_ability_set": frozenset({"commander"}),
+            }))
+        if "flamigo" in dex.by_id and rng.random() < 0.45:
+            flam_e = dex.by_id["flamigo"]
+            used_base.add(flam_e.base_species)
+            chosen.append((flam_e, {"prefer_ability_set": frozenset({"costar"})}))
+        _try_pick(dex.mega_mons, {"allow_mega": True})
+        _try_pick(dex.support_mons, {})
+    elif arch == "weather":
         w_kind = rng.choice(("rain", "sun", "sand", "snow"))
         _try_pick(dex.weather_setters.get(w_kind, ()), {"prefer_ability_set": _WEATHER_SETTER_AB[w_kind]})
         for _ in range(rng.choice((1, 2))):
@@ -598,6 +667,21 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
     else:  # balanced goodstuffs
         _try_pick(dex.mega_mons, {"allow_mega": True})
         _try_pick(dex.support_mons, {})
+
+    # Optional Beat Up + Justified (Whimsicott + Terrakion/Cobalion/Virizion) Reg M-D synergy
+    if (
+        len(chosen) < 6
+        and "whimsicott" in dex.by_id
+        and "whimsicott" not in used_base
+        and any(e.sp_id in ("terrakion", "cobalion", "virizion") for e, _ in chosen)
+        and rng.random() < 0.40
+    ):
+        whim = dex.by_id["whimsicott"]
+        used_base.add(whim.base_species)
+        chosen.append((whim, {
+            "force_move": "beatup" if "beatup" in whim.moves else None,
+            "prefer_ability_set": frozenset({"prankster"}),
+        }))
 
     # Fill remaining slots up to 6 with weighted diverse species across the entire dex
     while len(chosen) < 6:
