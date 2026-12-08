@@ -1625,7 +1625,7 @@ def main() -> None:
             )
             searcher = MatrixSearcher(
                 agent, dev, scfg, rng=random.Random(args.seed + 555),
-                value_agent=val_agent, belief_agent=belief_agent,
+                value_agent=val_agent, belief_model=belief_agent,
             )
             s_done, c_pairs, bid = collect_search_and_child_mc(
                 buf, searcher, base_player, mc_labeler,

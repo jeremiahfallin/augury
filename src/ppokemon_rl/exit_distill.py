@@ -1098,7 +1098,7 @@ def main() -> None:
         )
         searcher = MatrixSearcher(
             agent, dev, scfg, rng=random.Random(args.seed + 777),
-            value_agent=val_agent, belief_agent=belief_agent,
+            value_agent=val_agent, belief_model=belief_agent,
         )
         print(
             f"Collecting Search-Nash dataset on {args.teams} (mode={'CTS' if use_cts else 'OTS'}, "
