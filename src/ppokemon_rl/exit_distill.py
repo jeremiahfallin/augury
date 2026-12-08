@@ -41,6 +41,7 @@ from .actions import COMPONENTS, NULL, TEAM_PREVIEW, encode_env_actions
 from .agent import choice_logits, load_agent, pad_choices, save_agent
 from .arena import Arena, PolicyPlayer, normalize_builtin_opponent
 from .cts import SingleEnvCTSTracker
+from .cts_belief import load_belief_model
 from .engine import engine_commit, random_seed
 from .features import REQUEST_STATE, check_engine
 from .ppo import Config as PPOConfig
@@ -1001,6 +1002,7 @@ def main() -> None:
                     help="CTS search world prior: 'meta', 'none' (zero prior for unseen formats), or JSON pool path")
     ap.add_argument("--search-cts-temp", type=float, default=1.0, help="temperature for neural CTS world sampling")
     ap.add_argument("--value-ckpt", default="", help="calibrated value critic checkpoint for Search v4 collection")
+    ap.add_argument("--belief-ckpt", default="", help="optional autoregressive CTSBeliefTransformer checkpoint for Search v4 collection")
     ap.add_argument("--opp-ckpts", nargs="*", default=[], help="opponent checkpoints / exploiter dirs for collection")
     ap.add_argument("--battles", type=int, default=600, help="Search-Nash battles to collect per shard")
     ap.add_argument("--self-frac", type=float, default=0.60, help="fraction of Search-vs-Search battles (2x data)")
@@ -1071,6 +1073,7 @@ def main() -> None:
         agent, _ = load_agent(args.checkpoint, dev)
         use_cts = bool(getattr(agent, "cts", False)) if args.cts is None else bool(args.cts)
         val_agent = load_agent(args.value_ckpt, dev)[0] if args.value_ckpt else None
+        belief_agent = load_belief_model(args.belief_ckpt, dev)[0] if args.belief_ckpt else None
         team_pool, _ = build_team_pool(
             args.teams, rng, mutate_frac=args.mutate_frac, pool_size=args.pool_size, meta_frac=args.meta_frac,
         )
@@ -1093,12 +1096,15 @@ def main() -> None:
             search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
             cts=use_cts, cts_belief_temp=args.search_cts_temp, cts_prior=args.cts_prior,
         )
-        searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 777), value_agent=val_agent)
+        searcher = MatrixSearcher(
+            agent, dev, scfg, rng=random.Random(args.seed + 777),
+            value_agent=val_agent, belief_agent=belief_agent,
+        )
         print(
             f"Collecting Search-Nash dataset on {args.teams} (mode={'CTS' if use_cts else 'OTS'}, "
             f"cts_prior={args.cts_prior}, meta_frac={args.meta_frac:.2f}, mutate={args.mutate_frac:.2f}): "
             f"battles={args.battles} (self={args.self_frac:.0%}, ckpt={args.ckpt_frac:.0%}, opp_ckpts={len(opp_players)}, "
-            f"value_ckpt={args.value_ckpt or 'native'})",
+            f"value_ckpt={args.value_ckpt or 'native'}, belief_ckpt={args.belief_ckpt or 'marginal'})",
             flush=True,
         )
         buf = SearchNashBuffer()

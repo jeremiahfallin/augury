@@ -543,16 +543,14 @@ def _synthesize_vgc_mon(
     if item_name:
         used_items.add(item_name)
 
-    # 5. Build synergistic Champions 66-SP spread & nature
+    # 5. Build synergistic Champions 66-SP spread & nature (Champions requires all IVs == 31)
     off_stat = "atk" if off_cat == "Physical" else "spa"
-    dump_stat = "spa" if off_stat == "atk" else "atk"
     ivs = {s: 31 for s in STATS}
     evs = {s: 0 for s in STATS}
     if trick_room and spe <= 68:
         evs["hp"] = 32
         evs[off_stat] = 32
         evs[rng.choice(("def", "spd"))] = 2
-        ivs["spe"] = 0
         nature = "Brave" if off_stat == "atk" else "Quiet"
     elif is_support:
         evs["hp"] = 32
@@ -578,8 +576,6 @@ def _synthesize_vgc_mon(
         if rem > 0:
             evs["spe" if spe >= 70 else rng.choice(("def", "spd"))] = rem
         nature = "Adamant" if off_stat == "atk" else "Modest"
-    if off_stat == "spa":
-        ivs["atk"] = 0 if rng.random() < 0.5 else 31
 
     return {
         "name": entry.name,

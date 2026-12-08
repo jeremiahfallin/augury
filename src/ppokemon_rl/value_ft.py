@@ -47,6 +47,7 @@ from .agent import choice_logits, load_agent, make_agent, pad_flat_choices, save
 from .arena import PolicyPlayer, normalize_builtin_opponent
 from .belief import SpreadBeliefTracker
 from .cts import SingleEnvCTSTracker, VecCTSTracker
+from .cts_belief import load_belief_model
 from .engine import engine_commit, random_seed
 from .features import OBS_LEN, REQUEST_STATE, check_engine
 from .search import MAX_ROWS_PER_SIDE, MatrixSearcher, SearchConfig
@@ -1488,6 +1489,7 @@ def main() -> None:
     ap.add_argument("--offpolicy-mc-positions", type=int, default=4000, help="Stream C2: off-policy heuristic/perturbed/exploiter states labeled via MC-R")
     ap.add_argument("--search-battles", type=int, default=200, help="Stream B: full MatrixSearcher battles (strong symmetric)")
     ap.add_argument("--search-value-ckpt", default="", help="optional calibrated value critic for Stream B search")
+    ap.add_argument("--search-belief-ckpt", default="", help="optional autoregressive CTSBeliefTransformer for Stream B search")
     ap.add_argument("--children-per-battle", type=int, default=3, help="Stream C: MC-R child states per search battle")
     ap.add_argument("--mc-rollouts", type=int, default=32, help="Stream C/C2: parallel symmetric rollouts per position")
     ap.add_argument("--envs", type=int, default=64, help="parallel VecEnv slots for Stream A")
@@ -1612,6 +1614,7 @@ def main() -> None:
         if args.search_battles > 0:
             t_b = time.perf_counter()
             val_agent = load_agent(args.search_value_ckpt, dev)[0] if args.search_value_ckpt else None
+            belief_agent = load_belief_model(args.search_belief_ckpt, dev)[0] if args.search_belief_ckpt else None
             eff_worlds = args.search_worlds if args.search_worlds > 0 else (4 if use_cts else 2)
             scfg = SearchConfig(
                 top_k=8, opp_top_k=10, seeds=max(8, eff_worlds * 2), worlds=eff_worlds, crn=True,
@@ -1620,7 +1623,10 @@ def main() -> None:
                 search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
                 cts=use_cts, cts_prior=args.cts_prior,
             )
-            searcher = MatrixSearcher(agent, dev, scfg, rng=random.Random(args.seed + 555), value_agent=val_agent)
+            searcher = MatrixSearcher(
+                agent, dev, scfg, rng=random.Random(args.seed + 555),
+                value_agent=val_agent, belief_agent=belief_agent,
+            )
             s_done, c_pairs, bid = collect_search_and_child_mc(
                 buf, searcher, base_player, mc_labeler,
                 battles=args.search_battles, team_pool=team_pool, opp_players=opp_players,

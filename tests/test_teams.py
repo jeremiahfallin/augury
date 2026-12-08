@@ -9,8 +9,8 @@ from ppokemon_rl.agent import Agent
 from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.ppo import Config, collect, make_arena
 from ppokemon_rl.samples import SampleWriter
-from ppokemon_rl.teams import (META_POOL_PATH, build_species_overrides_list, build_team_pool,
-                               load_teams_json, sample_species_overrides)
+from ppokemon_rl.teams import (META_POOL_PATH, STATS, build_species_overrides_list, build_team_pool,
+                               generate_vgc_team, load_teams_json, sample_species_overrides)
 
 
 def test_meta_pool_loads_and_builds_teampool():
@@ -56,3 +56,18 @@ def test_sample_writer_skips_unrecordable_mutated_env(tmp_path):
     saved_path = writer.maybe_save(plain)
     assert saved_path is not None and saved_path.exists()
     assert writer.saved == 1
+
+
+def test_generate_vgc_team_champions_legality():
+    rng = random.Random(17)
+    for _ in range(50):
+        team = generate_vgc_team(rng)
+        assert len(team) == 6
+        items = [m["item"] for m in team if m.get("item")]
+        assert len(items) == len(set(items)), "Item Clause violated"
+        for m in team:
+            assert m["level"] == 50
+            assert len(m["moves"]) == 4 and len(set(m["moves"])) == 4
+            assert all(m["ivs"].get(s) == 31 for s in STATS), f"Champions requires all 31 IVs: {m}"
+            ev_vals = [m["evs"].get(s, 0) for s in STATS]
+            assert all(0 <= v <= 32 for v in ev_vals) and sum(ev_vals) <= 66
