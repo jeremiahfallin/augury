@@ -304,7 +304,8 @@ const CHART_GROUPS = [
     id: "eval", title: "Evaluation Win Rates & Elo",
     charts: [
       { key: "elo", title: "Bradley-Terry Elo (random = 1000)", int: true },
-      { key: "vs_heuristic", title: "vs Simple Heuristics", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_heuristic", title: "vs Simple Heuristics (eval_teams)", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "vs_heuristic_vgc", title: "vs Heuristic (319-sp Synthetic VGC)", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_anchor", title: "vs Anchor Checkpoint", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_heuristic_random", title: "vs Heuristic (Random Teams)", pct: true, ref: 0.5, yRange: [0, 1] },
       { key: "vs_maxbp", title: "vs Max Base Power", pct: true, ref: 0.5, yRange: [0, 1] },
@@ -329,6 +330,7 @@ const CHART_GROUPS = [
       { key: "explained_var", title: "Explained Variance", ref: 0 },
       { key: "entropy", title: "Policy Entropy" },
       { key: "approx_kl", title: "Approx KL", sci: true },
+      { key: "magnet_kl", title: "Ataraxos Magnet KL" },
       { key: "value_loss", title: "Value Loss" },
       { key: "clip_frac", title: "Clip Fraction", pct: true },
       { key: "policy_loss", title: "Policy Loss" },
@@ -338,6 +340,9 @@ const CHART_GROUPS = [
     id: "aux", title: "Auxiliary Heads",
     charts: [
       { key: "aux_opp_acc", title: "Opponent Exact-Choice Accuracy", pct: true, yRange: [0, 1] },
+      { key: "aux_foe_item_acc", title: "CTS Foe Item Acc", pct: true, yRange: [0, 1] },
+      { key: "aux_foe_ability_acc", title: "CTS Foe Ability Acc", pct: true, yRange: [0, 1] },
+      { key: "aux_foe_moves_r4", title: "CTS Foe Moves R@4", pct: true, yRange: [0, 1] },
       { key: "aux_opp", title: "Opponent Choice Loss" },
       { key: "aux_hp", title: "HP Delta MSE" },
       { key: "aux_faint", title: "Faint BCE Loss" },
@@ -528,15 +533,17 @@ function renderSidebar() {
     const col = colorFor(r.name);
     const cfg = r.config || {};
     const lat = r.latest || {};
-    const teams = cfg.teams === "mix" && cfg.meta_frac != null
-      ? `mix ${Math.round(cfg.meta_frac * 100)}/${Math.round((1 - cfg.meta_frac) * 100)}`
+    const teams = (cfg.teams === "mix" || cfg.teams === "vgc_mix") && cfg.meta_frac != null
+      ? `${cfg.teams} ${Math.round(cfg.meta_frac * 100)}/${Math.round((1 - cfg.meta_frac) * 100)}`
       : (cfg.teams || "random");
+    const evalTag = cfg.eval_teams || (cfg.teams === "mix" || cfg.teams === "vgc_mix" ? "meta" : (cfg.teams || "random"));
     const mut = cfg.mutate_frac ? ` ${(cfg.mutate_frac * 100).toFixed(0)}%m` : "";
-    const archTag = cfg.arch === "transformer" ? `xf L${cfg.loops ?? 3}` : "mlp";
+    const archTag = cfg.arch === "transformer" ? `xf L${cfg.loops ?? 3}${cfg.cts ? " CTS" : ""}` : "mlp";
     const prog = r.target_updates ? Math.min(100, (r.update / r.target_updates) * 100) : 0;
     const stats = [];
     if (lat.elo != null) stats.push(`elo ${Math.round(lat.elo)}`);
-    if (lat.vs_heuristic != null) stats.push(`heur ${(lat.vs_heuristic*100).toFixed(1)}%`);
+    if (lat.vs_heuristic != null) stats.push(`heur(${evalTag}) ${(lat.vs_heuristic*100).toFixed(1)}%`);
+    if (lat.vs_heuristic_vgc != null) stats.push(`hvgc ${(lat.vs_heuristic_vgc*100).toFixed(1)}%`);
     if (lat.vs_anchor != null) stats.push(`anc ${(lat.vs_anchor*100).toFixed(1)}%`);
     if (lat.vs_heuristic_random != null) stats.push(`hrnd ${(lat.vs_heuristic_random*100).toFixed(1)}%`);
     else if (lat.vs_maxbp != null && stats.length < 3) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);

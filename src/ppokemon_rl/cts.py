@@ -38,7 +38,7 @@ from .structured import (
     StructuredObs,
     observe_env_structured,
 )
-from .teams import META_POOL_PATH, load_teams_json
+from .teams import META_POOL_PATH, REGMD_META_POOL_PATH, active_meta_pool_path, load_teams_json
 
 # `mon_feats` column indices from Rust `structured.rs`
 MON_MEGA_COL = 20
@@ -218,19 +218,20 @@ def _base_dex_id_maps() -> tuple[
     extra_abilities: set[str] = set()
     extra_moves: set[str] = set()
     extra_species: set[str] = set()
-    if META_POOL_PATH.is_file():
-        meta_teams, _ = load_teams_json(META_POOL_PATH)
-        for team in meta_teams:
-            for mon in team:
-                if mon.get("species"):
-                    extra_species.add(mon["species"])
-                if mon.get("item"):
-                    extra_items.add(mon["item"])
-                if mon.get("ability"):
-                    extra_abilities.add(mon["ability"])
-                for mv in mon.get("moves") or ():
-                    if mv:
-                        extra_moves.add(mv)
+    for mp in (META_POOL_PATH, REGMD_META_POOL_PATH):
+        if mp.is_file():
+            meta_teams, _ = load_teams_json(mp)
+            for team in meta_teams:
+                for mon in team:
+                    if mon.get("species"):
+                        extra_species.add(mon["species"])
+                    if mon.get("item"):
+                        extra_items.add(mon["item"])
+                    if mon.get("ability"):
+                        extra_abilities.add(mon["ability"])
+                    for mv in mon.get("moves") or ():
+                        if mv:
+                            extra_moves.add(mv)
 
     # 1. Direct dex_lookup for species (including otherFormes / Mega formes!) and moves
     species_to_id: dict[str, int] = {}
@@ -373,8 +374,15 @@ def _cts_dex_maps_cached(prior_key: str) -> CTSDexMaps:
 
     pool_path: Path | None = None
     if prior_key == "meta":
+        cand = active_meta_pool_path()
+        if cand.is_file():
+            pool_path = cand
+    elif prior_key == "meta_mc":
         if META_POOL_PATH.is_file():
             pool_path = META_POOL_PATH
+    elif prior_key == "meta_md":
+        if REGMD_META_POOL_PATH.is_file():
+            pool_path = REGMD_META_POOL_PATH
     elif prior_key != "none":
         pool_path = Path(prior_key)
         if not pool_path.is_file():

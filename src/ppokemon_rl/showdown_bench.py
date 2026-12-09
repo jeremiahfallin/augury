@@ -56,7 +56,7 @@ from .showdown import (
     validator_refuses,
 )
 from .structured import check_structured_engine, observe_env_structured
-from .teams import META_POOL_PATH, build_team_pool, load_teams_json
+from .teams import META_POOL_PATH, REGMD_META_POOL_PATH, active_meta_pool_path, build_team_pool, load_teams_json
 
 FORMAT = active_format_id()
 DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
@@ -113,9 +113,16 @@ def _build_paired_showdown_teams(
     """
     ours_packed: list[str] = []
     opp_packed: list[str] = []
-    json_path = META_POOL_PATH if teams_spec == "meta" else (
-        Path(teams_spec) if teams_spec not in ("random", "mix") and Path(teams_spec).is_file() else None
-    )
+    if teams_spec == "meta":
+        json_path: Path | None = active_meta_pool_path()
+    elif teams_spec == "meta_mc":
+        json_path = META_POOL_PATH
+    elif teams_spec == "meta_md":
+        json_path = REGMD_META_POOL_PATH
+    elif teams_spec not in ("random", "mix", "vgc", "vgc_mix") and Path(teams_spec).is_file():
+        json_path = Path(teams_spec)
+    else:
+        json_path = None
     if json_path is not None:
         raw_teams, weights = load_teams_json(json_path)
         packed_pool = [pack_team(t) for t in raw_teams]

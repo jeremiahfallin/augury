@@ -26,7 +26,7 @@ from typing import Any
 
 import ppk_py
 
-from .engine import ENGINE_DIR, active_regulation_dir, greninja_bond_legal, random_seed
+from .engine import ENGINE_DIR, PROJECT_DIR, active_regulation_dir, greninja_bond_legal, random_seed
 
 STATS = ("hp", "atk", "def", "spa", "spd", "spe")
 TYPES = (
@@ -36,6 +36,14 @@ TYPES = (
 MAX_STAT_POINTS = 32  # Champions stat-point cap per stat
 MAX_TOTAL_POINTS = 66  # Champions total stat-point budget
 META_POOL_PATH = ENGINE_DIR / "pools" / "teams_meta.json"
+REGMD_META_POOL_PATH = PROJECT_DIR / "pools" / "teams_regmd.json"
+
+
+def active_meta_pool_path() -> Path:
+    """Return the active regulation's real tournament/ladder meta pool JSON path."""
+    if greninja_bond_legal() and REGMD_META_POOL_PATH.is_file():
+        return REGMD_META_POOL_PATH
+    return META_POOL_PATH
 
 _PROTECT_MOVES = frozenset({
     "protect", "detect", "spikyshield", "kingsshield", "banefulbunker",
@@ -867,9 +875,13 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         unique_exact = True
         is_vgc_synth = True
     elif spec == "meta":
+        base, weights = load_teams_json(active_meta_pool_path())
+    elif spec == "meta_mc":
         base, weights = load_teams_json(META_POOL_PATH)
+    elif spec == "meta_md":
+        base, weights = load_teams_json(REGMD_META_POOL_PATH)
     elif spec == "mix":
-        meta, meta_w = load_teams_json(META_POOL_PATH)
+        meta, meta_w = load_teams_json(active_meta_pool_path())
         n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
         meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
                          else rng.choices(meta, weights=meta_w, k=n_meta))
@@ -878,10 +890,25 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         weights = [1.0] * len(base)
         unique_exact = True
     elif spec == "vgc_mix":
-        meta, meta_w = load_teams_json(META_POOL_PATH)
         n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
-        meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
-                         else rng.choices(meta, weights=meta_w, k=n_meta))
+        active_meta = active_meta_pool_path()
+        if active_meta == REGMD_META_POOL_PATH and META_POOL_PATH.is_file():
+            # Blend 75% real Reg M-D ladder meta (tempered weights w^0.6 so all 20 archetypes
+            # get rich training reps) + 25% classic Reg M-C Regional OTS meta to prevent forgetting.
+            md_t, md_w = load_teams_json(REGMD_META_POOL_PATH)
+            mc_t, mc_w = load_teams_json(META_POOL_PATH)
+            md_w_temp = [w ** 0.6 for w in md_w]
+            n_md = max(1, int(round(n_meta * 0.75)))
+            n_mc = max(0, n_meta - n_md)
+            md_exp = (expand_weighted(md_t, md_w_temp, n_md, rng) if n_md >= len(md_t)
+                      else rng.choices(md_t, weights=md_w_temp, k=n_md))
+            mc_exp = (expand_weighted(mc_t, mc_w, n_mc, rng) if n_mc >= len(mc_t)
+                      else (rng.choices(mc_t, weights=mc_w, k=n_mc) if n_mc > 0 else []))
+            meta_expanded = md_exp + mc_exp
+        else:
+            meta, meta_w = load_teams_json(active_meta)
+            meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
+                             else rng.choices(meta, weights=meta_w, k=n_meta))
         synth_teams = [generate_vgc_team(rng) for _ in range(pool_size - len(meta_expanded))]
         base = meta_expanded + synth_teams
         weights = [1.0] * len(base)

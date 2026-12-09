@@ -9,8 +9,9 @@ from ppokemon_rl.agent import Agent
 from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.ppo import Config, collect, make_arena
 from ppokemon_rl.samples import SampleWriter
-from ppokemon_rl.teams import (META_POOL_PATH, STATS, build_species_overrides_list, build_team_pool,
-                               generate_vgc_team, load_teams_json, sample_species_overrides)
+from ppokemon_rl.teams import (META_POOL_PATH, REGMD_META_POOL_PATH, STATS, active_meta_pool_path,
+                               build_species_overrides_list, build_team_pool, generate_vgc_team,
+                               load_teams_json, sample_species_overrides)
 
 
 def test_meta_pool_loads_and_builds_teampool():
@@ -71,3 +72,25 @@ def test_generate_vgc_team_champions_legality():
             assert all(m["ivs"].get(s) == 31 for s in STATS), f"Champions requires all 31 IVs: {m}"
             ev_vals = [m["evs"].get(s, 0) for s in STATS]
             assert all(0 <= v <= 32 for v in ev_vals) and sum(ev_vals) <= 66
+
+
+def test_regmd_meta_pool_loads_and_plays():
+    assert REGMD_META_POOL_PATH.is_file()
+    teams, weights = load_teams_json(REGMD_META_POOL_PATH)
+    assert len(teams) == 20
+    assert len(weights) == 20 and all(w > 0 for w in weights)
+    assert active_meta_pool_path() == REGMD_META_POOL_PATH
+    for team in teams:
+        assert len(team) == 6
+        for m in team:
+            assert m["level"] == 50
+            assert all(m["ivs"].get(s) == 31 for s in STATS)
+            ev_vals = [m["evs"].get(s, 0) for s in STATS]
+            assert all(0 <= v <= 32 for v in ev_vals) and sum(ev_vals) <= 66
+    # Verify engine constructs battles across all 20 teams cleanly
+    for i in range(0, len(teams), 2):
+        env = ppk_py.Env(f"fast,{i + 1:02x}", teams[i], teams[i + 1])
+        assert env.request_state(0) == "teampreview"
+    pool, species = build_team_pool("vgc_mix", random.Random(7), mutate_frac=0.35, pool_size=128, meta_frac=0.55)
+    assert pool is not None and len(pool) == 128
+    assert "Regidrago" in species and "Heatran" in species and "Dondozo" in species
