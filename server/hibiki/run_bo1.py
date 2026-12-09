@@ -222,6 +222,17 @@ async def main_async(args: argparse.Namespace) -> None:
             await client.send(f"|/utm {pack(sets)}")
             await client.send(f"|/accept {user}")
             battle = await asyncio.wait_for(client.new_battle.get(), 30.0)
+            if not args.ots:
+                # Skip the 15-tick OTS wait timer since we intentionally reject OTS in CTS mode.
+                battle.ots = False
+                battle._preview_waits = 15
+            # Drain any duplicate queued notifications for THIS challenge while the battle is active
+            # (never after battle.done, or we would swallow the next battle's challenge!).
+            while not client.challenges.empty():
+                u2, f2 = client.challenges.get_nowait()
+                if to_id(u2) != to_id(user):
+                    await client.challenges.put((u2, f2))
+                    break
             result = await asyncio.wait_for(battle.done, args.battle_timeout)
             await client.leave(battle)
             if to_id(result.winner or "") == to_id(args.ps_username):
@@ -236,12 +247,6 @@ async def main_async(args: argparse.Namespace) -> None:
                 f"team={label}{pair_tag}{err_note}) total={wins}-{losses}",
                 flush=True,
             )
-            # Clear any duplicate challenge notifications that arrived during the battle
-            while not client.challenges.empty():
-                u2, f2 = client.challenges.get_nowait()
-                if to_id(u2) != to_id(user):
-                    await client.challenges.put((u2, f2))
-                    break
         except Exception as e:
             errors += 1
             print(f"[Hibiki #{game_idx}] ERROR: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
