@@ -1,8 +1,10 @@
 #!/bin/sh
 # Build and run `HibikiDev/openVGCengine` (v0.3.0 / ckpt_61000) on tower,
 # pinned to CPUs 0-9,12-19 (never CPUs 10-11, reserved for the engine supervisor):
-#   server/hibiki.sh build            clone repo, download v0.3.0 weights, build vgc_engine venv
+#   server/hibiki.sh build            clone or update to upstream main, download v0.3.0 weights,
+#                                     build vgc_engine venv (the only command that moves Hibiki)
 #   server/hibiki.sh start [args...]  start container ppk-hibiki accepting Bo1 challenges
+#                                     (builds first only if it was never built)
 #   server/hibiki.sh stop             stop and remove container ppk-hibiki
 #   server/hibiki.sh status
 #   server/hibiki.sh logs
@@ -14,6 +16,9 @@ set -e
 ROOT=/mnt/nvme/appdata/ppokemon-rl
 SRC=$ROOT/hibiki-src
 VENV=$ROOT/hibiki-venv
+# Written by a finished build: the openVGCengine commit it built. (Don't test $VENV/bin/python:
+# it links to the container's interpreter, which doesn't exist on the host.)
+STAMP=$VENV/.ppk-built
 RUNNER=$ROOT/ppokemon-rl/server/hibiki/run_bo1.py
 TEAMS=$ROOT/ppokemon-engine/pools/teams_meta.json
 UV_CACHE=$ROOT/uv-cache
@@ -22,6 +27,7 @@ NAME=ppk-hibiki
 MODEL_URL="https://github.com/HibikiDev/openVGCengine/releases/download/v0.3.0/openVGCengine-0.3.0-models-ckpt_61000.zip"
 
 build() {
+  rm -f "$STAMP"   # until this build finishes, nothing counts as built
   mkdir -p "$SRC" "$UV_CACHE"
   if [ -d "$SRC/.git" ]; then
     git -C "$SRC" fetch --depth 1 origin main
@@ -54,11 +60,13 @@ build() {
       VIRTUAL_ENV=/venv /venv/bin/maturin develop --release
       /venv/bin/python -c "import torch, vgc_engine; print(\"vgc_engine OK, cuda:\", torch.cuda.is_available())"
     '
+  git -C "$SRC" rev-parse HEAD > "$STAMP"
   echo "Built Hibiki openVGCengine ($(git -C "$SRC" rev-parse --short HEAD)) in $VENV"
 }
 
 start() {
-  [ -x "$VENV/bin/python" ] || build
+  [ -f "$STAMP" ] || build
+  echo "Hibiki openVGCengine $(cut -c1-7 "$STAMP")"
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   docker run -d --name "$NAME" --gpus all --cpuset-cpus=0-9,12-19 --memory 8g \
     -v "$SRC:/hibiki:ro" \
