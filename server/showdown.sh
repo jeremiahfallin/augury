@@ -8,8 +8,9 @@
 #
 # It is the Showdown the engine is pinned to (/opt/showdown in the engine's ppk-agent image)
 # plus showdown/ppk-mirror.patch, which sends players named ppk* the seed, both teams and every
-# committed choice, so the engine can mirror the battle. It runs with --no-security (any name,
-# no passwords): keep it on the LAN. Port $PPK_SHOWDOWN_PORT (default 8018). CPUs 0-9 and 12-19
+# committed choice, so the engine can mirror the battle, and lets --no-security users PM each
+# other (Showdown only lets registered users PM; the `ppk-pair <seed>` team-swap sync needs it).
+# It runs with --no-security (any name, no passwords): keep it on the LAN. Port $PPK_SHOWDOWN_PORT (default 8018). CPUs 0-9 and 12-19
 # only, like training: the engine supervisor benchmarks on CPU 11.
 set -e
 ROOT=/mnt/nvme/appdata/ppokemon-rl

@@ -6,6 +6,10 @@
 #   server/hibiki.sh stop             stop and remove container ppk-hibiki
 #   server/hibiki.sh status
 #   server/hibiki.sh logs
+# Paired benchmarks: start it with the same team pool as ppk-showdown's --teams (e.g. --team-pool
+# /hibiki/data/format_buckets/gen9championsvgc2026regmd.json with --teams runs/hibiki_pool_regmd.json,
+# made by run_bo1.py --export-ppk-pool). ppk-showdown's `ppk-pair <seed>` PM sets the seed and
+# restarts the schedule for each benchmark, so one running container serves any number of them.
 set -e
 ROOT=/mnt/nvme/appdata/ppokemon-rl
 SRC=$ROOT/hibiki-src

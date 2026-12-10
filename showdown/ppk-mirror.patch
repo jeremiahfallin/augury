@@ -66,3 +66,26 @@ index 6dc37c321..f95d48914 100644
  	}
  
  	/** @deprecated */
+diff --git a/server/chat.ts b/server/chat.ts
+index 4721a5c8e..3fde70cdb 100644
+--- a/server/chat.ts
++++ b/server/chat.ts
+@@ -1202,14 +1202,16 @@ export class CommandContext extends MessageContext {
+ 			}
+ 			if (targetUser) {
+ 				// this accounts for users who are autoconfirmed on another alt, but not registered
+-				if (!(user.registered || user.autoconfirmed)) {
++				// ppk: --no-security (LAN bench) users are never registered; let them PM each other (ppk-pair <seed>),
++				// both ways: sender here, recipient below
++				if (!(user.registered || user.autoconfirmed || Config.noguestsecurity)) {
+ 					this.sendReply(
+ 						this.TL`|html|<div class="message-error">You must be registered to send private messages.</div>` +
+ 						this.TL`You may register in the <button name="openOptions"><i class="fa fa-cog"></i> Options</button> menu.`
+ 					);
+ 					throw new Chat.Interruption();
+ 				}
+-				if (targetUser.id !== user.id && !(targetUser.registered || targetUser.autoconfirmed)) {
++				if (targetUser.id !== user.id && !(targetUser.registered || targetUser.autoconfirmed || Config.noguestsecurity)) {
+ 					throw new Chat.ErrorMessage(this.TL`That user is unregistered and cannot be PMed.`);
+ 				}
+ 				if (lockType && !targetUser.can('lock')) {

@@ -4,6 +4,11 @@ Connects Hibiki's official `BaseClient` + `Agent` + `LiveSearch` (`S256n`, `repl
 `preview_head`, `value_bring=0.25`, `closed_sheet_search=True`) to our local `--no-security`
 Showdown server (`ws://192.168.1.49:8018/showdown/websocket`) for exact paired Bo1 benchmarks
 in either Open Team Sheets (`--ots`) or true symmetric Closed Team Sheets (`--no-ots`).
+
+Paired team swaps follow `ppk-showdown`: its `ppk-pair <seed>` PM (sent before each benchmark's
+first challenge) restarts the schedule at pair 0 with that seed, and `ppk-unpair` switches to
+weighted random teams, so one running container serves any number of benchmarks. The team pool
+must still be the same on both sides (`--team-pool` here, `--teams` there).
 """
 
 from __future__ import annotations
@@ -147,8 +152,35 @@ async def main_async(args: argparse.Namespace) -> None:
         print(f"[Hibiki] value_bring={args.value_bring} ({'active' if on else 'unavailable'})", flush=True)
     gpu_lock.configure(args.device)
 
+    # Paired schedule, re-armed live by `ppk-showdown`'s `ppk-pair <seed>` / `ppk-unpair` PMs.
+    pair_state = {"enabled": bool(args.paired), "seed": int(args.seed), "step": 0}
+
+    class PairedClient(BaseClient):
+        async def on_server_line(self, parts: list[str]) -> None:
+            await super().on_server_line(parts)
+            # `|pm|<sender>|<receiver>|<body>`: handled here, before `_dispatch` queues any
+            # challenge that follows it on the socket, so the next team already uses the new seed.
+            if len(parts) < 5 or parts[1] != "pm":
+                return
+            sender = parts[2].strip().lstrip("+%@*#&~ ")
+            if to_id(parts[3]) != to_id(self.username) or to_id(sender) == to_id(self.username):
+                return
+            body = "|".join(parts[4:]).strip()
+            if body.startswith("ppk-pair "):
+                try:
+                    seed_val = int(body.split()[1])
+                except (IndexError, ValueError):
+                    return
+                pair_state.update(enabled=True, seed=seed_val, step=0)
+                print(f"[Hibiki] paired schedule armed by {sender}: seed={seed_val}", flush=True)
+                await self.send(f"|/pm {to_id(sender)}, ppk-pair-ack {seed_val}")
+            elif body == "ppk-unpair":
+                pair_state["enabled"] = False
+                print(f"[Hibiki] paired schedule disabled by {sender}", flush=True)
+                await self.send(f"|/pm {to_id(sender)}, ppk-unpair-ack")
+
     formats = [f.strip() for f in args.formats.split(",") if f.strip()]
-    client = BaseClient(
+    client = PairedClient(
         args.websocket_uri,
         args.ps_username,
         agent,
@@ -182,24 +214,23 @@ async def main_async(args: argparse.Namespace) -> None:
     print(
         f"openVGCengine Bo1 ready: user={args.ps_username} ckpt={ckpt_path.name} device={args.device} "
         f"formats={formats} ots={bool(args.ots)} search={args.search}({args.search_arm}) "
-        f"closed_search={client.closed_sheet_search} teams={len(pool)} paired={bool(args.paired)} seed={args.seed}",
+        f"closed_search={client.closed_sheet_search} teams={len(pool)} paired={pair_state['enabled']} "
+        f"seed={pair_state['seed']} (ppk-pair PMs re-arm)",
         flush=True,
     )
 
     await client.connect()
     print(f"[Hibiki] logged in as {args.ps_username} on {args.websocket_uri}", flush=True)
 
-    step = 0
     wins = losses = errors = 0
 
     def _next_team() -> tuple[list[dict[str, Any]], str, str]:
-        nonlocal step
-        if args.paired:
-            pair_idx, leg = divmod(step, 2)
+        if pair_state["enabled"]:
+            pair_idx, leg = divmod(pair_state["step"], 2)
             # Challenger (`ppk-showdown`) plays slot 0 then slot 1; acceptor plays slot 1 then slot 0.
             slot = 1 - leg
-            idx_t = paired_team_index(args.seed, pair_idx, slot, weights)
-            step += 1
+            idx_t = paired_team_index(pair_state["seed"], pair_idx, slot, weights)
+            pair_state["step"] += 1
             sets, label = pool[idx_t]
             return sets, label, f" pair={pair_idx}/L{leg}"
         sets, label = rng.choices(pool, weights=weights, k=1)[0]
@@ -277,8 +308,10 @@ def main() -> None:
     ap.add_argument("--search-deadline", type=float, default=45.0)
     ap.add_argument("--team-pool", default="/teams/teams_meta.json")
     ap.add_argument("--export-ppk-pool", default="", help="convert --team-pool to ppokemon JSON format and exit")
-    ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True,
+                    help="start in paired team-swap mode (ppk-pair / ppk-unpair PMs switch it live)")
+    ap.add_argument("--seed", type=int, default=1,
+                    help="agent/search seed and initial pair seed (a ppk-pair <seed> PM replaces the pair seed)")
     ap.add_argument("--run-count", type=int, default=1000000)
     ap.add_argument("--battle-timeout", type=float, default=600.0)
     ap.add_argument("--log-level", default="WARNING")

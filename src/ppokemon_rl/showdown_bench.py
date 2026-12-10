@@ -543,7 +543,8 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
     # `poke-env` runs `ps_client` on its dedicated background `POKE_LOOP`; bridge safely across loops.
     await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ours.ps_client.logged_in.wait(), ours.ps_client.loop))
     if paired and uses_json:
-        # Coordinate paired team-swap schedule with `server/foulplay/run_bo1.py` (ignored by other bots).
+        # Coordinate paired team-swap schedule with `server/foulplay/run_bo1.py` and
+        # `server/hibiki/run_bo1.py` (ignored by other bots).
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
             ours.ps_client.send_message(f"/pm {opponent_user}, ppk-pair {seed}", ""), ours.ps_client.loop,
         ))
