@@ -185,6 +185,7 @@ class SearchConfig:
     depth2_cells: int = 4  # top `d2 × d2` active cells refined to depth 2 in endgame
     depth2_k: int = 6  # max candidate actions per side at ply 2
     depth2_seeds: int = 4  # CRN seeds per cell at ply 2
+    depth2_worlds: int = 4  # cap worlds refined at ply 2 so W=8/16 CTS search stays fast (0=all)
     threads: int = 8  # Rust VecEnv worker threads for parallel search stepping
     loops: int | None = None  # optional LoopedEntityTransformer loop override
     amp: bool = True  # BF16 autocast on CUDA
@@ -1434,10 +1435,11 @@ class MatrixSearcher:
         term_sums: list[np.ndarray | None] = []
         term_cnts: list[np.ndarray | None] = []
         saved_envs_all: list[list[list[ppk_py.Env | None]] | None] = []
+        d2_w_cnt = min(n_worlds, cfg.depth2_worlds) if cfg.depth2_worlds > 0 else n_worlds
         for w, w_env in enumerate(world_envs):
             M_w, ts_w, tc_w, se_w = self._rollout_world(
                 pool, w_env, side, my_cands, opp_cands[w], opp_waiting, seeds_per_world,
-                capture_cells=do_depth2, me_cts=me_cts, opp_cts=opp_cts,
+                capture_cells=(do_depth2 and w < d2_w_cnt), me_cts=me_cts, opp_cts=opp_cts,
             )
             M[w] = M_w
             term_sums.append(ts_w)
@@ -1459,7 +1461,7 @@ class MatrixSearcher:
             d2_opp = min(cfg.depth2_cells, k_opp)
             row_score = p1 + 1e-3 * M.mean(axis=(0, 2))
             top_rows = np.argsort(-row_score)[:d2_me]
-            for w in range(n_worlds):
+            for w in range(d2_w_cnt):
                 ts_w, tc_w, se_w = term_sums[w], term_cnts[w], saved_envs_all[w]
                 if ts_w is None or tc_w is None or se_w is None:
                     continue
@@ -1470,8 +1472,8 @@ class MatrixSearcher:
                     for j in top_cols:
                         jj = int(j)
                         tc = int(tc_w[ii, jj])
-                        if tc >= seeds_per_world:
-                            continue  # 100% terminal at ply 1 -> already exact!
+                        if tc >= seeds_per_world or abs(M[w, ii, jj]) >= 0.90:
+                            continue  # 100% terminal or already near-certain at ply 1 -> skip ply-2!
                         ch_env = se_w[ii][jj]
                         if ch_env is None:
                             continue

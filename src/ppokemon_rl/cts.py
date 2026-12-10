@@ -556,17 +556,24 @@ class VecCTSTracker:
         self.rev_move_cnt = np.zeros((self.n_slots, TEAM_SIZE), dtype=np.int8)
         self.last_turn = np.full(self.n_slots, -1, dtype=np.int32)
         self._banner_ab = cts_dex_maps().banner_ability_ids
+        self._banner_ab_lut = np.zeros(_ABILITY_VOCAB, dtype=bool)
+        for _ab in self._banner_ab:
+            if 0 < int(_ab) < _ABILITY_VOCAB:
+                self._banner_ab_lut[int(_ab)] = True
 
     def reset_envs(self, env_indices: np.ndarray | list[int]) -> None:
         """Reset CTS reveal state for both sides of each finished/reset battle index."""
-        for i in env_indices:
-            s0 = 2 * int(i)
-            s1 = s0 + 1
-            self.rev_item[s0 : s1 + 1] = 0
-            self.rev_ability[s0 : s1 + 1] = 0
-            self.rev_moves[s0 : s1 + 1] = 0
-            self.rev_move_cnt[s0 : s1 + 1] = 0
-            self.last_turn[s0 : s1 + 1] = -1
+        idx = np.asarray(env_indices, dtype=np.int64)
+        if idx.size == 0:
+            return
+        slots = np.empty(2 * idx.size, dtype=np.int64)
+        slots[0::2] = 2 * idx
+        slots[1::2] = 2 * idx + 1
+        self.rev_item[slots] = 0
+        self.rev_ability[slots] = 0
+        self.rev_moves[slots] = 0
+        self.rev_move_cnt[slots] = 0
+        self.last_turn[slots] = -1
 
     def reset_slot(self, slot: int) -> None:
         self.rev_item[slot] = 0
@@ -665,85 +672,139 @@ class VecCTSTracker:
         is_mega = mon_feats[:, 6:12, MON_MEGA_COL] > 0.5
         is_active = (mon_feats[:, 6:12, MON_ACTIVE_A_COL] > 0.5) | (mon_feats[:, 6:12, MON_ACTIVE_B_COL] > 0.5)
 
-        banner_ab = self._banner_ab
+        active_rows = self.side_mask[slots_arr]
+        if active_rows.any():
+            prev_turns = self.last_turn[slots_arr]
+            reset_mask = active_rows & (
+                (reqs == TEAM_PREVIEW)
+                | ((turns == 0) & (prev_turns > 0))
+                | (turns < prev_turns)
+            )
+            if reset_mask.any():
+                rs = slots_arr[reset_mask]
+                self.rev_item[rs] = 0
+                self.rev_ability[rs] = 0
+                self.rev_moves[rs] = 0
+                self.rev_move_cnt[rs] = 0
+            self.last_turn[slots_arr[active_rows]] = turns[active_rows]
 
-        for r_idx in range(b):
-            s = int(slots_arr[r_idx])
-            if not self.side_mask[s]:
-                continue
-            t = int(turns[r_idx])
-            rq = int(reqs[r_idx])
-            # Auto-reset on fresh battle / Team Preview
-            if rq == TEAM_PREVIEW or (t == 0 and self.last_turn[s] > 0) or (t < self.last_turn[s]):
-                self.reset_slot(s)
-            self.last_turn[s] = t
-
-            known_r = gt_known[r_idx]
-            ti_r = foe_tis[r_idx]
+            non_tp = active_rows & (reqs != TEAM_PREVIEW)
 
             # 1. Scan R17 public event ring for foe moves, items, abilities, and Mega Evolution
-            if rq != TEAM_PREVIEW:
-                hist_r = history[r_idx]
-                for h_i in range(hist_r.shape[0]):
-                    kind = int(hist_r[h_i, 0])
-                    if kind == 0:
-                        continue
-                    if int(hist_r[h_i, 1]) != 1:  # 1 = foe side_rel
-                        continue
-                    actor = int(hist_r[h_i, 2])
-                    if actor < 6 or actor >= 12:
-                        continue
-                    j = actor - 6
-                    if not known_r[j]:
-                        continue
-                    ti = int(ti_r[j])
-                    arg = int(hist_r[h_i, 4])
-                    if kind == _EV_MOVE and 0 < arg < _MOVE_VOCAB:
-                        self._add_revealed_move(s, ti, arg)
-                    elif kind == _EV_ITEM and 0 < arg < _ITEM_VOCAB:
-                        self.rev_item[s, ti] = arg
-                    elif kind == _EV_ABILITY and 0 < arg < _ABILITY_VOCAB:
-                        self.rev_ability[s, ti] = arg
-                    elif kind == _EV_MEGA:
-                        gi = int(gt_item[r_idx, j])
-                        ga = int(gt_ability[r_idx, j])
-                        if 0 < gi < _ITEM_VOCAB:
-                            self.rev_item[s, ti] = gi
-                        if 0 < ga < _ABILITY_VOCAB:
-                            self.rev_ability[s, ti] = ga
+            #    Vectorized across batch rows B while preserving exact chronological event order h_i.
+            if non_tp.any():
+                h_kind = history[:, :, 0]
+                h_valid = (
+                    non_tp[:, None]
+                    & (h_kind != 0)
+                    & (history[:, :, 1] == 1)
+                    & (history[:, :, 2] >= 6)
+                    & (history[:, :, 2] < 12)
+                )
+                if h_valid.any():
+                    for h_i in np.flatnonzero(h_valid.any(axis=0)):
+                        r_ev = np.flatnonzero(h_valid[:, h_i])
+                        j_ev = history[r_ev, h_i, 2].astype(np.int64) - 6
+                        kn_ev = gt_known[r_ev, j_ev]
+                        if not kn_ev.any():
+                            continue
+                        r_ev = r_ev[kn_ev]
+                        j_ev = j_ev[kn_ev]
+                        s_ev = slots_arr[r_ev]
+                        ti_ev = foe_tis[r_ev, j_ev]
+                        k_ev = h_kind[r_ev, h_i]
+                        arg_ev = history[r_ev, h_i, 4]
 
-            # 2. Check per-row public R07 / active reveals and apply CTS mask
-            for j in range(TEAM_SIZE):
-                if not known_r[j]:
-                    masked_ids[r_idx, 6 + j, 1:7] = 0
-                    continue
-                ti = int(ti_r[j])
-                if rq != TEAM_PREVIEW:
-                    lm = int(last_mvs[r_idx, j])
-                    if 0 < lm < _MOVE_VOCAB:
-                        self._add_revealed_move(s, ti, lm)
-                    ca = int(curr_abs[r_idx, j])
-                    if 0 < ca < _ABILITY_VOCAB:
-                        self.rev_ability[s, ti] = ca
-                    if is_mega[r_idx, j]:
-                        gi = int(gt_item[r_idx, j])
-                        ga = int(gt_ability[r_idx, j])
-                        if 0 < gi < _ITEM_VOCAB:
-                            self.rev_item[s, ti] = gi
-                        if 0 < ga < _ABILITY_VOCAB:
-                            self.rev_ability[s, ti] = ga
-                    if is_active[r_idx, j]:
-                        ab_gt = int(gt_ability[r_idx, j])
-                        if ab_gt in banner_ab and 0 < ab_gt < _ABILITY_VOCAB:
-                            self.rev_ability[s, ti] = ab_gt
+                        m_mv = (k_ev == _EV_MOVE) & (arg_ev > 0) & (arg_ev < _MOVE_VOCAB)
+                        if m_mv.any():
+                            s_m, ti_m, mv_m = s_ev[m_mv], ti_ev[m_mv], arg_ev[m_mv]
+                            cur_m = self.rev_moves[s_m, ti_m]
+                            cnt_m = self.rev_move_cnt[s_m, ti_m]
+                            add_m = (~(cur_m == mv_m[:, None]).any(axis=1)) & (cnt_m < 4)
+                            if add_m.any():
+                                sa, tia, ca, mva = s_m[add_m], ti_m[add_m], cnt_m[add_m], mv_m[add_m]
+                                self.rev_moves[sa, tia, ca] = mva
+                                self.rev_move_cnt[sa, tia] = ca + 1
 
-                ri = int(self.rev_item[s, ti])
-                ra = int(self.rev_ability[s, ti])
-                masked_ids[r_idx, 6 + j, 1] = ri
-                masked_ids[r_idx, 6 + j, 2] = ra
-                masked_ids[r_idx, 6 + j, 3:7] = self.rev_moves[s, ti]
-                unrev_item[r_idx, j] = ri == 0
-                unrev_ability[r_idx, j] = ra == 0
+                        m_it = (k_ev == _EV_ITEM) & (arg_ev > 0) & (arg_ev < _ITEM_VOCAB)
+                        if m_it.any():
+                            self.rev_item[s_ev[m_it], ti_ev[m_it]] = arg_ev[m_it]
+
+                        m_ab = (k_ev == _EV_ABILITY) & (arg_ev > 0) & (arg_ev < _ABILITY_VOCAB)
+                        if m_ab.any():
+                            self.rev_ability[s_ev[m_ab], ti_ev[m_ab]] = arg_ev[m_ab]
+
+                        m_mg = k_ev == _EV_MEGA
+                        if m_mg.any():
+                            rm, jm, sm, tim = r_ev[m_mg], j_ev[m_mg], s_ev[m_mg], ti_ev[m_mg]
+                            gi = gt_item[rm, jm]
+                            ga = gt_ability[rm, jm]
+                            gi_ok = (gi > 0) & (gi < _ITEM_VOCAB)
+                            if gi_ok.any():
+                                self.rev_item[sm[gi_ok], tim[gi_ok]] = gi[gi_ok]
+                            ga_ok = (ga > 0) & (ga < _ABILITY_VOCAB)
+                            if ga_ok.any():
+                                self.rev_ability[sm[ga_ok], tim[ga_ok]] = ga[ga_ok]
+
+                # 2. Vectorized per-row public R07 / active / Mega / banner reveals
+                act_known = non_tp[:, None] & gt_known
+                for j in range(TEAM_SIZE):
+                    lm_mask = act_known[:, j] & (last_mvs[:, j] > 0) & (last_mvs[:, j] < _MOVE_VOCAB)
+                    if lm_mask.any():
+                        r_m = np.flatnonzero(lm_mask)
+                        s_m = slots_arr[r_m]
+                        ti_m = foe_tis[r_m, j]
+                        mv_m = last_mvs[r_m, j]
+                        cur_m = self.rev_moves[s_m, ti_m]
+                        cnt_m = self.rev_move_cnt[s_m, ti_m]
+                        add_m = (~(cur_m == mv_m[:, None]).any(axis=1)) & (cnt_m < 4)
+                        if add_m.any():
+                            sa, tia, ca, mva = s_m[add_m], ti_m[add_m], cnt_m[add_m], mv_m[add_m]
+                            self.rev_moves[sa, tia, ca] = mva
+                            self.rev_move_cnt[sa, tia] = ca + 1
+
+                ca_mask = act_known & (curr_abs > 0) & (curr_abs < _ABILITY_VOCAB)
+                if ca_mask.any():
+                    rc, jc = np.nonzero(ca_mask)
+                    self.rev_ability[slots_arr[rc], foe_tis[rc, jc]] = curr_abs[rc, jc]
+
+                mg_mask = act_known & is_mega
+                if mg_mask.any():
+                    rm, jm = np.nonzero(mg_mask)
+                    sm, tim = slots_arr[rm], foe_tis[rm, jm]
+                    gi = gt_item[rm, jm]
+                    ga = gt_ability[rm, jm]
+                    gi_ok = (gi > 0) & (gi < _ITEM_VOCAB)
+                    if gi_ok.any():
+                        self.rev_item[sm[gi_ok], tim[gi_ok]] = gi[gi_ok]
+                    ga_ok = (ga > 0) & (ga < _ABILITY_VOCAB)
+                    if ga_ok.any():
+                        self.rev_ability[sm[ga_ok], tim[ga_ok]] = ga[ga_ok]
+
+                ia_mask = act_known & is_active
+                if ia_mask.any():
+                    ra, ja = np.nonzero(ia_mask)
+                    ga = gt_ability[ra, ja]
+                    ok_b = (ga > 0) & (ga < _ABILITY_VOCAB)
+                    if ok_b.any():
+                        ra, ja, ga = ra[ok_b], ja[ok_b], ga[ok_b]
+                        is_b = self._banner_ab_lut[ga]
+                        if is_b.any():
+                            self.rev_ability[slots_arr[ra[is_b]], foe_tis[ra[is_b], ja[is_b]]] = ga[is_b]
+
+            # 3. Apply strict CTS mask across all active rows in one vectorized pass
+            r_act = np.flatnonzero(active_rows)
+            s_col = slots_arr[r_act][:, None]
+            ti_act = foe_tis[r_act]
+            kn_act = gt_known[r_act]
+            ri = np.where(kn_act, self.rev_item[s_col, ti_act], 0)
+            ra = np.where(kn_act, self.rev_ability[s_col, ti_act], 0)
+            rm = np.where(kn_act[:, :, None], self.rev_moves[s_col, ti_act], 0)
+            masked_ids[r_act, 6:12, 1] = ri
+            masked_ids[r_act, 6:12, 2] = ra
+            masked_ids[r_act, 6:12, 3:7] = rm
+            unrev_item[r_act] = kn_act & (ri == 0)
+            unrev_ability[r_act] = kn_act & (ra == 0)
 
         if slots is None or len(slots_arr) == len(struct):
             masked_struct = StructuredObs(
