@@ -1014,6 +1014,9 @@ def main() -> None:
     # Search config for collection (fast training-grade Search v4 defaults)
     ap.add_argument("--search-k", type=int, default=8)
     ap.add_argument("--search-opp-k", type=int, default=12)
+    ap.add_argument("--search-opp-screen-k", type=int, default=0, help="Stage-1 Double-Oracle opponent screening pool (e.g. 24)")
+    ap.add_argument("--search-opp-screen-seeds", type=int, default=2, help="CRN seeds per cell in Stage-1 opponent screening")
+    ap.add_argument("--search-opp-prior", type=float, default=0.0, help="blend weight toward opponent prior EV (0 = pure Nash)")
     ap.add_argument("--search-seeds", type=int, default=8)
     ap.add_argument("--search-worlds", type=int, default=2)
     ap.add_argument("--search-prior-bonus", type=float, default=0.04)
@@ -1084,9 +1087,10 @@ def main() -> None:
         ]
         scfg = SearchConfig(
             top_k=args.search_k, opp_top_k=args.search_opp_k,
+            opp_screen_k=args.search_opp_screen_k, opp_screen_seeds=args.search_opp_screen_seeds,
             seeds=args.search_seeds, worlds=args.search_worlds, crn=True,
             diverse_candidates=True, determinize=True, determinize_spreads=True,
-            belief_tracking=True, opp_prior_weight=0.0,
+            belief_tracking=True, opp_prior_weight=args.search_opp_prior,
             prior_bonus=args.search_prior_bonus, prior_floor=0.002,
             min_prob=0.12, temp=0.5, opp_source="blend",
             depth2_max_alive=args.search_depth2_alive,
