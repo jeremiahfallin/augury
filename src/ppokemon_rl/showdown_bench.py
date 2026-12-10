@@ -39,6 +39,7 @@ from poke_env.teambuilder import Teambuilder
 from .actions import encode_env_actions
 from .agent import load_agent
 from .arena import PolicyPlayer
+from .bring_value import load_bring_model
 from .cts import SingleEnvCTSTracker
 from .cts_belief import load_belief_model
 from .engine import active_format_id, engine_commit, random_seed
@@ -375,6 +376,9 @@ def policy_decider(
     seed: int = 1,
     value_checkpoint: str = "",
     belief_checkpoint: str = "",
+    bring_checkpoint: str = "",
+    bring_mode: str = "marginal",
+    bring_temp: float = 0.25,
     cts: bool | None = None,
 ) -> tuple[Decide, dict]:
     check_engine()
@@ -383,13 +387,18 @@ def policy_decider(
     info["_cts_active"] = use_cts
     val_agent = load_agent(value_checkpoint, device)[0] if value_checkpoint else None
     belief_model = load_belief_model(belief_checkpoint, device)[0] if belief_checkpoint else None
-    if getattr(agent, "needs_structured", False) or getattr(val_agent, "needs_structured", False):
+    bring_model = load_bring_model(bring_checkpoint, device)[0] if bring_checkpoint else None
+    if getattr(agent, "needs_structured", False) or getattr(val_agent, "needs_structured", False) or bring_model is not None:
         check_structured_engine()
+    if bring_model is not None:
+        print(f"[bring] CTS BringValueTransformer active (mode={bring_mode}, temp={bring_temp}, ckpt={bring_checkpoint})", flush=True)
     if search_cfg is not None:
         search_cfg.cts = use_cts
+        search_cfg.bring_mode = bring_mode
+        search_cfg.bring_temp = bring_temp
         searcher = MatrixSearcher(
             agent, device, search_cfg, rng=random.Random(seed + 777),
-            value_agent=val_agent, belief_model=belief_model,
+            value_agent=val_agent, belief_model=belief_model, bring_model=bring_model,
         )
         if belief_model is not None:
             print(f"[search] Ataraxos autoregressive CTS belief model active ({belief_checkpoint})", flush=True)
@@ -413,7 +422,11 @@ def policy_decider(
             info["_cts_cleanup"] = searcher.clear_battle
         return decide_search, info
 
-    player = PolicyPlayer(agent, device, greedy, amp=True, loops=loops)
+    player = PolicyPlayer(
+        agent, device, greedy, amp=True, loops=loops,
+        bring_model=bring_model, bring_mode=bring_mode, bring_temp=bring_temp,
+        bring_rng=random.Random(seed + 555),
+    )
     cts_trackers: dict[int, SingleEnvCTSTracker] = {}
     if use_cts:
         print("[policy] Closed Team Sheet (CTS) strict masking active", flush=True)
@@ -609,6 +622,9 @@ def main() -> None:
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
+    ap.add_argument("--bring-ckpt", default="", help="optional dedicated CTS BringValueTransformer checkpoint for Team Preview")
+    ap.add_argument("--bring-mode", choices=("marginal", "nash"), default="marginal", help="Team Preview selection mode for --bring-ckpt")
+    ap.add_argument("--bring-temp", type=float, default=0.25, help="z-scored Boltzmann temperature for --bring-ckpt (0 = argmax)")
     ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--save-replays", choices=("none", "losses", "all"), default="none",
@@ -650,6 +666,8 @@ def main() -> None:
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,
             search_preview=args.search_preview,
+            bring_mode=args.bring_mode,
+            bring_temp=args.bring_temp,
             greedy=args.greedy,
             threads=args.search_threads,
             loops=args.loops or None,
@@ -664,12 +682,16 @@ def main() -> None:
         decide, info = policy_decider(args.checkpoint, args.device, args.greedy, loops=args.loops or None,
                                       search_cfg=search_cfg, seed=args.seed,
                                       value_checkpoint=args.search_value_ckpt,
-                                      belief_checkpoint=args.search_belief_ckpt, cts=args.cts)
+                                      belief_checkpoint=args.search_belief_ckpt,
+                                      bring_checkpoint=args.bring_ckpt,
+                                      bring_mode=args.bring_mode,
+                                      bring_temp=args.bring_temp, cts=args.cts)
         name = Path(args.checkpoint).parent.name
     out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
     config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "paired": args.paired,
               "battles": args.battles, "greedy": args.greedy, "search": args.search, "cts": bool(info.get("_cts_active", False)),
+              "bring_checkpoint": args.bring_ckpt, "bring_mode": args.bring_mode, "bring_temp": args.bring_temp,
               "seed": args.seed, "server": args.server, "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
     if search_cfg is not None:
         config["search_cfg"] = {

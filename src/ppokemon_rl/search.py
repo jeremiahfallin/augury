@@ -178,6 +178,8 @@ class SearchConfig:
     temp: float = 0.5  # sharpened equilibrium sampling temperature (greedy overrides)
     greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
     search_preview: bool = False  # also run matrix search at Team Preview (default: trust trained policy)
+    bring_mode: str = "marginal"  # dedicated BringValueTransformer mode at Team Preview: "marginal" or "nash"
+    bring_temp: float = 0.25  # z-scored Boltzmann temp for marginal preview / PiKL prior in nash mode
     opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
     depth2_max_alive: int = 2  # trigger selective ply-2 refinement when both sides have <= this many alive (0=off)
     depth2_cells: int = 4  # top `d2 × d2` active cells refined to depth 2 in endgame
@@ -403,10 +405,12 @@ class MatrixSearcher:
         value_agent: torch.nn.Module | None = None,
         value_world_stats: bool | None = None,
         belief_model: torch.nn.Module | None = None,
+        bring_model: torch.nn.Module | None = None,
     ):
         self.agent = agent.eval()
         self.value_agent = value_agent.eval() if value_agent is not None else self.agent
         self.belief_model = belief_model.eval() if belief_model is not None else None
+        self.bring_model = bring_model.eval() if bring_model is not None else None
         self.device = torch.device(device)
         self.cfg = cfg or SearchConfig()
         self.rng = rng or random.Random(1)
@@ -1305,6 +1309,28 @@ class MatrixSearcher:
             )
 
         req_me = env.request_state(side)
+
+        if req_me == "teampreview" and not cfg.search_preview and self.bring_model is not None:
+            s_tp = root_struct if root_struct is not None else observe_env_structured(env, side, root_flat)
+            comps_tp = encode_env_actions(env, side, root_flat)
+            res_tp = self.bring_model.choose_preview_result(
+                s_tp,
+                comps_tp,
+                mode=cfg.bring_mode,
+                temp=cfg.bring_temp,
+                greedy=cfg.greedy,
+                rng=self.rng,
+                amp=self.amp,
+            )
+            if res_tp is not None:
+                idx, choice_probs, bring_val = res_tp
+                return SearchResult(
+                    index=idx, choice=choices[idx], probs=choice_probs, value=bring_val,
+                    exploitability=0.0, candidates=np.arange(n_choices, dtype=np.int32),
+                    payoff_matrix=np.zeros((1, n_choices, 1), dtype=np.float64),
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0, leaves=0,
+                    nash_probs=choice_probs, raw_value=bring_val,
+                )
 
         # 1. Root neural policy proposal for `side` (strictly CTS-masked when `cfg.cts=True`)
         need_aux = cfg.opp_source in ("aux", "blend")

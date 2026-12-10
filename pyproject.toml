@@ -22,6 +22,7 @@ ppk-value-ft = "ppokemon_rl.value_ft:main"
 ppk-distill = "ppokemon_rl.distill:main"
 ppk-exit = "ppokemon_rl.exit_distill:main"
 ppk-belief = "ppokemon_rl.cts_belief:main"
+ppk-bring = "ppokemon_rl.bring_value:main"
 ppk-dash = "ppokemon_rl.dashboard:main"
 ppk-showdown = "ppokemon_rl.showdown_bench:main"  # needs `uv run --group showdown`
 

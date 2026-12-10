@@ -17,7 +17,7 @@ import numpy as np
 import ppk_py
 import torch
 
-from .actions import COMPONENTS, REQUEST_STATE, TEAM_PREVIEW, encode_vec_rows
+from .actions import COMPONENTS, NULL, PREVIEW, REQUEST_STATE, TEAM_PREVIEW, encode_vec_rows
 from .agent import Agent, choice_logits, pad_flat_choices
 from .auxiliary import FieldNames
 from .cts import CTSTargets, VecCTSTracker
@@ -61,10 +61,18 @@ class PolicyPlayer:
     needs_obs = True
 
     def __init__(self, agent: torch.nn.Module, device: str | torch.device, greedy: bool = False,
-                 amp: bool = False, loops: int | None = None):
+                 amp: bool = False, loops: int | None = None,
+                 bring_model: torch.nn.Module | None = None, bring_mode: str = "marginal",
+                 bring_temp: float = 0.25, bring_rng: random.Random | None = None):
         self.agent, self.device, self.greedy = agent, torch.device(device), greedy
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        self.bring_model = bring_model.eval() if bring_model is not None else None
+        self.bring_mode = str(bring_mode)
+        self.bring_temp = float(bring_temp)
+        self.bring_rng = bring_rng
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
+        if self.bring_model is not None and not self.needs_structured:
+            raise ValueError("PolicyPlayer with bring_model requires a structured-obs Transformer agent.")
         self.loops = loops
 
     def _forward(self, obs_t):
@@ -81,6 +89,31 @@ class PolicyPlayer:
         Returns `(idx, extra)` where `extra` carries `logp` and `value` arrays of length `len(slots)`.
         """
         comps, n = pad_flat_choices(flat_comps, offsets, slots)
+        tp_rows = np.empty(0, dtype=np.int64)
+        tp_idx = tp_logp = tp_val = tp_ok = None
+        if self.bring_model is not None and isinstance(obs, StructuredObs) and comps.shape[1] > 0:
+            is_tp = (
+                (n > 1)
+                & (comps[:, 0, 0] >= PREVIEW)
+                & (comps[:, 0, 0] < NULL)
+                & (comps[:, 0, 3] >= PREVIEW)
+                & (comps[:, 0, 3] < NULL)
+            )
+            if is_tp.any():
+                tp_rows = np.flatnonzero(is_tp)
+                tp_idx, tp_logp, tp_val, tp_ok = self.bring_model.choose_preview_batch(
+                    obs.slice_rows(tp_rows),
+                    comps[tp_rows],
+                    n[tp_rows],
+                    mode=self.bring_mode,
+                    temp=self.bring_temp,
+                    greedy=self.greedy,
+                    rng=self.bring_rng,
+                    amp=self.amp,
+                )
+                if len(tp_rows) == len(slots) and tp_ok.all():
+                    return tp_idx, {"logp": tp_logp, "value": tp_val}
+
         obs_t = obs.to(self.device) if isinstance(obs, StructuredObs) else torch.from_numpy(np.ascontiguousarray(obs)).to(self.device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
             logits, value, pair = self._forward(obs_t)
@@ -95,14 +128,38 @@ class PolicyPlayer:
         logp = torch.log_softmax(scores, 1)
         idx = scores.argmax(1) if self.greedy else torch.multinomial(logp.exp(), 1).squeeze(1)
         chosen_logp = logp.gather(1, idx.unsqueeze(1)).squeeze(1)
-        return idx.cpu().numpy().astype(np.int32), {
-            "logp": chosen_logp.cpu().numpy(),
-            "value": value.cpu().numpy(),
-        }
+        idx_np = idx.cpu().numpy().astype(np.int32)
+        logp_np = chosen_logp.cpu().numpy()
+        val_np = value.cpu().numpy()
+        if len(tp_rows) > 0 and tp_ok is not None and tp_ok.any():
+            hit = tp_rows[tp_ok]
+            idx_np[hit] = tp_idx[tp_ok]
+            logp_np[hit] = tp_logp[tp_ok]
+            val_np[hit] = tp_val[tp_ok]
+        return idx_np, {"logp": logp_np, "value": val_np}
 
     @torch.no_grad()
     def act_single(self, obs: np.ndarray | StructuredObs, comps: np.ndarray) -> tuple[int, float, float]:
         """Single-decision convenience helper (used by `showdown_bench.py`)."""
+        if (
+            self.bring_model is not None
+            and isinstance(obs, StructuredObs)
+            and len(comps) > 1
+            and PREVIEW <= int(comps[0, 0]) < NULL
+            and PREVIEW <= int(comps[0, 3]) < NULL
+        ):
+            res = self.bring_model.choose_preview_result(
+                obs,
+                comps,
+                mode=self.bring_mode,
+                temp=self.bring_temp,
+                greedy=self.greedy,
+                rng=self.bring_rng,
+                amp=self.amp,
+            )
+            if res is not None:
+                idx, probs, val = res
+                return idx, float(math.log(max(float(probs[idx]), 1e-12))), val
         if isinstance(obs, StructuredObs):
             obs_t = StructuredObs.stack([obs]).to(self.device)
         else:

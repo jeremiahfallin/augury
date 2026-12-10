@@ -19,6 +19,7 @@ import ppk_py
 import torch
 
 from .agent import load_agent
+from .bring_value import load_bring_model
 from .cts_belief import load_belief_model
 from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent, summarize_match
 from .engine import engine_commit
@@ -170,6 +171,12 @@ def main() -> None:
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
+    ap.add_argument("--bring-ckpt", default="", help="optional dedicated CTS BringValueTransformer checkpoint for Team Preview")
+    ap.add_argument("--bring-mode", choices=("marginal", "nash"), default="marginal", help="Team Preview selection mode for --bring-ckpt")
+    ap.add_argument("--bring-temp", type=float, default=0.25, help="z-scored Boltzmann temperature for --bring-ckpt (0 = argmax)")
+    ap.add_argument("--opp-bring-ckpt", default="", help="optional BringValueTransformer checkpoint for a checkpoint opponent")
+    ap.add_argument("--opp-bring-mode", choices=("marginal", "nash"), default="marginal")
+    ap.add_argument("--opp-bring-temp", type=float, default=0.25)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -190,12 +197,21 @@ def main() -> None:
     if args.r05 and args.mutate_frac > 0 and pool_species:
         species_overrides = build_species_overrides_list(args.envs, pool_species, args.mutate_frac, rng)
 
+    bring_model = load_bring_model(args.bring_ckpt, args.device)[0] if args.bring_ckpt else None
+    if bring_model is not None:
+        print(f"[bring] CTS BringValueTransformer active (mode={args.bring_mode}, temp={args.bring_temp}, ckpt={args.bring_ckpt})", flush=True)
+
     if args.opponent == "all":
         targets = [(name, name) for name in ALL_BASELINES]
     elif (builtin := normalize_builtin_opponent(args.opponent)) is not None:
         targets = [(builtin, builtin)]
     else:
-        opp = PolicyPlayer(load_agent(args.opponent, args.device)[0], args.device, args.greedy, amp=args.amp)
+        opp_bring = load_bring_model(args.opp_bring_ckpt, args.device)[0] if args.opp_bring_ckpt else None
+        opp = PolicyPlayer(
+            load_agent(args.opponent, args.device)[0], args.device, args.greedy, amp=args.amp,
+            bring_model=opp_bring, bring_mode=args.opp_bring_mode, bring_temp=args.opp_bring_temp,
+            bring_rng=random.Random(args.seed + 999),
+        )
         targets = [(args.opponent, opp)]
 
     if args.search:
@@ -223,6 +239,8 @@ def main() -> None:
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,
             search_preview=args.search_preview,
+            bring_mode=args.bring_mode,
+            bring_temp=args.bring_temp,
             greedy=args.greedy,
             threads=args.threads or 8,
             loops=args.loops or None,
@@ -235,7 +253,7 @@ def main() -> None:
         belief_model = load_belief_model(args.search_belief_ckpt, args.device)[0] if args.search_belief_ckpt else None
         searcher = MatrixSearcher(
             agent, args.device, scfg, rng=random.Random(args.seed + 777),
-            value_agent=val_agent, belief_model=belief_model,
+            value_agent=val_agent, belief_model=belief_model, bring_model=bring_model,
         )
         if belief_model is not None:
             print(f"[search] Ataraxos autoregressive CTS belief model active ({args.search_belief_ckpt})", flush=True)
@@ -253,7 +271,11 @@ def main() -> None:
                   + f"  [{r['avg_ms_per_decision']:.1f} ms/dec, {r['avg_leaves_per_decision']:.0f} leaves]")
         return
 
-    player = PolicyPlayer(agent, args.device, args.greedy, amp=args.amp, loops=args.loops or None)
+    player = PolicyPlayer(
+        agent, args.device, args.greedy, amp=args.amp, loops=args.loops or None,
+        bring_model=bring_model, bring_mode=args.bring_mode, bring_temp=args.bring_temp,
+        bring_rng=random.Random(args.seed + 555),
+    )
     for label, opp in targets:
         t0 = time.perf_counter()
         match_rng = random.Random(f"{args.seed}-{label}")
