@@ -1121,7 +1121,7 @@ def main() -> None:
         )
         data = buf.to_dict()
         ds_path = out_dir / args.shard_name
-        torch.save(data, ds_path)
+        torch.save(data, ds_path, pickle_protocol=4)
         print(
             f"Saved {len(data['v_target'])} Search-Nash decisions from {done_b} battles "
             f"to {ds_path} in {time.perf_counter() - t_start:.1f}s",

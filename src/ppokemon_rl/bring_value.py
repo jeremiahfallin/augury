@@ -1473,6 +1473,7 @@ def main() -> None:
                 "engine_commit": engine_commit(),
             },
             out_p,
+            pickle_protocol=4,
         )
         size_mb = out_p.stat().st_size / (1024 * 1024)
         print(f"[bring-collect] saved dataset -> {out_p} ({size_mb:.1f} MB)", flush=True)

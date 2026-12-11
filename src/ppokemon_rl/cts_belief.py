@@ -1358,7 +1358,11 @@ def main() -> None:
         )
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"data": data, "source_policy": args.checkpoint, "engine_commit": engine_commit()}, out_p)
+        torch.save(
+            {"data": data, "source_policy": args.checkpoint, "engine_commit": engine_commit()},
+            out_p,
+            pickle_protocol=4,
+        )
         print(f"Saved {len(data['battle_id']):,} frames to {out_p}", flush=True)
     elif args.cmd == "train":
         blob = torch.load(args.dataset, map_location="cpu", weights_only=False)
