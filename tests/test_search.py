@@ -120,6 +120,34 @@ def test_diverse_candidate_proposal_guarantees_switch_protect_and_non_mega():
     assert any("encore" in c for c in picked_opp)
     assert any("switch 3" in c for c in picked_opp)
 
+    # Stage-1 screening pool (k=32): buried switch+protect, distinct bench targets, and double-switch
+    big_choices = [f"move heatwave, move shadowball +{i % 2 + 1}" for i in range(34)] + [
+        "switch 4, move heatwave",
+        "switch 3, move heatwave",
+        "move heatwave, switch 4",
+        "move heatwave, switch 3",
+        "switch 3, move protect",
+        "switch 4, move protect",
+        "move protect, switch 3",
+        "switch 3, switch 4",
+    ]
+    big_probs = np.linspace(0.05, 0.0001, len(big_choices), dtype=np.float64)
+    big_probs /= big_probs.sum()
+    c_scr = _select_diverse_candidates(big_choices, big_probs, 32, is_opp=True, diverse=True)
+    picked_scr = set(big_choices[i] for i in c_scr)
+    assert len(c_scr) == 32
+    for must_have in (
+        "switch 4, move heatwave",
+        "switch 3, move heatwave",
+        "move heatwave, switch 4",
+        "move heatwave, switch 3",
+        "switch 3, move protect",
+        "switch 4, move protect",
+        "move protect, switch 3",
+        "switch 3, switch 4",
+    ):
+        assert must_have in picked_scr, f"Missing tactical opponent line {must_have!r} in Stage-1 pool"
+
 
 def test_endgame_depth2_refinement_transformer_and_mlp():
     rng = random.Random(51)

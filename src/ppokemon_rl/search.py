@@ -91,6 +91,13 @@ def _select_diverse_candidates(
 
     sw0: list[int] = []
     sw1: list[int] = []
+    sw0_distinct: list[int] = []
+    sw1_distinct: list[int] = []
+    seen_sw0_tgt: set[str] = set()
+    seen_sw1_tgt: set[str] = set()
+    sw_prot_distinct: list[int] = []
+    seen_sw_prot_key: set[tuple[int, str]] = set()
+    dsw: list[int] = []
     prot: list[int] = []
     supp: list[int] = []
     no_mega: list[int] = []
@@ -99,11 +106,27 @@ def _select_diverse_candidates(
         i = int(idx)
         c = choices[i]
         parts = c.split(", ")
-        if parts[0].startswith("switch "):
+        p0_sw = parts[0].startswith("switch ")
+        p1_sw = len(parts) > 1 and parts[1].startswith("switch ")
+        has_prot = any(m in c for m in _PROTECT_MOVES)
+        if p0_sw:
             sw0.append(i)
-        if len(parts) > 1 and parts[1].startswith("switch "):
+            if parts[0] not in seen_sw0_tgt:
+                seen_sw0_tgt.add(parts[0])
+                sw0_distinct.append(i)
+        if p1_sw:
             sw1.append(i)
-        if any(m in c for m in _PROTECT_MOVES):
+            if parts[1] not in seen_sw1_tgt:
+                seen_sw1_tgt.add(parts[1])
+                sw1_distinct.append(i)
+        if p0_sw and p1_sw:
+            dsw.append(i)
+        elif (p0_sw or p1_sw) and has_prot:
+            sw_key = (0, parts[0]) if p0_sw else (1, parts[1])
+            if sw_key not in seen_sw_prot_key:
+                seen_sw_prot_key.add(sw_key)
+                sw_prot_distinct.append(i)
+        if has_prot:
             prot.append(i)
         if any(m in c for m in _SUPPORT_MOVES):
             supp.append(i)
@@ -115,24 +138,45 @@ def _select_diverse_candidates(
 
     quotas: list[int] = []
     if is_opp:
-        k_base = max(2, k - 6)
-        quotas.extend(sw0[:1])
-        quotas.extend(sw1[:1])
-        quotas.extend(prot[:2])
-        quotas.extend(supp[:1])
-        if top3_all_mega:
-            quotas.extend(no_mega[:2])
-        elif top3_has_mega:
-            quotas.extend(no_mega[:1])
+        if k >= 16:
+            # Stage-1 Double-Oracle screening pool: guarantee full switch+protect, distinct-bench
+            # switch+action, and double-switch coverage so defensive pivots aren't dropped before Stage 1.
+            k_base = max(4, k - 12)
+            quotas.extend(sw_prot_distinct[:2])
+            quotas.extend(sw0_distinct[:2])
+            quotas.extend(sw1_distinct[:2])
+            quotas.extend(prot[:2])
+            quotas.extend(supp[:2])
+            if top3_all_mega:
+                quotas.extend(no_mega[:2])
+            elif top3_has_mega:
+                quotas.extend(no_mega[:1])
+            quotas.extend(dsw[:1])
+            quotas.extend(sw_prot_distinct[2:4])
+            quotas.extend(sw0[:3])
+            quotas.extend(sw1[:3])
+        else:
+            k_base = max(2, k - 7)
+            quotas.extend(sw_prot_distinct[:1])
+            quotas.extend(sw0_distinct[:2])
+            quotas.extend(sw1_distinct[:2])
+            quotas.extend(prot[:2])
+            quotas.extend(supp[:1])
+            if top3_all_mega:
+                quotas.extend(no_mega[:2])
+            elif top3_has_mega:
+                quotas.extend(no_mega[:1])
+            quotas.extend(dsw[:1])
     else:
-        k_base = max(2, k - 4)
-        quotas.extend(sw0[:1])
-        quotas.extend(sw1[:1])
+        k_base = max(2, k - 5) if k >= 8 else max(2, k - 4)
+        quotas.extend(sw0_distinct[:1])
+        quotas.extend(sw1_distinct[:1])
         quotas.extend(prot[:1])
         if top3_all_mega:
             quotas.extend(no_mega[:1])
         else:
             quotas.extend(supp[:1])
+        quotas.extend(sw_prot_distinct[:1])
 
     selected: list[int] = [int(i) for i in order[:k_base]]
     seen = set(selected)
@@ -807,6 +851,7 @@ class MatrixSearcher:
                 cts_prior=cfg.cts_prior,
                 rng=self.rng,
                 amp=self.amp,
+                map_world0=True,
             )
 
         world_envs = []

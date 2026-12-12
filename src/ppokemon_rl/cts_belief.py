@@ -489,8 +489,13 @@ class CTSBeliefTransformer(nn.Module):
         cts_prior: str | Path | None = "meta",
         rng: random.Random | None = None,
         amp: bool = True,
+        map_world0: bool = True,
     ) -> list[list[dict[str, Any]]]:
         """Sample `n_worlds` coherent, 100%-legal CTS opponent teams in ONE batched GPU rollout.
+
+        When `map_world0=True`, World 0 uses deterministic greedy MAP autoregressive decoding
+        (matching `SpreadBeliefTracker.sample_spreads_for_worlds` and Stage-1 Double-Oracle
+        opponent screening), while Worlds `1..n_worlds-1` draw stochastically from the posterior.
 
         Conditions exactly on all publicly revealed items/abilities/moves while enforcing:
         - Pokédex-legal abilities (plus non-banner deduction when `seenOnField`)
@@ -686,9 +691,14 @@ class CTSBeliefTransformer(nn.Module):
                         mask_np[wi, 0] = True
 
             mask_t = torch.from_numpy(mask_np).to(dev)
-            masked_logits = logits.masked_fill(~mask_t, -1e9) / temp_f
-            probs = torch.softmax(masked_logits, dim=-1)
-            picked = torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)  # [W]
+            if map_world0 and w == 1:
+                picked = torch.argmax(logits.masked_fill(~mask_t, float("-inf")), dim=-1)
+            else:
+                masked_logits = logits.masked_fill(~mask_t, -1e9) / temp_f
+                probs = torch.softmax(masked_logits, dim=-1)
+                picked = torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)  # [W]
+                if map_world0:
+                    picked[0] = torch.argmax(logits[0].masked_fill(~mask_t[0], float("-inf")))
             seq[:, step] = picked
 
             picked_cpu = picked.tolist()

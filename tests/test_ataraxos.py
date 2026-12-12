@@ -126,7 +126,17 @@ def test_belief_sample_worlds_enforces_reveals_item_clause_mega_limit_and_legali
     worlds = model.sample_worlds(
         masked, pub_mons, tr, row_by_ti, n_worlds=4, temp=1.0, cts_prior="none", rng=random.Random(99),
     )
+    worlds_b = model.sample_worlds(
+        masked, pub_mons, tr, row_by_ti, n_worlds=4, temp=1.0, cts_prior="none", rng=random.Random(1234),
+    )
+    world_map1 = model.sample_worlds(
+        masked, pub_mons, tr, row_by_ti, n_worlds=1, temp=1.0, cts_prior="none", rng=random.Random(555),
+    )
     assert len(worlds) == 4
+    # World 0 is deterministic greedy MAP regardless of RNG seed or n_worlds!
+    assert worlds[0] == worlds_b[0] == world_map1[0]
+    # Worlds 1..3 remain stochastic across different RNG seeds
+    assert worlds[1:] != worlds_b[1:]
     for w_team in worlds:
         assert len(w_team) == len(pub_mons)
         used_items: set[str] = set()
