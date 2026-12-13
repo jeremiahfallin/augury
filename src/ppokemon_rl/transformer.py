@@ -51,41 +51,81 @@ class RMSNorm(nn.Module):
         return F.rms_norm(x, (self.dim,), self.weight.to(x.dtype), self.eps)
 
 
-class SwiGLU(nn.Module):
-    def __init__(self, d_model: int, hidden: int):
-        super().__init__()
-        self.w12 = nn.Linear(d_model, 2 * hidden, bias=False)
-        self.w3 = nn.Linear(hidden, d_model, bias=False)
+class LoopMatrixLinear(nn.Linear):
+    """Linear projection with Ekbote et al. (2026) Loop Matrix per-loop low-rank specialization:
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        a, b = self.w12(x).chunk(2, dim=-1)
-        return self.w3(F.silu(a) * b)
+        W^(k) = W + (1 / sqrt(q)) * sum_{j=0}^{L-1} M_{kj} B_j A_j
+
+    Fuses the low-rank weight delta directly into `W` before a single GEMM (batch-independent
+    compute, zero `[B, T, L, q]` activation overhead, `torch.vmap`- and BF16-safe). Zero-init
+    on `lora_b` starts identically to strict weight sharing (`W^(k) = W`).
+    """
+
+    def __init__(self, in_features: int, out_features: int, n_loops: int, rank: int):
+        super().__init__(in_features, out_features, bias=False)
+        self.n_loops = int(n_loops)
+        self.rank = int(rank)
+        self.lora_scale = 1.0 / math.sqrt(self.rank)
+        self.lora_a = nn.Parameter(torch.empty(self.n_loops, self.rank, in_features))
+        self.lora_b = nn.Parameter(torch.zeros(self.n_loops, out_features, self.rank))
+        self.loop_mix = nn.Parameter(torch.eye(self.n_loops))
+
+    def forward(self, x: torch.Tensor, loop_idx: int | None = None) -> torch.Tensor:
+        if loop_idx is None:
+            return F.linear(x, self.weight, self.bias)
+        k = min(int(loop_idx), self.n_loops - 1)
+        m = self.loop_mix[k]
+        delta = torch.einsum("l,lor,lri->oi", m, self.lora_b, self.lora_a) * self.lora_scale
+        w = self.weight + delta.to(self.weight.dtype)
+        return F.linear(x, w, self.bias)
+
+
+def _make_proj(in_features: int, out_features: int, loop_rank: int = 0, n_loops: int = 1) -> nn.Linear:
+    if loop_rank > 0:
+        return LoopMatrixLinear(in_features, out_features, n_loops=n_loops, rank=loop_rank)
+    return nn.Linear(in_features, out_features, bias=False)
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model: int, hidden: int, loop_rank: int = 0, n_loops: int = 1):
+        super().__init__()
+        self.loop_rank = int(loop_rank)
+        self.w12 = _make_proj(d_model, 2 * hidden, loop_rank, n_loops)
+        self.w3 = _make_proj(hidden, d_model, loop_rank, n_loops)
+
+    def forward(self, x: torch.Tensor, loop_idx: int | None = None) -> torch.Tensor:
+        h = self.w12(x, loop_idx) if self.loop_rank > 0 else self.w12(x)
+        a, b = h.chunk(2, dim=-1)
+        y = F.silu(a) * b
+        return self.w3(y, loop_idx) if self.loop_rank > 0 else self.w3(y)
 
 
 class TransformerBlock(nn.Module):
     """Pre-RMSNorm + QK-Norm Multi-Head Self-Attention + SwiGLU FFN (`torch.vmap`-safe)."""
 
-    def __init__(self, d_model: int, n_heads: int, ffn_dim: int):
+    def __init__(self, d_model: int, n_heads: int, ffn_dim: int, loop_rank: int = 0, n_loops: int = 1):
         super().__init__()
         assert d_model % n_heads == 0, f"d_model ({d_model}) must be divisible by n_heads ({n_heads})"
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.loop_rank = int(loop_rank)
 
         self.norm1 = RMSNorm(d_model)
-        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.qkv = _make_proj(d_model, 3 * d_model, loop_rank, n_loops)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
-        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = _make_proj(d_model, d_model, loop_rank, n_loops)
 
         self.norm2 = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, ffn_dim)
+        self.ffn = SwiGLU(d_model, ffn_dim, loop_rank=loop_rank, n_loops=n_loops)
 
-    def forward(self, x: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, valid_mask: torch.Tensor, loop_idx: int | None = None) -> torch.Tensor:
         """`x`: `[B, T, D]`, `valid_mask`: `[B, T]` bool (True for non-padding tokens)."""
         b, t, d = x.shape
         h = self.norm1(x)
-        qkv = self.qkv(h).reshape(b, t, 3, self.n_heads, self.head_dim)
+        qkv_raw = self.qkv(h, loop_idx) if self.loop_rank > 0 else self.qkv(h)
+        qkv = qkv_raw.reshape(b, t, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)  # each [B, T, H, Dh]
         q = self.q_norm(q).transpose(1, 2)  # [B, H, T, Dh]
         k = self.k_norm(k).transpose(1, 2)
@@ -101,8 +141,9 @@ class TransformerBlock(nn.Module):
                 q, k, v, attn_mask=valid_mask[:, None, None, :], scale=self.scale
             )
         out = out.transpose(1, 2).reshape(b, t, d)
-        x = x + self.out_proj(out)
-        x = x + self.ffn(self.norm2(x))
+        attn_out = self.out_proj(out, loop_idx) if self.loop_rank > 0 else self.out_proj(out)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x), loop_idx)
         return x
 
 
@@ -219,15 +260,36 @@ class LoopedEntityTransformer(nn.Module):
         self.token_type_emb = nn.Embedding(3, d)  # 0=field, 1=mon, 2=history
         self.register_buffer("recency_idx", torch.arange(HISTORY_LEN, dtype=torch.long), persistent=False)
 
-        # Recurrent-depth Transformer backbone
+        # Recurrent-depth Transformer backbone (Middle-Stack: prelude -> core x L -> postlude)
+        if c.inj_mode not in ("legacy", "norm_gate"):
+            raise ValueError(f"Unknown inj_mode {c.inj_mode!r} (expected 'legacy' or 'norm_gate')")
         self.prelude = nn.ModuleList(
             [TransformerBlock(d, c.n_heads, ffn_dim) for _ in range(c.prelude_layers)]
         )
         self.core = nn.ModuleList(
-            [TransformerBlock(d, c.n_heads, ffn_dim) for _ in range(c.core_layers)]
+            [
+                TransformerBlock(d, c.n_heads, ffn_dim, loop_rank=c.loop_rank, n_loops=c.loops)
+                for _ in range(c.core_layers)
+            ]
         )
-        self.inj_proj = nn.Linear(d, d, bias=False)
-        self.inj_norm = RMSNorm(d)
+        self.postlude = nn.ModuleList(
+            [TransformerBlock(d, c.n_heads, ffn_dim) for _ in range(c.postlude_layers)]
+        )
+        if c.inj_mode == "norm_gate":
+            gate_rank = max(1, int(c.inj_gate_rank))
+            self.inj_proj = None
+            self.inj_norm = None
+            self.inj_norm_x: RMSNorm | None = RMSNorm(d)
+            self.inj_norm_h: RMSNorm | None = RMSNorm(d)
+            self.inj_gate_down: nn.Linear | None = nn.Linear(2 * d, gate_rank, bias=False)
+            self.inj_gate_up: nn.Linear | None = nn.Linear(gate_rank, d, bias=True)
+        else:
+            self.inj_proj = nn.Linear(d, d, bias=False)
+            self.inj_norm = RMSNorm(d)
+            self.inj_norm_x = None
+            self.inj_norm_h = None
+            self.inj_gate_down = None
+            self.inj_gate_up = None
         self.step_emb = nn.Embedding(c.max_loops, d)
         self.final_norm = RMSNorm(d)
 
@@ -299,8 +361,16 @@ class LoopedEntityTransformer(nn.Module):
             nn.init.normal_(self.pair_emb.weight, std=0.1)
             with torch.no_grad():
                 self.pair_emb.weight[NULL].zero_()
-        # Gentle input injection residual at init
-        nn.init.normal_(self.inj_proj.weight, std=0.02)
+        # Gentle input injection residual at init (legacy mode)
+        if self.inj_proj is not None:
+            nn.init.normal_(self.inj_proj.weight, std=0.02)
+        # Loop Matrix adapters start at exact zero delta (W^(k) = W) with identity basis mixing
+        for m in self.modules():
+            if isinstance(m, LoopMatrixLinear):
+                nn.init.trunc_normal_(m.lora_a, std=0.02)
+                nn.init.zeros_(m.lora_b)
+                with torch.no_grad():
+                    m.loop_mix.copy_(torch.eye(m.n_loops))
         # Exact zero init on world-stat residual adapter -> bit-identical warm start at Epoch 0
         if self.world_stat_proj is not None:
             nn.init.zeros_(self.world_stat_proj[-1].weight)
@@ -435,14 +505,35 @@ class LoopedEntityTransformer(nn.Module):
         for block in self.prelude:
             x0 = block(x0, valid)
 
-        h = x0
         n_loops = self.config.loops if loops is None else loops
-        inj = self.inj_proj(x0)
-        for k in range(n_loops):
-            step = self.step_emb.weight[min(k, self.config.max_loops - 1)]
-            h = self.inj_norm(h + inj + step)
-            for block in self.core:
-                h = block(h, valid)
+        if self.config.inj_mode == "norm_gate":
+            assert self.inj_norm_x is not None and self.inj_norm_h is not None
+            assert self.inj_gate_down is not None and self.inj_gate_up is not None
+            x0_n = self.inj_norm_x(x0)
+            h = x0
+            for k in range(n_loops):
+                step = self.step_emb.weight[min(k, self.config.max_loops - 1)]
+                if k == 0:
+                    h = x0_n + step
+                else:
+                    h_n = self.inj_norm_h(h)
+                    gate = torch.sigmoid(
+                        self.inj_gate_up(self.inj_gate_down(torch.cat([x0_n, h_n], dim=-1)))
+                    )
+                    h = gate * x0_n + (1.0 - gate) * h_n + step
+                for block in self.core:
+                    h = block(h, valid, loop_idx=k)
+        else:
+            assert self.inj_proj is not None and self.inj_norm is not None
+            h = x0
+            inj = self.inj_proj(x0)
+            for k in range(n_loops):
+                step = self.step_emb.weight[min(k, self.config.max_loops - 1)]
+                h = self.inj_norm(h + inj + step)
+                for block in self.core:
+                    h = block(h, valid, loop_idx=k)
+        for block in self.postlude:
+            h = block(h, valid)
         h = self.final_norm(h)
 
         h_field = h[:, 0]       # [B, D]

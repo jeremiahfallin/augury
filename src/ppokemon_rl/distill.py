@@ -56,6 +56,10 @@ class DistillConfig:
     teams: str = "mix"
     meta_frac: float = 0.75
     mutate_frac: float = 0.40
+    mutate_swap_prob: float = 0.0
+    r05_stat_sigma: float = 0.0
+    r05_type_prob: float = 0.0
+    cts: bool = False
     pool_size: int = 2048
     refresh_every: int = 25
     eval_teams: str = "meta"
@@ -83,7 +87,11 @@ class DistillConfig:
     n_heads: int = 12
     prelude_layers: int = 1
     core_layers: int = 2
+    postlude_layers: int = 0
     loops: int = 3
+    inj_mode: str = "legacy"
+    inj_gate_rank: int = 8
+    loop_rank: int = 0
     pair_dim: int = 48
     emb_dim: int = AgentConfig.emb_dim
     pokemon_dim: int = AgentConfig.pokemon_dim
@@ -190,8 +198,12 @@ def _build_rollout_arena(
 ) -> Arena:
     pool, species = build_team_pool(
         cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
+        swap_prob=cfg.mutate_swap_prob,
     )
-    overrides = build_species_overrides_list(cfg.envs, species, cfg.mutate_frac, rng)
+    overrides = build_species_overrides_list(
+        cfg.envs, species, cfg.mutate_frac, rng,
+        stat_sigma=cfg.r05_stat_sigma, type_prob=cfg.r05_type_prob,
+    )
     if league is not None:
         league.reset_in_play()
 
@@ -214,6 +226,7 @@ def _build_rollout_arena(
         learner=actor,
         threads=cfg.threads,
         fast_rng=cfg.fast_rng,
+        cts=cfg.cts,
     )
     if prev_field is not None:
         arena.field = prev_field
@@ -236,6 +249,16 @@ def parse_args() -> DistillConfig:
         ap.error(f"--teacher checkpoint not found: {cfg.teacher!r}")
     if cfg.teacher_league and not Path(cfg.teacher_league).is_dir():
         ap.error(f"--teacher-league directory not found: {cfg.teacher_league!r}")
+    if cfg.postlude_layers < 0:
+        ap.error("--postlude-layers must be >= 0")
+    if cfg.inj_mode not in ("legacy", "norm_gate"):
+        ap.error("--inj-mode must be 'legacy' or 'norm_gate'")
+    if cfg.inj_gate_rank < 1:
+        ap.error("--inj-gate-rank must be >= 1")
+    if cfg.loop_rank < 0:
+        ap.error("--loop-rank must be >= 0")
+    if cfg.cts and cfg.arch != "transformer":
+        ap.error("--cts requires --arch transformer")
     cfg.run = cfg.run or time.strftime("distill-%Y%m%d-%H%M%S")
     return cfg
 
@@ -276,7 +299,12 @@ def main() -> None:
         n_heads=cfg.n_heads,
         prelude_layers=cfg.prelude_layers,
         core_layers=cfg.core_layers,
+        postlude_layers=cfg.postlude_layers,
         loops=cfg.loops,
+        inj_mode=cfg.inj_mode,
+        inj_gate_rank=cfg.inj_gate_rank,
+        loop_rank=cfg.loop_rank,
+        cts=cfg.cts,
     )).to(cfg.device).eval()
     opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5)
 
@@ -290,10 +318,14 @@ def main() -> None:
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
     }, indent=2))
 
-    log(f"Distill {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'})")
+    eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops + cfg.postlude_layers
+    log(f"Distill {cfg.run} on engine {commit}, device {cfg.device} ({'bf16' if use_amp else 'fp32'})"
+        f"{' [CTS]' if cfg.cts else ''}")
     log(f"Teacher: {cfg.teacher} ({sum(p.numel() for p in teacher.parameters()):,} params)")
-    log(f"Student: {cfg.arch} d={cfg.d_model} h={cfg.n_heads} core={cfg.core_layers}x{cfg.loops} "
-        f"pair_dim={cfg.pair_dim} ({sum(p.numel() for p in student.parameters()):,} params)")
+    log(f"Student: {cfg.arch} d={cfg.d_model} h={cfg.n_heads} pre={cfg.prelude_layers} "
+        f"core={cfg.core_layers}x{cfg.loops} post={cfg.postlude_layers} inj={cfg.inj_mode}(r={cfg.inj_gate_rank}) "
+        f"loop_rank={cfg.loop_rank} -> {eff_depth} layers, pair_dim={cfg.pair_dim} "
+        f"({sum(p.numel() for p in student.parameters()):,} params)")
 
     teacher_player = PolicyPlayer(teacher, cfg.device, amp=use_amp)
     student_player = PolicyPlayer(student, cfg.device, amp=use_amp)
@@ -350,6 +382,8 @@ def main() -> None:
         actor = student_player if dagger_active else teacher_player
         t0 = time.perf_counter()
         roll, c_stats = collect(arena, actor, collect_cfg, update_league_stats=False)
+        if roll.targets is None and student.aux and len(roll):
+            roll.targets = auxiliary.targets(roll, arena.field)
         t1 = time.perf_counter()
         u_stats = distill_update(student, teacher, opt, roll, cfg)
         t2 = time.perf_counter()
@@ -371,9 +405,11 @@ def main() -> None:
         if ch % cfg.eval_every == 0 or ch == cfg.chunks:
             e_rng = random.Random(cfg.seed + 1000 + ch)
             vs_t = play_match(student_player, teacher_player, cfg.eval_battles, e_rng,
-                              envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads)
+                              envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads,
+                              cts=cfg.cts)
             vs_h = play_match(student_player, "simple_heuristics", cfg.eval_battles, random.Random(cfg.seed + 2000 + ch),
-                              envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads)
+                              envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads,
+                              cts=cfg.cts)
             wr_t, wr_h = vs_t["win_rate"], vs_h["win_rate"]
             msg += f"  | vs_teacher {wr_t:.1%}  vs_heur {wr_h:.1%}"
             row["vs_teacher"] = wr_t

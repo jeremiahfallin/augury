@@ -351,21 +351,26 @@ def test_transformer_ppo_and_league_update(opponent):
 def test_transformer_cuda_bf16_and_vmap():
     torch.manual_seed(0)
     device = torch.device("cuda")
-    agent = make_agent(_small_xformer_cfg(d_model=128, n_heads=4, loops=3)).to(device)
-    league = League(device, size=4, amp=True)
-    for i in range(4):
-        league.add(agent, f"snap_{i}")
+    for extra_kw in (
+        dict(loops=3),
+        dict(core_layers=3, postlude_layers=1, loops=2, inj_mode="norm_gate", inj_gate_rank=8),
+        dict(core_layers=2, postlude_layers=1, loops=3, inj_mode="norm_gate", loop_rank=8),
+    ):
+        agent = make_agent(_small_xformer_cfg(d_model=128, n_heads=4, **extra_kw)).to(device)
+        league = League(device, size=4, amp=True)
+        for i in range(4):
+            league.add(agent, f"snap_{i}")
 
-    obs_s = StructuredObs.zeros((4, 8))
-    obs_s.mon_ids[..., 0:6, 0] = np.arange(1, 7)
-    obs_s.mon_feats[..., 0:6, 0:2] = 1.0
-    obs_s.extra[..., 0:6] = np.arange(6, dtype=np.float32)
+        obs_s = StructuredObs.zeros((4, 8))
+        obs_s.mon_ids[..., 0:6, 0] = np.arange(1, 7)
+        obs_s.mon_feats[..., 0:6, 0:2] = 1.0
+        obs_s.extra[..., 0:6] = np.arange(6, dtype=np.float32)
 
-    logits, values, pair = league.forward([0, 1, 2, 3], obs_s.to(device))
-    assert logits.shape == (4, 8, N_LOGITS)
-    assert values.shape == (4, 8)
-    assert pair.shape == (4, 8, 16)
-    assert torch.isfinite(logits).all() and torch.isfinite(values).all() and torch.isfinite(pair).all()
+        logits, values, pair = league.forward([0, 1, 2, 3], obs_s.to(device))
+        assert logits.shape == (4, 8, N_LOGITS)
+        assert values.shape == (4, 8)
+        assert pair.shape == (4, 8, 16)
+        assert torch.isfinite(logits).all() and torch.isfinite(values).all() and torch.isfinite(pair).all()
 
 
 def test_observe_env_structured_single_env():
@@ -392,3 +397,248 @@ def test_observe_env_structured_single_env():
         env.step(*picks)
         steps += 1
     assert env.done
+
+
+def _dummy_struct_obs(batch: int = 4) -> StructuredObs:
+    obs_s = StructuredObs.zeros((batch,))
+    obs_s.mon_ids[..., 0:6, 0] = np.arange(1, 7)
+    obs_s.mon_ids[..., 6:12, 0] = np.arange(7, 13)
+    obs_s.mon_feats[..., 0:12, 0:2] = 1.0
+    obs_s.mon_feats[..., 6, 2] = 1.0
+    obs_s.mon_feats[..., 7, 3] = 1.0
+    obs_s.extra[..., 0:6] = np.arange(6, dtype=np.float32)
+    return obs_s.to("cpu")
+
+
+def test_ekbote_norm_gate_and_postlude_forward_backward_checkpoint(tmp_path):
+    """Verify Gen-5 Middle-Stack (`prelude=1, core=3x2, postlude=1, inj_mode='norm_gate'`)
+    forward, test-time loop scaling (`loops=3`), full gradient flow, and checkpoint round-trip."""
+    torch.manual_seed(17)
+    cfg = _small_xformer_cfg(
+        prelude_layers=1,
+        core_layers=3,
+        postlude_layers=1,
+        loops=2,
+        inj_mode="norm_gate",
+        inj_gate_rank=8,
+        cts=True,
+        aux=auxiliary.parse_heads("all,cts"),
+    )
+    net = make_agent(cfg)
+    assert net.inj_proj is None and net.inj_norm is None
+    assert net.inj_norm_x is not None and net.inj_norm_h is not None
+    assert net.inj_gate_down is not None and net.inj_gate_up is not None
+    assert len(net.postlude) == 1
+
+    obs_s = _dummy_struct_obs(4)
+    logits, val, pair, aux_out = net(obs_s, aux=True)
+    assert logits.shape == (4, N_LOGITS) and val.shape == (4,) and pair.shape == (4, 16)
+    assert torch.isfinite(logits).all() and torch.isfinite(val).all() and torch.isfinite(pair).all()
+    assert "foe_item" in aux_out and "foe_ability" in aux_out and "foe_moves" in aux_out
+
+    # Test-time loop scaling (eval_loops=3 > train loops=2) works cleanly and changes output
+    with torch.no_grad():
+        logits_3, val_3, _ = net(obs_s, loops=3)
+    assert torch.isfinite(logits_3).all() and torch.isfinite(val_3).all()
+    assert not torch.allclose(logits, logits_3)
+
+    # Full gradient flow through norm_gate, core, and postlude
+    loss = logits.pow(2).mean() + val.pow(2).mean() + pair.pow(2).mean()
+    loss.backward()
+    for name in (
+        "inj_norm_x.weight",
+        "inj_norm_h.weight",
+        "inj_gate_down.weight",
+        "inj_gate_up.weight",
+        "inj_gate_up.bias",
+        "postlude.0.out_proj.weight",
+        "postlude.0.ffn.w3.weight",
+    ):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+
+    # Save / reload round-trip is bit-exact
+    ckpt_path = tmp_path / "gen5.pt"
+    save_agent(ckpt_path, net, run="test-gen5", update=1)
+    loaded, _ = load_agent(ckpt_path, "cpu")
+    assert loaded.config == net.config
+    assert loaded.cts is True
+    net.eval()
+    with torch.no_grad():
+        l1, v1, p1 = net(obs_s)
+        l2, v2, p2 = loaded(obs_s)
+    torch.testing.assert_close(l1, l2)
+    torch.testing.assert_close(v1, v2)
+    torch.testing.assert_close(p1, p2)
+
+
+def test_ekbote_loop_matrix_zero_init_and_specialization(tmp_path):
+    """Verify Loop Matrix (`loop_rank=8`) matches strict weight sharing at init (`lora_b=0`),
+    receives finite gradients on `lora_a`/`lora_b`/`loop_mix`, and round-trips through checkpoints."""
+    torch.manual_seed(23)
+    base_net = make_agent(_small_xformer_cfg(core_layers=2, loops=3, postlude_layers=1, inj_mode="norm_gate"))
+    lm_net = make_agent(
+        _small_xformer_cfg(core_layers=2, loops=3, postlude_layers=1, inj_mode="norm_gate", loop_rank=8)
+    )
+    # Copy all shared weights into lm_net; Loop Matrix `lora_b` is zero-init so outputs match exactly
+    incompat = lm_net.load_state_dict(base_net.state_dict(), strict=False)
+    assert not incompat.unexpected_keys
+    assert all(
+        k.endswith((".lora_a", ".lora_b", ".loop_mix")) for k in incompat.missing_keys
+    )
+
+    obs_s = _dummy_struct_obs(4)
+    base_net.eval()
+    lm_net.eval()
+    with torch.no_grad():
+        lb, vb, pb = base_net(obs_s)
+        ll, vl, pl = lm_net(obs_s)
+    torch.testing.assert_close(lb, ll, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(vb, vl, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(pb, pl, atol=1e-5, rtol=1e-5)
+
+    # Two optimizer steps wake up lora_b -> lora_a & loop_mix and diverge from strict weight sharing
+    lm_net.train()
+    opt = torch.optim.Adam(lm_net.parameters(), lr=1e-2)
+    for _ in range(2):
+        opt.zero_grad()
+        out_l, out_v, _ = lm_net(obs_s)
+        (out_l.pow(2).mean() + out_v.pow(2).mean()).backward()
+        opt.step()
+    lm_params = dict(lm_net.named_parameters())
+    assert lm_params["core.0.qkv.lora_b"].abs().sum().item() > 0
+    assert lm_params["core.0.qkv.lora_a"].grad is not None and torch.isfinite(lm_params["core.0.qkv.lora_a"].grad).all()
+    assert lm_params["core.0.qkv.loop_mix"].grad is not None
+
+    ckpt_path = tmp_path / "loop_matrix.pt"
+    save_agent(ckpt_path, lm_net, run="test-lm", update=2)
+    reloaded, _ = load_agent(ckpt_path, "cpu")
+    assert reloaded.config.loop_rank == 8
+    lm_net.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(lm_net(obs_s)[0], reloaded(obs_s)[0])
+
+
+def test_legacy_checkpoint_backward_compat(tmp_path):
+    """Simulate a pre-Gen-5 checkpoint missing the new AgentConfig fields and verify `load_agent`
+    and `load_resume` load it with zero key mismatches and bit-identical outputs."""
+    torch.manual_seed(31)
+    legacy = make_agent(_small_xformer_cfg(core_layers=2, loops=3, cts=True)).eval()
+    ckpt_path = tmp_path / "legacy_gen4.pt"
+    save_agent(ckpt_path, legacy, run="legacy-004", update=10)
+
+    # Strip the new Gen-5 keys from `agent_config` to mimic an older saved file on disk
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    for k in ("postlude_layers", "inj_mode", "inj_gate_rank", "loop_rank"):
+        payload["agent_config"].pop(k, None)
+    torch.save(payload, ckpt_path)
+
+    loaded, _ = load_agent(ckpt_path, "cpu")
+    assert loaded.config.postlude_layers == 0
+    assert loaded.config.inj_mode == "legacy"
+    assert loaded.config.loop_rank == 0
+
+    obs_s = _dummy_struct_obs(3)
+    with torch.no_grad():
+        torch.testing.assert_close(legacy(obs_s)[0], loaded(obs_s)[0])
+
+    # Verify `load_resume` also accepts the stripped legacy checkpoint
+    resumed = make_agent(_small_xformer_cfg(core_layers=2, loops=3, cts=True))
+    opt = torch.optim.Adam(resumed.parameters(), lr=1e-4)
+    info = load_resume(ckpt_path, resumed, opt, "cpu")
+    assert info["run"] == "legacy-004"
+
+
+def test_heterogeneous_league_vmap_and_cts_distill():
+    """Verify `League` buckets legacy Gen-4, Gen-5 `norm_gate + postlude`, and `loop_rank=8`
+    snapshots into separate `torch.vmap` stacks, and verify CTS `distill_update` transfers a
+    legacy CTS teacher into a Gen-5 `norm_gate + postlude` CTS student."""
+    from ppokemon_rl.distill import DistillConfig, _build_rollout_arena, distill_update
+
+    torch.manual_seed(41)
+    cts_aux = auxiliary.parse_heads("all,cts")
+    teacher = make_agent(_small_xformer_cfg(core_layers=2, loops=3, cts=True, aux=cts_aux)).eval()
+    student = make_agent(
+        _small_xformer_cfg(
+            core_layers=3,
+            postlude_layers=1,
+            loops=2,
+            inj_mode="norm_gate",
+            inj_gate_rank=8,
+            cts=True,
+            aux=cts_aux,
+        )
+    )
+    lm_agent = make_agent(
+        _small_xformer_cfg(
+            core_layers=2,
+            postlude_layers=1,
+            loops=3,
+            inj_mode="norm_gate",
+            loop_rank=8,
+            cts=True,
+            aux=cts_aux,
+        )
+    ).eval()
+
+    league = League("cpu", size=8)
+    s0 = league.add(teacher, "gen4_legacy")
+    s1 = league.add(student, "gen5_norm_gate_a")
+    s1b = league.add(student, "gen5_norm_gate_b")
+    s2 = league.add(lm_agent, "gen5_loop_matrix_a")
+    s2b = league.add(lm_agent, "gen5_loop_matrix_b")
+    assert len(league._groups) == 3
+
+    # Explicitly exercise `torch.vmap` on every architecture bucket (including stacked S=2
+    # `norm_gate + postlude` and `LoopMatrixLinear`) and verify agreement with direct forward
+    obs_sb = StructuredObs.zeros((2, 3))
+    obs_sb.mon_ids[..., 0:6, 0] = np.arange(1, 7)
+    obs_sb.mon_feats[..., 0:6, 0:2] = 1.0
+    obs_sb.extra[..., 0:6] = np.arange(6, dtype=np.float32)
+    for rows, grp, ref_model in (
+        ([s0.row], s0.group, teacher),
+        ([s1.row, s1b.row], s1.group, student.eval()),
+        ([s2.row, s2b.row], s2.group, lm_agent),
+    ):
+        obs_in = obs_sb.index(np.arange(len(rows))).to("cpu")
+        l_v, v_v, p_v = league.forward(rows, obs_in, group=grp)
+        assert l_v.shape == (len(rows), 3, N_LOGITS)
+        assert torch.isfinite(l_v).all() and torch.isfinite(v_v).all() and torch.isfinite(p_v).all()
+        with torch.no_grad():
+            l_ref, v_ref, _ = ref_model(obs_in.row(0))
+        torch.testing.assert_close(l_v[0], l_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(v_v[0], v_ref, atol=1e-4, rtol=1e-4)
+
+    # Run 1 CTS distillation chunk from legacy teacher -> Gen-5 student
+    d_cfg = DistillConfig(
+        device="cpu",
+        amp=False,
+        teams="vgc_mix",
+        meta_frac=0.5,
+        mutate_frac=0.2,
+        pool_size=32,
+        envs=4,
+        rounds=6,
+        threads=2,
+        fast_rng=True,
+        epochs=1,
+        minibatch=32,
+        league_frac=0.8,
+        cts=True,
+        aux="all,cts",
+    )
+    rng = random.Random(41)
+    t_player = PolicyPlayer(teacher, "cpu")
+    arena = _build_rollout_arena(d_cfg, t_player, t_player, False, league, rng)
+    collect_cfg = Config(device="cpu", amp=False, envs=4, rounds=6, threads=2, fast_rng=True, cts=True)
+    roll, c_stats = collect(arena, t_player, collect_cfg, update_league_stats=False)
+    assert len(roll) > 0 and c_stats["panics"] == 0
+    assert len(roll.cts_gt) == len(roll)
+    assert roll.targets is not None and roll.targets.foe_item is not None
+
+    before = [p.detach().clone() for p in student.parameters()]
+    opt = torch.optim.AdamW(student.parameters(), lr=1e-3)
+    u_stats = distill_update(student, teacher, opt, roll, d_cfg)
+    assert all(np.isfinite(v) for v in u_stats.values())
+    assert u_stats["aux_loss"] > 0.0
+    assert any(not torch.equal(a, b) for a, b in zip(before, student.parameters()))

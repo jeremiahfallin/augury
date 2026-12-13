@@ -33,7 +33,9 @@ def _arch_key(agent: torch.nn.Module) -> tuple:
     shapes = tuple(sorted((k, tuple(v.shape)) for k, v in agent.state_dict().items()))
     cfg = getattr(agent, "config", None)
     loops = int(getattr(cfg, "loops", 0)) if cfg is not None else 0
-    return (type(agent).__name__, loops, shapes)
+    inj_mode = str(getattr(cfg, "inj_mode", "legacy")) if cfg is not None else "legacy"
+    loop_rank = int(getattr(cfg, "loop_rank", 0)) if cfg is not None else 0
+    return (type(agent).__name__, loops, inj_mode, loop_rank, shapes)
 
 
 @dataclass

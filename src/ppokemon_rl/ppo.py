@@ -112,7 +112,11 @@ class Config:
     n_heads: int = AgentConfig.n_heads
     prelude_layers: int = AgentConfig.prelude_layers
     core_layers: int = AgentConfig.core_layers
+    postlude_layers: int = AgentConfig.postlude_layers
     loops: int = AgentConfig.loops
+    inj_mode: str = AgentConfig.inj_mode
+    inj_gate_rank: int = AgentConfig.inj_gate_rank
+    loop_rank: int = AgentConfig.loop_rank
     eval_loops: int = 0  # 0 = use --loops; >0 overrides recurrent depth during eval (test-time scaling)
     exploiter_frac: float = 0.0  # share of training updates for Main Exploiter + Victim Curriculum (0 disables)
     exploiter_league_share: float = 0.30  # share of M's league battles played against archived exploiters
@@ -615,6 +619,10 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
         ckpt_cfg = dict(ckpt_cfg)
         ckpt_cfg.setdefault("pair_dim", 0)
         ckpt_cfg.setdefault("arch", "mlp")
+        ckpt_cfg.setdefault("postlude_layers", 0)
+        ckpt_cfg.setdefault("inj_mode", "legacy")
+        ckpt_cfg.setdefault("inj_gate_rank", 8)
+        ckpt_cfg.setdefault("loop_rank", 0)
         ckpt_cfg.setdefault("world_stats", False)
         ckpt_cfg.setdefault("cts", False)
         if "aux" in ckpt_cfg and ckpt_cfg["aux"]:
@@ -684,6 +692,14 @@ def parse_args() -> Config:
         ap.error("--cts requires --arch transformer")
     if cfg.loops < 1:
         ap.error("--loops must be >= 1")
+    if cfg.postlude_layers < 0:
+        ap.error("--postlude-layers must be >= 0")
+    if cfg.inj_mode not in ("legacy", "norm_gate"):
+        ap.error("--inj-mode must be 'legacy' or 'norm_gate'")
+    if cfg.inj_gate_rank < 1:
+        ap.error("--inj-gate-rank must be >= 1")
+    if cfg.loop_rank < 0:
+        ap.error("--loop-rank must be >= 0")
     if cfg.eval_loops < 0:
         ap.error("--eval-loops must be >= 0")
     if not (0.0 <= cfg.exploiter_frac < 1.0):
@@ -771,16 +787,28 @@ def main() -> None:
         n_heads=cfg.n_heads,
         prelude_layers=cfg.prelude_layers,
         core_layers=cfg.core_layers,
+        postlude_layers=cfg.postlude_layers,
         loops=cfg.loops,
+        inj_mode=cfg.inj_mode,
+        inj_gate_rank=cfg.inj_gate_rank,
+        loop_rank=cfg.loop_rank,
         cts=cfg.cts,
     ))
     agent = agent.to(cfg.device)
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
     if cfg.arch == "transformer":
-        eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops
+        eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops + cfg.postlude_layers
+        extra_bits = []
+        if cfg.postlude_layers:
+            extra_bits.append(f"post={cfg.postlude_layers}")
+        if cfg.inj_mode != "legacy":
+            extra_bits.append(f"inj={cfg.inj_mode}(r={cfg.inj_gate_rank})")
+        if cfg.loop_rank > 0:
+            extra_bits.append(f"loop_rank={cfg.loop_rank}")
+        extra_str = (", " + ", ".join(extra_bits)) if extra_bits else ""
         log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters "
             f"(LoopedEntityTransformer d={cfg.d_model}, h={cfg.n_heads}, "
-            f"pre={cfg.prelude_layers}, core={cfg.core_layers} x loops={cfg.loops} -> {eff_depth} layers, "
+            f"pre={cfg.prelude_layers}, core={cfg.core_layers} x loops={cfg.loops}{extra_str} -> {eff_depth} layers, "
             f"pair_dim={cfg.pair_dim})")
     else:
         log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (mlp, pair_dim={cfg.pair_dim})")
