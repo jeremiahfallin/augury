@@ -240,7 +240,7 @@ def parse_args() -> DistillConfig:
     )
     for f in dataclasses.fields(DistillConfig):
         flag = "--" + f.name.replace("_", "-")
-        if f.type is bool:
+        if isinstance(f.default, bool):
             ap.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default)
         else:
             ap.add_argument(flag, type=type(f.default), default=f.default)
