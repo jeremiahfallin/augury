@@ -19,6 +19,7 @@ import copy
 import json
 import random
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -133,6 +134,23 @@ _REG_MD_FEATURED_SPECIES = frozenset({
     "zangoose", "seviper", "grumpig", "kecleon", "cryogonal",
 })
 _FOUR_ATTACK_ITEMS = ("choiceband", "choicespecs", "assaultvest", "choicescarf")
+VGC_ARCHETYPES = ("balanced", "tailwind", "weather", "trickroom", "dozo", "perishtrap")
+_TR_SETTER_ABILITIES = frozenset({
+    "armortail", "magicbounce", "psychicsurge", "oblivious", "innerfocus", "hospitality",
+})
+_PIVOT_MOVES = frozenset({"partingshot", "uturn", "voltswitch", "flipturn", "chillyreception", "batonpass"})
+_REDIRECT_MOVES = frozenset({"followme", "ragepowder"})
+_TR_MINUS_SPEED_NATURES = frozenset({"brave", "quiet", "relaxed", "sassy"})
+
+
+def parse_vgc_archetype_spec(spec: str) -> str | None:
+    """Parse `'vgc:<archetype>'` into a validated archetype name, or return `None`."""
+    if not spec.startswith("vgc:"):
+        return None
+    arch = spec.split(":", 1)[1].strip().lower()
+    if arch not in VGC_ARCHETYPES:
+        raise ValueError(f"Unknown VGC archetype {arch!r}; expected one of {', '.join(VGC_ARCHETYPES)}")
+    return arch
 
 
 def _norm_id(s: Any) -> str:
@@ -150,10 +168,15 @@ class _VGCSpeciesEntry:
     abilities: tuple[str, ...]        # display names (legal & supported)
     ability_ids: tuple[str, ...]      # normalized IDs
     moves: tuple[str, ...]            # move IDs (legal & supported)
-    mega_stones: tuple[tuple[str, str, dict[str, int], tuple[str, ...]], ...]  # (item_name, mega_name, mega_stats, mega_types)
+    # (item_name, mega_name, mega_stats, mega_types, mega_ability_ids)
+    mega_stones: tuple[tuple[str, str, dict[str, int], tuple[str, ...], tuple[str, ...]], ...]
     has_trick_room: bool
     has_tailwind: bool
     has_support: bool
+    has_perish_song: bool
+    has_shadow_tag: bool
+    has_redirect: bool
+    has_fakeout: bool
     weight: float
 
 
@@ -171,6 +194,10 @@ class _VGCDex:
     tw_setters: tuple[_VGCSpeciesEntry, ...]
     support_mons: tuple[_VGCSpeciesEntry, ...]
     mega_mons: tuple[_VGCSpeciesEntry, ...]
+    trappers: tuple[_VGCSpeciesEntry, ...]
+    perish_users: tuple[_VGCSpeciesEntry, ...]
+    redirectors: tuple[_VGCSpeciesEntry, ...]
+    fakeout_pivots: tuple[_VGCSpeciesEntry, ...]
 
 
 @lru_cache(maxsize=1)
@@ -206,7 +233,7 @@ def _vgc_dex() -> _VGCDex | None:
 
     it_rows = json.loads((reg_dir / "items.json").read_text(encoding="utf-8"))
     supported_items_by_id: dict[str, str] = {}
-    mega_by_base: dict[str, list[tuple[str, str, dict[str, int], tuple[str, ...]]]] = {}
+    mega_by_base: dict[str, list[tuple[str, str, dict[str, int], tuple[str, ...], tuple[str, ...]]]] = {}
     for r in it_rows:
         iid = _norm_id(r.get("id") or r.get("name"))
         if iid not in leg_it:
@@ -218,11 +245,15 @@ def _vgc_dex() -> _VGCDex | None:
             for base_name, mega_name in ms.items():
                 mega_raw = sp_raw_by_name.get(mega_name) or sp_raw_by_id.get(_norm_id(mega_name))
                 if mega_raw is not None:
+                    mega_abs = tuple(
+                        _norm_id(a) for a in (mega_raw.get("abilities") or {}).values() if a
+                    )
                     mega_by_base.setdefault(_norm_id(base_name), []).append((
                         iname,
                         mega_name,
                         dict(mega_raw["baseStats"]),
                         tuple(mega_raw["types"]),
+                        mega_abs,
                     ))
 
     mv_rows = json.loads((reg_dir / "moves.json").read_text(encoding="utf-8"))
@@ -272,6 +303,10 @@ def _vgc_dex() -> _VGCDex | None:
         ab_set = set(ab_ids)
         has_tr = "trickroom" in mv_set
         has_tw = "tailwind" in mv_set
+        has_perish = "perishsong" in mv_set
+        has_shadow_tag = ("shadowtag" in ab_set) or any("shadowtag" in ms[4] for ms in megas)
+        has_redirect = bool(mv_set & _REDIRECT_MOVES)
+        has_fakeout = "fakeout" in mv_set
         has_supp = bool(
             (mv_set & {"fakeout", "followme", "ragepowder", "spore", "partingshot", "helpinghand", "wideguard", "icywind"})
             or (ab_set & {"intimidate", "prankster", "friendguard", "regenerator", "drizzle", "drought", "sandstream", "snowwarning"})
@@ -296,6 +331,10 @@ def _vgc_dex() -> _VGCDex | None:
             has_trick_room=has_tr,
             has_tailwind=has_tw,
             has_support=has_supp,
+            has_perish_song=has_perish,
+            has_shadow_tag=has_shadow_tag,
+            has_redirect=has_redirect,
+            has_fakeout=has_fakeout,
             weight=w,
         ))
 
@@ -322,10 +361,20 @@ def _vgc_dex() -> _VGCDex | None:
         weather_setters=weather_setters,
         weather_abusers=weather_abusers,
         tr_setters=tuple(e for e in entries if e.has_trick_room),
-        tr_sweepers=tuple(e for e in entries if e.base_stats["spe"] <= 65 and max(e.base_stats["atk"], e.base_stats["spa"]) >= 90),
+        tr_sweepers=tuple(
+            e for e in entries
+            if (
+                (e.base_stats["spe"] <= 65 and max(e.base_stats["atk"], e.base_stats["spa"]) >= 90)
+                or any(ms[2]["spe"] <= 65 and max(ms[2]["atk"], ms[2]["spa"]) >= 100 for ms in e.mega_stones)
+            )
+        ),
         tw_setters=tuple(e for e in entries if e.has_tailwind or "icywind" in e.moves),
         support_mons=tuple(e for e in entries if e.has_support),
         mega_mons=tuple(e for e in entries if e.mega_stones),
+        trappers=tuple(e for e in entries if e.has_shadow_tag),
+        perish_users=tuple(e for e in entries if e.has_perish_song),
+        redirectors=tuple(e for e in entries if e.has_redirect),
+        fakeout_pivots=tuple(e for e in entries if e.has_fakeout),
     )
 
 
@@ -368,16 +417,25 @@ def _synthesize_vgc_mon(
     used_items: set[str],
     *,
     allow_mega: bool = True,
+    force_mega: bool = False,
+    prefer_mega_ability: str | None = None,
     trick_room: bool = False,
     force_move: str | None = None,
+    force_moves: tuple[str, ...] = (),
     prefer_ability_set: frozenset[str] | None = None,
+    prefer_items: tuple[str, ...] = (),
+    protect_prob: float | None = None,
 ) -> dict[str, Any]:
     # 1. Decide whether this mon holds its exact Mega Stone
     chosen_mega = None
-    if allow_mega and entry.mega_stones and rng.random() < 0.70:
+    if allow_mega and entry.mega_stones and (force_mega or rng.random() < 0.70):
         avail_m = [ms for ms in entry.mega_stones if ms[0] not in used_items]
         if avail_m:
-            chosen_mega = rng.choice(avail_m)
+            if prefer_mega_ability:
+                pref_m = [ms for ms in avail_m if prefer_mega_ability in ms[4]]
+                chosen_mega = rng.choice(pref_m) if pref_m else rng.choice(avail_m)
+            else:
+                chosen_mega = rng.choice(avail_m)
 
     eff_stats = chosen_mega[2] if chosen_mega is not None else entry.base_stats
     eff_types = chosen_mega[3] if chosen_mega is not None else entry.types
@@ -425,8 +483,10 @@ def _synthesize_vgc_mon(
             if dex.moves_meta[mid].get("category") in ("Physical", "Special") and mt:
                 picked_types.add(mt)
 
-    if force_move and force_move in entry.moves:
-        _add_mv(force_move)
+    all_forced = ([force_move] if force_move else []) + list(force_moves)
+    for fm in all_forced:
+        if fm and fm in entry.moves:
+            _add_mv(fm)
 
     # Primary STAB (from top 3 STAB options for set variety)
     stab_cands = [x for x in scored_atk if x[2] in eff_types and x[1] not in picked_ids]
@@ -443,7 +503,14 @@ def _synthesize_vgc_mon(
     # Pre-commit ~30% of non-Mega, non-support attackers to a 4-attack Choice / Assault Vest role
     # BEFORE selecting moves so Protect/utility moves don't accidentally crowd out Choice Band/Specs/AV!
     locked_4atk_item = ""
-    if chosen_mega is None and not is_support and len(scored_atk) >= 4 and force_move is None:
+    high_protect = protect_prob is not None and protect_prob >= 0.85
+    if (
+        chosen_mega is None
+        and not is_support
+        and len(scored_atk) >= 4
+        and not all_forced
+        and not high_protect
+    ):
         cand_4atk: list[str] = []
         for iid in _FOUR_ATTACK_ITEMS:
             if iid not in dex.supported_items_by_id:
@@ -470,13 +537,16 @@ def _synthesize_vgc_mon(
         for m in rng.sample(avail_u, min(n_util, len(avail_u))):
             _add_mv(m)
 
-    # Protect slot (~72% on non-4-attackers; disabled on Choice/Assault Vest sets)
-    want_protect = bool(not locked_4atk_item and prot_cands and not (rng.random() < 0.25 and not is_support))
+    # Protect slot (~75% on non-4-attackers, or custom `protect_prob`; skip if already forced)
+    has_forced_protect = any(m in _PROTECT_MOVES for m in picked_ids)
+    if has_forced_protect or locked_4atk_item or not prot_cands:
+        want_protect = False
+    elif protect_prob is not None:
+        want_protect = rng.random() < protect_prob
+    else:
+        want_protect = not (rng.random() < 0.25 and not is_support)
     if want_protect and len(picked_ids) < 4:
         p_pick = "protect" if "protect" in prot_cands else prot_cands[0]
-        if p_pick not in picked_ids:
-            # Reserve 1 slot for Protect after filling coverage
-            pass
     else:
         p_pick = ""
 
@@ -515,39 +585,47 @@ def _synthesize_vgc_mon(
     elif ab_id in ("poisonheal", "toxicboost") and "toxicorb" in dex.supported_items_by_id and dex.supported_items_by_id["toxicorb"] not in used_items and rng.random() < 0.75:
         item_name = dex.supported_items_by_id["toxicorb"]
     else:
-        if is_support:
-            cand_items = list(_COMP_ITEMS_SUPPORT)
-            if has_screens and "Light Clay" in cand_items:
-                cand_items = ["Light Clay", "Light Clay"] + cand_items
-        elif spe >= 85 and bulk < 245:
-            cand_items = list(_COMP_ITEMS_OFF_FAST)
+        def _valid_items_from(cand_list: Sequence[str]) -> list[str]:
+            out_items: list[str] = []
+            for it_n in cand_list:
+                iid = _norm_id(it_n)
+                if iid not in dex.supported_items_by_id:
+                    continue
+                real_name = dex.supported_items_by_id[iid]
+                if real_name in used_items:
+                    continue
+                if iid in ("assaultvest", "choiceband", "choicespecs", "choicescarf") and has_status_mv:
+                    continue
+                if iid == "choiceband" and off_cat != "Physical":
+                    continue
+                if iid == "choicespecs" and off_cat != "Special":
+                    continue
+                if iid == "lightclay" and not has_screens:
+                    continue
+                out_items.append(real_name)
+            return out_items
+
+        pref_valid = _valid_items_from(prefer_items) if prefer_items else []
+        if pref_valid and rng.random() < 0.72:
+            item_name = rng.choice(pref_valid)
         else:
-            cand_items = list(_COMP_ITEMS_OFF_BULK)
-        valid_items = []
-        for it_n in cand_items:
-            iid = _norm_id(it_n)
-            if iid not in dex.supported_items_by_id:
-                continue
-            real_name = dex.supported_items_by_id[iid]
-            if real_name in used_items:
-                continue
-            if iid in ("assaultvest", "choiceband", "choicespecs", "choicescarf") and has_status_mv:
-                continue
-            if iid == "choiceband" and off_cat != "Physical":
-                continue
-            if iid == "choicespecs" and off_cat != "Special":
-                continue
-            if iid == "lightclay" and not has_screens:
-                continue
-            valid_items.append(real_name)
-        if valid_items:
-            item_name = rng.choice(valid_items)
-        else:
-            fallback = [
-                n for n in dex.supported_items_by_id.values()
-                if n not in used_items and not n.endswith(("ite", "ite X", "ite Y", "ite Z"))
-            ]
-            item_name = rng.choice(fallback) if fallback else ""
+            if is_support:
+                cand_items = list(_COMP_ITEMS_SUPPORT)
+                if has_screens and "Light Clay" in cand_items:
+                    cand_items = ["Light Clay", "Light Clay"] + cand_items
+            elif spe >= 85 and bulk < 245:
+                cand_items = list(_COMP_ITEMS_OFF_FAST)
+            else:
+                cand_items = list(_COMP_ITEMS_OFF_BULK)
+            valid_items = _valid_items_from(cand_items)
+            if valid_items:
+                item_name = rng.choice(valid_items)
+            else:
+                fallback = [
+                    n for n in dex.supported_items_by_id.values()
+                    if n not in used_items and not n.endswith(("ite", "ite X", "ite Y", "ite Z"))
+                ]
+                item_name = rng.choice(fallback) if fallback else ""
     if item_name:
         used_items.add(item_name)
 
@@ -599,38 +677,128 @@ def _synthesize_vgc_mon(
     }
 
 
-def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
-    """Generate one competitive-grade, Pokédex-legal 6-Pokémon VGC Doubles team spanning all
-    legal Champions species and Mega Stones (Species Clause, Item Clause, 4 moves, 66-SP spreads)."""
+def generate_vgc_team_with_archetype(
+    rng: random.Random, *, archetype: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Generate one competitive-grade, Pokédex-legal 6-Pokémon VGC Doubles team and return
+    `(team, archetype)` (Species Clause, Item Clause, 4 moves, 66-SP spreads)."""
+    if archetype is not None and archetype not in VGC_ARCHETYPES:
+        raise ValueError(f"Unknown VGC archetype {archetype!r}; expected one of {', '.join(VGC_ARCHETYPES)}")
     dex = _vgc_dex()
     if dex is None:
-        return ppk_py.random_team(random_seed(rng), fast=True)
+        return ppk_py.random_team(random_seed(rng), fast=True), (archetype or "balanced")
 
     has_dozo = (
         "dondozo" in dex.by_id
         and any(t in dex.by_id for t in ("tatsugiri", "tatsugiridroopy", "tatsugiristretchy"))
     )
-    if has_dozo:
+    has_perish = bool(dex.trappers and dex.perish_users)
+    if archetype is not None:
+        arch = archetype
+    elif has_dozo and has_perish:
+        arch = rng.choices(
+            ("balanced", "tailwind", "weather", "trickroom", "dozo", "perishtrap"),
+            weights=(0.22, 0.20, 0.18, 0.16, 0.16, 0.08),
+            k=1,
+        )[0]
+    elif has_dozo:
         arch = rng.choices(
             ("balanced", "tailwind", "weather", "trickroom", "dozo"),
             weights=(0.24, 0.22, 0.20, 0.16, 0.18),
             k=1,
         )[0]
+    elif has_perish:
+        arch = rng.choices(
+            ("balanced", "tailwind", "weather", "trickroom", "perishtrap"),
+            weights=(0.27, 0.23, 0.22, 0.20, 0.08),
+            k=1,
+        )[0]
     else:
         arch = rng.choices(("balanced", "tailwind", "weather", "trickroom"), weights=(0.30, 0.25, 0.25, 0.20), k=1)[0]
+
     chosen: list[tuple[_VGCSpeciesEntry, dict[str, Any]]] = []  # (entry, set_kwargs)
     used_base: set[str] = set()
 
-    def _try_pick(pool: tuple[_VGCSpeciesEntry, ...], kw: dict[str, Any]) -> bool:
+    def _try_pick(
+        pool: Sequence[_VGCSpeciesEntry],
+        kw: dict[str, Any],
+        *,
+        weight_fn=None,
+    ) -> _VGCSpeciesEntry | None:
         cands = [e for e in pool if e.base_species not in used_base]
         if not cands:
-            return False
-        pick = rng.choices(cands, weights=[e.weight for e in cands], k=1)[0]
+            return None
+        ws = [float(weight_fn(e)) if weight_fn is not None else e.weight for e in cands]
+        pick = rng.choices(cands, weights=ws, k=1)[0]
         used_base.add(pick.base_species)
         chosen.append((pick, kw))
-        return True
+        return pick
 
-    if arch == "dozo":
+    if arch == "perishtrap":
+        # 1. Shadow Tag trapper (Mega Gengar in Champions Reg M-D) with Perish Song + Protect
+        trapper = _try_pick(
+            dex.trappers or dex.perish_users,
+            {
+                "allow_mega": True,
+                "force_mega": True,
+                "prefer_mega_ability": "shadowtag",
+                "force_moves": ("perishsong", "protect"),
+                "prefer_ability_set": frozenset({"shadowtag"}),
+                "protect_prob": 1.0,
+            },
+        )
+        # 2. Secondary Perish Song setter (e.g. Politoed, Primarina, Azumarill)
+        _try_pick(
+            dex.perish_users,
+            {
+                "allow_mega": False,
+                "force_moves": ("perishsong", "protect"),
+                "protect_prob": 0.95,
+                "prefer_items": ("Sitrus Berry", "Leftovers", "Safety Goggles", "Eject Button", "Rocky Helmet"),
+            },
+        )
+        # 3. Fake Out + pivot stall enabler (e.g. Incineroar with Fake Out + Parting Shot + Protect)
+        fo_cands = [e for e in dex.fakeout_pivots if e.base_species not in used_base]
+        if fo_cands:
+            fo_w = [
+                e.weight * (3.0 if (set(e.moves) & _PIVOT_MOVES) or ("intimidate" in e.ability_ids) else 1.0)
+                for e in fo_cands
+            ]
+            fo_pick = rng.choices(fo_cands, weights=fo_w, k=1)[0]
+            used_base.add(fo_pick.base_species)
+            pivots = [m for m in ("partingshot", "uturn", "voltswitch", "flipturn") if m in fo_pick.moves]
+            fo_forced = ("fakeout", pivots[0], "protect") if (pivots and rng.random() < 0.75) else ("fakeout", "protect")
+            chosen.append((fo_pick, {
+                "allow_mega": False,
+                "force_moves": fo_forced,
+                "protect_prob": 0.95,
+                "prefer_ability_set": frozenset({"intimidate", "prankster", "innerfocus"}),
+                "prefer_items": ("Safety Goggles", "Sitrus Berry", "Eject Button", "Rocky Helmet", "Covert Cloak"),
+            }))
+        # 4. Redirection stall support (Follow Me / Rage Powder, e.g. Indeedee-F, Sinistcha, Clefable)
+        red_cands = [e for e in dex.redirectors if e.base_species not in used_base]
+        if red_cands:
+            red_pick = rng.choices(red_cands, weights=[e.weight for e in red_cands], k=1)[0]
+            used_base.add(red_pick.base_species)
+            red_mv = "followme" if "followme" in red_pick.moves else "ragepowder"
+            chosen.append((red_pick, {
+                "allow_mega": False,
+                "force_moves": (red_mv, "protect"),
+                "protect_prob": 0.95,
+                "prefer_ability_set": frozenset({"psychicsurge", "hospitality", "friendguard", "unaware", "magicguard"}),
+                "prefer_items": ("Rocky Helmet", "Sitrus Berry", "Safety Goggles", "Mental Herb", "Focus Sash"),
+            }))
+        # 5. Extra bulky support/pivot with high Protect density
+        _try_pick(
+            dex.support_mons,
+            {
+                "allow_mega": False,
+                "protect_prob": 0.92,
+                "prefer_items": ("Sitrus Berry", "Safety Goggles", "Leftovers", "Eject Button", "Rocky Helmet", "Covert Cloak"),
+            },
+        )
+        _ = trapper
+    elif arch == "dozo" and has_dozo:
         dozo_e = dex.by_id["dondozo"]
         used_base.add(dozo_e.base_species)
         chosen.append((dozo_e, {
@@ -658,12 +826,75 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
         for _ in range(rng.choice((1, 2))):
             _try_pick(dex.weather_abusers.get(w_kind, ()), {"prefer_ability_set": _WEATHER_ABUSER_AB[w_kind]})
     elif arch == "trickroom":
-        _try_pick(dex.tr_setters, {"force_move": "trickroom", "trick_room": True})
-        if rng.random() < 0.45:
-            _try_pick(dex.tr_setters, {"force_move": "trickroom", "trick_room": True})
+        def _tr_setter_w(e: _VGCSpeciesEntry) -> float:
+            w = e.weight
+            if set(e.ability_ids) & _TR_SETTER_ABILITIES:
+                w *= 2.5
+            if e.has_redirect:
+                w *= 1.8
+            if e.base_stats["spe"] <= 70:
+                w *= 1.5
+            return w
+
+        def _tr_sweeper_w(e: _VGCSpeciesEntry) -> float:
+            eff_spe = min([e.base_stats["spe"]] + [ms[2]["spe"] for ms in e.mega_stones])
+            return e.weight * (2.0 if eff_spe <= 50 else 1.0)
+
+        tr_setter_items = ("Mental Herb", "Covert Cloak", "Sitrus Berry", "Safety Goggles", "Rocky Helmet")
+        # 1. Primary anti-disruption Trick Room setter
+        primary = _try_pick(
+            dex.tr_setters,
+            {
+                "force_moves": ("trickroom",),
+                "trick_room": True,
+                "prefer_ability_set": _TR_SETTER_ABILITIES,
+                "prefer_items": tr_setter_items,
+            },
+            weight_fn=_tr_setter_w,
+        )
+        if primary is not None and primary.has_redirect and rng.random() < 0.65:
+            red_mv = "followme" if "followme" in primary.moves else "ragepowder"
+            chosen[-1][1]["force_moves"] = ("trickroom", red_mv)
+        # 2. Guaranteed TR setup enabler: Redirector or Fake Out partner
+        want_redir = (primary is None or not primary.has_redirect) and bool(dex.redirectors) and rng.random() < 0.60
+        if want_redir:
+            r_cands = [e for e in dex.redirectors if e.base_species not in used_base]
+            if r_cands:
+                r_pick = rng.choices(r_cands, weights=[e.weight for e in r_cands], k=1)[0]
+                used_base.add(r_pick.base_species)
+                red_mv = "followme" if "followme" in r_pick.moves else "ragepowder"
+                r_forced = (red_mv, "trickroom") if (r_pick.has_trick_room and rng.random() < 0.5) else (red_mv,)
+                chosen.append((r_pick, {
+                    "force_moves": r_forced,
+                    "trick_room": True,
+                    "prefer_ability_set": _TR_SETTER_ABILITIES,
+                    "prefer_items": tr_setter_items,
+                }))
+        else:
+            _try_pick(
+                dex.fakeout_pivots or dex.support_mons,
+                {
+                    "force_moves": ("fakeout",),
+                    "trick_room": True,
+                    "prefer_ability_set": frozenset({"intimidate", "psychicsurge", "innerfocus"}),
+                    "prefer_items": ("Safety Goggles", "Sitrus Berry", "Covert Cloak", "Rocky Helmet", "Mental Herb"),
+                },
+            )
+        # 3. Secondary Trick Room setter (60% of Hard TR teams carry two setters)
+        if rng.random() < 0.60:
+            _try_pick(
+                dex.tr_setters,
+                {
+                    "force_moves": ("trickroom",),
+                    "trick_room": True,
+                    "prefer_ability_set": _TR_SETTER_ABILITIES,
+                    "prefer_items": tr_setter_items,
+                },
+                weight_fn=_tr_setter_w,
+            )
+        # 4. Two min-Speed Trick Room sweepers (Brave/Quiet 0-Spe-SP)
         for _ in range(2):
-            _try_pick(dex.tr_sweepers, {"trick_room": True})
-        _try_pick(dex.support_mons, {"trick_room": True})
+            _try_pick(dex.tr_sweepers, {"trick_room": True}, weight_fn=_tr_sweeper_w)
     elif arch == "tailwind":
         _try_pick(dex.tw_setters, {"force_move": "tailwind"})
         _try_pick(dex.mega_mons, {"allow_mega": True})
@@ -674,7 +905,8 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
 
     # Optional Beat Up + Justified (Whimsicott + Terrakion/Cobalion/Virizion) Reg M-D synergy
     if (
-        len(chosen) < 6
+        arch not in ("perishtrap", "trickroom")
+        and len(chosen) < 6
         and "whimsicott" in dex.by_id
         and "whimsicott" not in used_base
         and any(e.sp_id in ("terrakion", "cobalion", "virizion") for e, _ in chosen)
@@ -693,10 +925,14 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
         if pick.base_species in used_base:
             continue
         used_base.add(pick.base_species)
-        chosen.append((pick, {"trick_room": arch == "trickroom" and pick.base_stats["spe"] <= 65}))
+        if arch == "perishtrap":
+            chosen.append((pick, {"allow_mega": False, "protect_prob": 0.88}))
+        else:
+            chosen.append((pick, {"trick_room": arch == "trickroom" and pick.base_stats["spe"] <= 70}))
 
     # Cap Mega Stones to 1-2 per team so teams mirror real Champions Reg M rosters
-    mega_budget = rng.choices((1, 2), weights=(0.75, 0.25), k=1)[0]
+    # (Perish Trap reserves the sole Mega slot for Shadow Tag Mega Gengar).
+    mega_budget = 1 if arch == "perishtrap" else rng.choices((1, 2), weights=(0.75, 0.25), k=1)[0]
     megas_used = 0
     used_items: set[str] = set()
     team: list[dict[str, Any]] = []
@@ -705,15 +941,53 @@ def generate_vgc_team(rng: random.Random) -> list[dict[str, Any]]:
         mon = _synthesize_vgc_mon(
             entry, dex, rng, used_items,
             allow_mega=can_mega,
+            force_mega=bool(kw.get("force_mega", False)),
+            prefer_mega_ability=kw.get("prefer_mega_ability"),
             trick_room=bool(kw.get("trick_room", False)),
             force_move=kw.get("force_move"),
+            force_moves=tuple(kw.get("force_moves") or ()),
             prefer_ability_set=kw.get("prefer_ability_set"),
+            prefer_items=tuple(kw.get("prefer_items") or ()),
+            protect_prob=kw.get("protect_prob"),
         )
         if any(mon["item"] == ms[0] for ms in entry.mega_stones):
             megas_used += 1
         team.append(mon)
     rng.shuffle(team)
-    return team
+    return team, arch
+
+
+def generate_vgc_team(rng: random.Random, *, archetype: str | None = None) -> list[dict[str, Any]]:
+    """Generate one competitive-grade, Pokédex-legal 6-Pokémon VGC Doubles team spanning all
+    legal Champions species and Mega Stones (Species Clause, Item Clause, 4 moves, 66-SP spreads)."""
+    return generate_vgc_team_with_archetype(rng, archetype=archetype)[0]
+
+
+def classify_team_archetype(team: list[dict[str, Any]]) -> str | None:
+    """Heuristically classify a static/JSON team into a specialist archetype (`'perishtrap'`,
+    `'trickroom'`, or `None`) so masked specialist KL also covers real tournament teams."""
+    perish_cnt = 0
+    has_trapper = False
+    tr_cnt = 0
+    minus_spe_cnt = 0
+    for mon in team:
+        mvs = {_norm_id(m) for m in (mon.get("moves") or ())}
+        ab = _norm_id(mon.get("ability"))
+        item = _norm_id(mon.get("item"))
+        nat = _norm_id(mon.get("nature"))
+        if "perishsong" in mvs:
+            perish_cnt += 1
+        if ab == "shadowtag" or item == "gengarite":
+            has_trapper = True
+        if "trickroom" in mvs:
+            tr_cnt += 1
+        if nat in _TR_MINUS_SPEED_NATURES:
+            minus_spe_cnt += 1
+    if perish_cnt >= 1 and (has_trapper or perish_cnt >= 2):
+        return "perishtrap"
+    if tr_cnt >= 1 and (tr_cnt >= 2 or minus_spe_cnt >= 2):
+        return "trickroom"
+    return None
 
 
 def load_teams_json(path: Path) -> tuple[list[list[dict]], list[float]]:
@@ -846,40 +1120,53 @@ def sample_species_overrides(species_names: set[str], rng: random.Random, stat_s
     return overrides
 
 
-def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
-                    pool_size: int = 2048, meta_frac: float = 0.7,
-                    swap_prob: float = 0.08) -> tuple[ppk_py.TeamPool | None, set[str]]:
-    """Build a `TeamPool` (or `None` for pure engine `"random"`) and the set of species
-    names in it (for R05 `species_overrides`).
-
-    When `spec == "mix"`, combines `meta_frac` Reg M-C tournament teams (weighted by tournament
-    share) with `1 - meta_frac` fresh `random_team` sets without duplicate resampling.
-    When `spec == "vgc"`, generates competitive synthetic VGC teams across all legal Champions
-    species & Mega Stones (`generate_vgc_team`).
-    When `spec == "vgc_mix"`, combines `meta_frac` Reg M-C tournament teams with `1 - meta_frac`
-    fresh competitive synthetic VGC teams (keeping synthetic sets Pokédex-legal under mutation).
-    When `mutate_frac > 0`, that fraction of pool entries are Nessie-style set mutations.
-    """
+def build_team_list(
+    spec: str,
+    rng: random.Random,
+    *,
+    mutate_frac: float = 0.0,
+    pool_size: int = 2048,
+    meta_frac: float = 0.7,
+    swap_prob: float = 0.08,
+    materialize_random: bool = False,
+) -> tuple[list[list[dict]] | None, list[str | None], set[str]]:
+    """Build a list of teams, their aligned archetype tags (`None` or archetype name), and
+    the set of species names in them. Returns `(None, [], set())` only when `spec == 'random'`,
+    `mutate_frac <= 0`, and `materialize_random=False`."""
     unique_exact = False
     is_vgc_synth = False
+    vgc_arch = parse_vgc_archetype_spec(spec)
+    base_archs: list[str | None] | None = None
+
     if spec == "random":
-        if mutate_frac <= 0:
-            return None, set()
-        # Materialize a pool of random legal teams so we can mutate sets and collect species.
+        if mutate_frac <= 0 and not materialize_random:
+            return None, [], set()
         base = [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(pool_size)]
         weights = [1.0] * len(base)
+        base_archs = [None] * len(base)
         unique_exact = True
+    elif vgc_arch is not None:
+        base = [generate_vgc_team(rng, archetype=vgc_arch) for _ in range(pool_size)]
+        weights = [1.0] * len(base)
+        base_archs = [vgc_arch] * len(base)
+        unique_exact = True
+        is_vgc_synth = True
     elif spec == "vgc":
-        base = [generate_vgc_team(rng) for _ in range(pool_size)]
+        pairs = [generate_vgc_team_with_archetype(rng) for _ in range(pool_size)]
+        base = [t for t, _ in pairs]
+        base_archs = [a for _, a in pairs]
         weights = [1.0] * len(base)
         unique_exact = True
         is_vgc_synth = True
     elif spec == "meta":
         base, weights = load_teams_json(active_meta_pool_path())
+        base_archs = [classify_team_archetype(t) for t in base]
     elif spec == "meta_mc":
         base, weights = load_teams_json(META_POOL_PATH)
+        base_archs = [classify_team_archetype(t) for t in base]
     elif spec == "meta_md":
         base, weights = load_teams_json(REGMD_META_POOL_PATH)
+        base_archs = [classify_team_archetype(t) for t in base]
     elif spec == "mix":
         meta, meta_w = load_teams_json(active_meta_pool_path())
         n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
@@ -887,6 +1174,7 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
                          else rng.choices(meta, weights=meta_w, k=n_meta))
         rand_teams = [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(pool_size - len(meta_expanded))]
         base = meta_expanded + rand_teams
+        base_archs = [classify_team_archetype(t) for t in meta_expanded] + [None] * len(rand_teams)
         weights = [1.0] * len(base)
         unique_exact = True
     elif spec == "vgc_mix":
@@ -909,31 +1197,41 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
             meta, meta_w = load_teams_json(active_meta)
             meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
                              else rng.choices(meta, weights=meta_w, k=n_meta))
-        synth_teams = [generate_vgc_team(rng) for _ in range(pool_size - len(meta_expanded))]
-        base = meta_expanded + synth_teams
+        synth_pairs = [generate_vgc_team_with_archetype(rng) for _ in range(pool_size - len(meta_expanded))]
+        base = meta_expanded + [t for t, _ in synth_pairs]
+        base_archs = [classify_team_archetype(t) for t in meta_expanded] + [a for _, a in synth_pairs]
         weights = [1.0] * len(base)
         unique_exact = True
         is_vgc_synth = True
     else:
         base, weights = load_teams_json(Path(spec))
+        base_archs = [classify_team_archetype(t) for t in base]
 
+    assert base_archs is not None and len(base_archs) == len(base)
     items, abilities, moves, species = _pool_vocab(base)
     n_mut = int(round(pool_size * mutate_frac)) if mutate_frac > 0 else 0
     n_clean = max(0, pool_size - n_mut)
-    if unique_exact and len(base) == pool_size:
+    tagged_base = list(zip(base, base_archs))
+    if unique_exact and len(tagged_base) == pool_size:
         # Preserve 100% of freshly generated teams without lossy with-replacement draws.
-        order = list(base)
+        order = list(tagged_base)
         rng.shuffle(order)
-        teams = order[:n_clean]
+        clean_pairs = order[:n_clean]
         mut_sources = order[n_clean:]
     else:
         if n_clean == 0:
-            teams = []
-        elif n_clean >= len(base):
-            teams = expand_weighted(base, weights, n_clean, rng)
+            clean_pairs = []
+        elif n_clean >= len(tagged_base):
+            clean_pairs = list(tagged_base)
+            extra = n_clean - len(clean_pairs)
+            if extra > 0:
+                clean_pairs.extend(rng.choices(tagged_base, weights=weights, k=extra))
         else:
-            teams = rng.choices(base, weights=weights, k=n_clean)
-        mut_sources = rng.choices(base, weights=weights, k=n_mut) if n_mut > 0 else []
+            clean_pairs = rng.choices(tagged_base, weights=weights, k=n_clean)
+        mut_sources = rng.choices(tagged_base, weights=weights, k=n_mut) if n_mut > 0 else []
+
+    teams = [t for t, _ in clean_pairs]
+    team_archs = [a for _, a in clean_pairs]
     if mut_sources:
         # Enrich mutation vocab with random legal sets if the base pool is small.
         if len(items) < 20:
@@ -946,9 +1244,75 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
         # On competitive synthetic VGC pools, keep swaps off by default (EV perturbation + R05
         # species overrides provide huge Reg M-D novelty without injecting illegal moves/abilities).
         eff_swap = 0.0 if is_vgc_synth else swap_prob
-        for src in mut_sources:
+        for src, src_arch in mut_sources:
             teams.append(mutate_team(src, rng, items, abilities, moves, swap_prob=eff_swap))
+            team_archs.append(src_arch)
+    return teams, team_archs, species
+
+
+def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
+                    pool_size: int = 2048, meta_frac: float = 0.7,
+                    swap_prob: float = 0.08) -> tuple[ppk_py.TeamPool | None, set[str]]:
+    """Build a `TeamPool` (or `None` for pure engine `"random"`) and the set of species
+    names in it (for R05 `species_overrides`).
+
+    Supported specs: `"random"`, `"meta"`, `"meta_mc"`, `"meta_md"`, `"mix"`, `"vgc"`,
+    `"vgc:<archetype>"` (e.g. `"vgc:perishtrap"`, `"vgc:trickroom"`), `"vgc_mix"`, or a
+    JSON team pool path.
+    """
+    teams, _, species = build_team_list(
+        spec, rng, mutate_frac=mutate_frac, pool_size=pool_size,
+        meta_frac=meta_frac, swap_prob=swap_prob,
+    )
+    if teams is None:
+        return None, species
     return ppk_py.TeamPool(teams), species
+
+
+def build_archetype_team_pool(
+    base_spec: str,
+    archetypes: Sequence[str],
+    rng: random.Random,
+    *,
+    pool_size: int = 2048,
+    archetype_pool_size: int = 1024,
+    mutate_frac: float = 0.0,
+    meta_frac: float = 0.7,
+    swap_prob: float = 0.08,
+) -> tuple[ppk_py.TeamPool, dict[str | None, tuple[int, int]], list[str | None], set[str]]:
+    """Pack a base team pool plus one pure `vgc:<archetype>` slice per requested archetype
+    into a single shared `ppk_py.TeamPool`.
+
+    Returns `(team_pool, slices, team_archetypes, all_species)` where:
+    - `slices[None] = (0, n_base)` is the general pool drawn by normal players,
+    - `slices[arch] = (start, end)` is the pure archetype slice drawn by pinned specialists,
+    - `team_archetypes[idx]` records the archetype label of team `idx` across the whole pool
+      (including matching archetype teams naturally present inside `base_spec`).
+    """
+    base_teams, base_archs, all_species = build_team_list(
+        base_spec, rng, mutate_frac=mutate_frac, pool_size=pool_size,
+        meta_frac=meta_frac, swap_prob=swap_prob, materialize_random=True,
+    )
+    assert base_teams is not None and len(base_teams) > 0
+    all_teams = list(base_teams)
+    all_archs = list(base_archs)
+    slices: dict[str | None, tuple[int, int]] = {None: (0, len(all_teams))}
+    seen: set[str] = set()
+    for arch in archetypes:
+        if not arch or arch in seen:
+            continue
+        seen.add(arch)
+        a_teams, a_archs, a_species = build_team_list(
+            f"vgc:{arch}", rng, mutate_frac=mutate_frac, pool_size=archetype_pool_size,
+            meta_frac=meta_frac, swap_prob=swap_prob,
+        )
+        assert a_teams is not None and len(a_teams) > 0
+        start = len(all_teams)
+        all_teams.extend(a_teams)
+        all_archs.extend(a_archs)
+        slices[arch] = (start, len(all_teams))
+        all_species |= a_species
+    return ppk_py.TeamPool(all_teams), slices, all_archs, all_species
 
 
 def build_species_overrides_list(n: int, species: set[str], mutate_frac: float,

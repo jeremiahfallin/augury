@@ -50,7 +50,8 @@ from .features import check_engine
 from .league import League, Snapshot
 from .samples import SampleWriter
 from .structured import StructuredObs, check_structured_engine
-from .teams import build_species_overrides_list, build_team_pool
+from .teams import (VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list,
+                    build_team_pool)
 from .tournament import Participant, TournamentLedger, discover_run_checkpoints, load_participant
 
 
@@ -120,6 +121,12 @@ class Config:
     exploiter_archive_wr: float = 0.55  # archive & reset ME when win rate vs live M >= this
     exploiter_archive_games: int = 100  # minimum battles vs live M before archiving on win rate
     exploiter_max_updates: int = 100  # max exploiter updates per cycle before archiving & resetting
+    specialists: str = ""  # comma-separated specialist checkpoint paths/dirs (or 'arch=path')
+    specialist_league_share: float = 0.15  # share of M's league battles played against pinned specialists
+    specialist_kl_coef: float = 0.20  # initial forward KL weight KL(p_spec || p_M) on matching archetype teams (0 disables)
+    specialist_kl_end: float = 0.0  # final specialist KL weight after --specialist-kl-updates
+    specialist_kl_updates: int = 500  # linear decay horizon for specialist KL (0 = constant)
+    specialist_pool_size: int = 1024  # pure vgc:<archetype> teams per specialist archetype packed into TeamPool
     tourney_every: int = 0  # run incremental mirrored round-robin Elo tournament every N updates (0 disables)
     tourney_battles: int = 150  # mirrored battles per pair in periodic tournaments
 
@@ -136,6 +143,7 @@ class Rollout:
         self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
         self.struct: list[StructuredObs] = []
         self.cts_gt: list[tuple[np.ndarray, ...]] = []
+        self.team_arch: list[str | None] = []
         self.reward, self.done, self.next, self.bootstrap = [], [], [], []
         self.open: dict[tuple[int, int], int] = {}  # (battle, side) → its latest decision
         # For the auxiliary targets (auxiliary.targets): the opponent's encoded choices and pick
@@ -150,13 +158,15 @@ class Rollout:
         return len(self.obs)
 
     def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None,
-            struct: StructuredObs | None = None, cts_gt: tuple[np.ndarray, ...] | None = None) -> None:
+            struct: StructuredObs | None = None, cts_gt: tuple[np.ndarray, ...] | None = None,
+            team_arch: str | None = None) -> None:
         t = len(self.obs)
         self.obs.append(obs)
         if struct is not None:
             self.struct.append(struct)
         if cts_gt is not None:
             self.cts_gt.append(cts_gt)
+        self.team_arch.append(team_arch)
         self.comps.append(comps)
         self.action.append(action)
         self.logp.append(logp)
@@ -171,12 +181,21 @@ class Rollout:
             self.next[prev] = t
         self.open[(battle, side)] = t
 
+    def add_shaping(self, battle: int, side: int, delta: float) -> None:
+        """Attach an intermediate shaping reward `delta` to `(battle, side)`'s previous decision."""
+        if delta == 0.0:
+            return
+        prev = self.open.get((battle, side))
+        if prev is not None:
+            self.reward[prev] += float(delta)
+
     def finish(self, battle: int, side: int, reward: float, last_obs: np.ndarray | None = None,
                end_turn: int | None = None) -> None:
         t = self.open.pop((battle, side), None)
         if t is None:
             return
-        self.reward[t], self.done[t] = reward, True
+        self.reward[t] += reward
+        self.done[t] = True
         if last_obs is not None:
             self.last_obs[t] = last_obs
         if end_turn is not None:
@@ -205,6 +224,7 @@ def collect(
     *,
     update_league_stats: bool = True,
     on_finish=None,
+    shaping_tracker=None,
 ) -> tuple[Rollout, dict]:
     roll = Rollout()
     battles = turns = wins = losses = draws = limits = panics = 0
@@ -224,8 +244,13 @@ def collect(
                 battle, side = s_int >> 1, s_int & 1
                 s_row = rd.struct.row(i) if rd.struct is not None else None
                 c_row = rd.cts_gt.row(i) if rd.cts_gt is not None else None
+                t_arch = rd.team_arch[i] if rd.team_arch is not None else None
+                if shaping_tracker is not None and s_row is not None:
+                    delta = shaping_tracker.on_step(battle, side, s_row)
+                    if delta != 0.0:
+                        roll.add_shaping(battle, side, delta)
                 roll.add(battle, side, o, c, int(a), float(logp), float(value),
-                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row)
+                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch)
         for f in finished:
             battles += 1
             turns += f.turn if f.reason != "panic" else 0
@@ -234,6 +259,8 @@ def collect(
             for side in SIDES:
                 if f.players[side] is not learner:
                     continue
+                if shaping_tracker is not None:
+                    shaping_tracker.on_finish(f.battle, side)
                 reward = 0.0 if f.winner is None else (1.0 if f.winner == side else -1.0)
                 roll.finish(f.battle, side, reward, f.last_obs[side],
                             f.turn if f.reason == "end" else None)
@@ -282,6 +309,8 @@ def ppo_update(
     *,
     magnet_agent: torch.nn.Module | None = None,
     magnet_coef: float = 0.0,
+    specialist_teachers: dict[str, torch.nn.Module] | None = None,
+    specialist_kl_coef: float = 0.0,
 ) -> dict:
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
@@ -296,6 +325,16 @@ def ppo_update(
     old_logp = torch.tensor(roll.logp, device=dev)
     adv, ret = torch.from_numpy(adv_np).to(dev), torch.from_numpy(ret_np).to(dev)
     targets = roll.targets.to(dev) if roll.targets is not None else None
+
+    active_arch_masks: dict[str, torch.Tensor] = {}
+    spec_guided_rows = 0
+    if specialist_teachers and specialist_kl_coef > 0.0 and roll.team_arch:
+        for arch in specialist_teachers:
+            mask_np = np.fromiter((a == arch for a in roll.team_arch), dtype=np.bool_, count=len(roll))
+            cnt = int(mask_np.sum())
+            if cnt > 0:
+                active_arch_masks[arch] = torch.from_numpy(mask_np).to(dev)
+                spec_guided_rows += cnt
 
     stats: dict[str, list[float]] = {"policy_loss": [], "value_loss": [], "entropy": [], "approx_kl": [],
                                      "clip_frac": []}
@@ -340,6 +379,33 @@ def ppo_update(
                 magnet_kl = (p_cur * kl_diff).sum(dim=1).mean()
                 loss = loss + magnet_coef * magnet_kl
                 stats.setdefault("magnet_kl", []).append(magnet_kl.item())
+            if active_arch_masks and specialist_teachers is not None:
+                mb_len = max(len(mb), 1)
+                for arch, mask_all in active_arch_masks.items():
+                    sub_pos = torch.nonzero(mask_all[mb], as_tuple=False).squeeze(1)
+                    if sub_pos.numel() == 0:
+                        continue
+                    mb_sub = mb[sub_pos]
+                    w_sub = int(n_legal[mb_sub].max())
+                    obs_sub = obs_dev.index(mb_sub) if isinstance(obs_dev, StructuredObs) else obs_dev[mb_sub]
+                    teacher = specialist_teachers[arch]
+                    with torch.no_grad():
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                            t_logits, _, t_pair = teacher(obs_sub)
+                        t_scores = choice_logits(
+                            t_logits.float(), comps[mb_sub, :w_sub], n_legal[mb_sub], t_pair.float(), teacher.pair_emb,
+                        )
+                        t_logp = torch.log_softmax(t_scores, 1)
+                    cur_logp_sub = logp_all[sub_pos, :w_sub]
+                    legal_s = torch.isfinite(cur_logp_sub) & torch.isfinite(t_logp)
+                    p_teacher = torch.where(legal_s, t_logp.exp(), 0.0)
+                    kl_diff_s = torch.where(legal_s, t_logp - cur_logp_sub, 0.0)
+                    spec_kl = (p_teacher * kl_diff_s).sum(dim=1).mean()
+                    # Scale by (|sub| / |mb|) so per-decision KL weight equals `specialist_kl_coef`
+                    # independent of minibatch size or archetype prevalence.
+                    loss = loss + (specialist_kl_coef * (sub_pos.numel() / mb_len)) * spec_kl
+                    stats.setdefault("spec_kl", []).append(spec_kl.item())
+                    stats.setdefault(f"spec_kl_{arch}", []).append(spec_kl.item())
             if targets is not None:
                 aux = auxiliary.losses(aux_out, {k: v[mb] for k, v in targets.items()})
                 loss = loss + cfg.aux_coef * auxiliary.total(aux)
@@ -362,10 +428,60 @@ def ppo_update(
         if np.mean(kls) > cfg.target_kl:
             break
     out = {k: float(np.mean(v)) for k, v in stats.items()}
+    if specialist_teachers and specialist_kl_coef > 0.0:
+        out["spec_frac"] = spec_guided_rows / max(n, 1)
     var = float(np.var(ret_np))
     out["explained_var"] = 1 - float(np.var(ret_np - np.asarray(roll.value))) / var if var > 0 else 0.0
     out["epochs"] = epochs
     return out
+
+
+def load_specialists(
+    spec_arg: str,
+    device: str | torch.device,
+    league: League | None = None,
+    *,
+    needs_structured: bool | None = None,
+) -> tuple[list[Snapshot], dict[str, torch.nn.Module], list[str]]:
+    """Load frozen archetype specialist checkpoints from a comma-separated spec string.
+
+    Each entry may be `<ckpt.pt>`, `<run_dir>` (resolving `best.pt` else `latest.pt`), or
+    `<archetype>=<path>`. Adds each specialist to `league` with `role='specialist'` and returns
+    `(snapshots, teachers_by_archetype, sorted_archetypes)`.
+    """
+    snapshots: list[Snapshot] = []
+    teachers: dict[str, torch.nn.Module] = {}
+    archetypes: set[str] = set()
+    for raw in [s.strip() for s in spec_arg.split(",") if s.strip()]:
+        explicit_arch: str | None = None
+        path_str = raw
+        if "=" in raw:
+            lhs, rhs = raw.split("=", 1)
+            cand_arch = lhs.strip().lower()
+            if cand_arch in VGC_ARCHETYPES:
+                explicit_arch = cand_arch
+                path_str = rhs.strip()
+        p = Path(path_str)
+        if p.is_dir():
+            p = p / "best.pt" if (p / "best.pt").is_file() else p / "latest.pt"
+        if not p.is_file():
+            raise SystemExit(f"--specialists checkpoint not found: {p}")
+        model, info = load_agent(p, device)
+        model.eval().requires_grad_(False)
+        if needs_structured is not None and bool(getattr(model, "needs_structured", False)) != bool(needs_structured):
+            raise SystemExit(f"--specialists {p}: observation mode does not match learner")
+        arch = (explicit_arch or str(info.get("archetype") or "")).strip().lower()
+        if arch not in VGC_ARCHETYPES:
+            raise SystemExit(
+                f"--specialists {p}: missing/invalid archetype {arch!r}; pass '<archetype>={p}' "
+                f"or train with ppk-specialist (valid: {', '.join(VGC_ARCHETYPES)})"
+            )
+        name = f"spec_{arch}_{p.parent.name if p.name in ('best.pt', 'latest.pt') and p.parent.name else p.stem}"
+        if league is not None:
+            snapshots.append(league.add(model, name, role="specialist", archetype=arch))
+        teachers[arch] = model
+        archetypes.add(arch)
+    return snapshots, teachers, sorted(archetypes)
 
 
 def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None = None):
@@ -373,12 +489,20 @@ def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league:
     def pairing(k: int):
         if league is None or rng.random() >= cfg.league_frac:
             return learner, learner
-        if (
-            cfg.exploiter_frac > 0
-            and cfg.exploiter_league_share > 0
-            and league.members_by_role("exploiter")
-            and rng.random() < cfg.exploiter_league_share
-        ):
+        spec_p = (
+            cfg.specialist_league_share
+            if (cfg.specialist_league_share > 0 and league.members_by_role("specialist"))
+            else 0.0
+        )
+        exp_p = (
+            cfg.exploiter_league_share
+            if (cfg.exploiter_frac > 0 and cfg.exploiter_league_share > 0 and league.members_by_role("exploiter"))
+            else 0.0
+        )
+        u = rng.random()
+        if u < spec_p:
+            snap = league.sample(rng, role="specialist")
+        elif u < spec_p + exp_p:
             snap = league.sample(rng, role="exploiter")
         else:
             snap = league.sample(rng, role="main")
@@ -389,7 +513,9 @@ def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league:
 
 def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None = None,
                samples: SampleWriter | None = None, panic_log: Path | None = None,
-               team_pool=None, species_overrides=None) -> Arena:
+               team_pool=None, species_overrides=None,
+               team_slices: dict[str | None, tuple[int, int]] | None = None,
+               team_archetypes: list[str | None] | None = None) -> Arena:
     """Build the training `Arena` for `cfg.opponent` (external or built-in Rust policy)."""
     builtin = normalize_builtin_opponent(cfg.opponent)
     return Arena(
@@ -406,27 +532,43 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
         threads=cfg.threads,
         fast_rng=cfg.fast_rng,
         cts=cfg.cts,
+        team_slices=team_slices,
+        team_archetypes=team_archetypes,
     )
 
 
 def build_training_arena(
     cfg: Config, learner: PolicyPlayer, rng: random.Random, league: League | None,
     samples: SampleWriter, panic_log: Path, prev_field=None,
+    specialist_archetypes: list[str] | None = None,
 ) -> Arena:
     """Build (or rebuild) the training `Arena` with fresh team pool and R05 species overrides."""
     if league is not None:
         league.reset_in_play()
-    train_pool, pool_species = build_team_pool(
-        cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size,
-        meta_frac=cfg.meta_frac, swap_prob=cfg.mutate_swap_prob,
-    )
+    team_slices: dict[str | None, tuple[int, int]] | None = None
+    team_archs: list[str | None] | None = None
+    if specialist_archetypes:
+        train_pool, team_slices, team_archs, pool_species = build_archetype_team_pool(
+            cfg.teams, specialist_archetypes, rng,
+            pool_size=cfg.pool_size, archetype_pool_size=cfg.specialist_pool_size,
+            mutate_frac=cfg.mutate_frac, meta_frac=cfg.meta_frac, swap_prob=cfg.mutate_swap_prob,
+        )
+    else:
+        train_pool, pool_species = build_team_pool(
+            cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size,
+            meta_frac=cfg.meta_frac, swap_prob=cfg.mutate_swap_prob,
+        )
     overrides = build_species_overrides_list(
         cfg.envs, pool_species, cfg.mutate_frac, rng,
         stat_sigma=cfg.r05_stat_sigma, type_prob=cfg.r05_type_prob,
     )
-    arena = make_arena(cfg, learner, rng, league, samples=samples,
-                       panic_log=panic_log, team_pool=train_pool, species_overrides=overrides)
+    arena = make_arena(
+        cfg, learner, rng, league, samples=samples, panic_log=panic_log,
+        team_pool=train_pool, species_overrides=overrides,
+        team_slices=team_slices, team_archetypes=team_archs,
+    )
     arena._species_overrides = overrides  # reused by exploiter_arena when active
+    arena._team_slices = team_slices
     if prev_field is not None:
         arena.field = prev_field
     return arena
@@ -435,6 +577,7 @@ def build_training_arena(
 def make_exploiter_arena(
     cfg: Config, exploiter: ExploiterManager, league: League, live_main: PolicyPlayer,
     rng: random.Random, team_pool, species_overrides, panic_log: Path | None = None, prev_field=None,
+    base_slice: tuple[int, int] | None = None,
 ) -> Arena:
     """Build the Main Exploiter's `Arena` paired against `VictimCurriculum` opponents."""
     arena = Arena(
@@ -451,6 +594,7 @@ def make_exploiter_arena(
         threads=cfg.threads,
         fast_rng=cfg.fast_rng,
         cts=cfg.cts,
+        team_slices={None: base_slice} if base_slice is not None else None,
     )
     if prev_field is not None:
         arena.field = prev_field
@@ -548,6 +692,16 @@ def parse_args() -> Config:
         ap.error("--exploiter-frac > 0 requires --opponent league")
     if cfg.exploiter_init not in ("warm", "fresh"):
         ap.error("--exploiter-init must be 'warm' or 'fresh'")
+    if not (0.0 <= cfg.specialist_league_share <= 1.0):
+        ap.error("--specialist-league-share must be in [0, 1]")
+    if cfg.specialists and cfg.exploiter_frac > 0 and (cfg.specialist_league_share + cfg.exploiter_league_share) > 1.0:
+        ap.error("--specialist-league-share + --exploiter-league-share must be <= 1.0")
+    if cfg.specialist_kl_coef < 0.0 or cfg.specialist_kl_end < 0.0:
+        ap.error("--specialist-kl-coef and --specialist-kl-end must be >= 0")
+    if cfg.specialist_kl_updates < 0:
+        ap.error("--specialist-kl-updates must be >= 0")
+    if cfg.specialist_pool_size < 1:
+        ap.error("--specialist-pool-size must be >= 1")
     if cfg.tourney_every < 0:
         ap.error("--tourney-every must be >= 0")
     if not (0.0 <= cfg.mutate_frac <= 1.0):
@@ -683,8 +837,26 @@ def main() -> None:
                     n_seed_m += 1
             log(f"Seeded league from {cfg.seed_league}: {n_seed_m} main milestones, {n_seed_e} exploiters")
         league.add(agent, "update_0000", role="main")
+
+    specialist_snaps: list[Snapshot] = []
+    specialist_teachers: dict[str, torch.nn.Module] = {}
+    specialist_archetypes: list[str] = []
+    if cfg.specialists:
+        specialist_snaps, specialist_teachers, specialist_archetypes = load_specialists(
+            cfg.specialists, cfg.device, league, needs_structured=bool(getattr(agent, "needs_structured", False)),
+        )
+        log(
+            f"Loaded {len(specialist_teachers)} specialist archetype(s) {specialist_archetypes} "
+            f"(league_share={cfg.specialist_league_share:.0%}, "
+            f"kl={cfg.specialist_kl_coef}->{cfg.specialist_kl_end} over {cfg.specialist_kl_updates}u, "
+            f"pool={cfg.specialist_pool_size}/arch)"
+        )
+
     samples = SampleWriter(run=cfg.run)
-    arena = build_training_arena(cfg, learner, rng, league, samples, run_dir / "panics.jsonl")
+    arena = build_training_arena(
+        cfg, learner, rng, league, samples, run_dir / "panics.jsonl",
+        specialist_archetypes=specialist_archetypes,
+    )
     exploiter = None
     exploiter_arena = None
     exp_budget = 0.0
@@ -696,16 +868,20 @@ def main() -> None:
             archive_min_games=cfg.exploiter_archive_games,
             max_cycle_updates=cfg.exploiter_max_updates,
         )
+        base_slice = arena._team_slices[None] if getattr(arena, "_team_slices", None) else None
         exploiter_arena = make_exploiter_arena(
             cfg, exploiter, league, learner, rng,
-            arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl", prev_field=arena.field,
+            arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl",
+            prev_field=arena.field, base_slice=base_slice,
         )
         log(f"Exploiter League enabled: frac={cfg.exploiter_frac:.0%}, league_share={cfg.exploiter_league_share:.0%}, "
             f"init={cfg.exploiter_init}, archive_wr={cfg.exploiter_archive_wr:.0%}/{cfg.exploiter_archive_games}g, "
             f"max_cycle_u={cfg.exploiter_max_updates}")
 
     tourney_ledger = TournamentLedger(teams=eval_teams_name) if cfg.tourney_every > 0 else None
-    can_refresh = cfg.refresh_every > 0 and (cfg.mutate_frac > 0 or cfg.teams in ("mix", "vgc", "vgc_mix"))
+    can_refresh = cfg.refresh_every > 0 and (
+        cfg.mutate_frac > 0 or cfg.teams in ("mix", "vgc", "vgc_mix") or bool(specialist_archetypes)
+    )
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     magnet_agent: torch.nn.Module | None = None
     if cfg.magnet_coef > 0.0:
@@ -720,15 +896,30 @@ def main() -> None:
         frac = (update - 1) / max(cfg.updates - 1, 1)
         lr = cfg.lr + (cfg.lr_end - cfg.lr) * frac
         magnet_coef_t = max(0.0, cfg.magnet_coef + (cfg.magnet_coef_end - cfg.magnet_coef) * frac) if magnet_agent is not None else 0.0
+        if specialist_teachers and cfg.specialist_kl_coef > 0.0:
+            if cfg.specialist_kl_updates > 0:
+                s_frac = min(1.0, (update - 1) / cfg.specialist_kl_updates)
+                spec_kl_t = max(0.0, cfg.specialist_kl_coef + (cfg.specialist_kl_end - cfg.specialist_kl_coef) * s_frac)
+            else:
+                spec_kl_t = cfg.specialist_kl_coef
+        else:
+            spec_kl_t = 0.0
         for group in opt.param_groups:
             group["lr"] = lr
         t0 = time.perf_counter()
         roll, stats = collect(arena, learner, cfg)
         t1 = time.perf_counter()
-        stats |= ppo_update(agent, opt, roll, cfg, magnet_agent=magnet_agent, magnet_coef=magnet_coef_t)
+        stats |= ppo_update(
+            agent, opt, roll, cfg,
+            magnet_agent=magnet_agent, magnet_coef=magnet_coef_t,
+            specialist_teachers=specialist_teachers if spec_kl_t > 0.0 else None,
+            specialist_kl_coef=spec_kl_t,
+        )
         if magnet_agent is not None:
             update_ema(magnet_agent, agent, cfg.magnet_tau)
             stats["magnet_coef"] = magnet_coef_t
+        if specialist_teachers:
+            stats["spec_kl_coef"] = spec_kl_t
         t2 = time.perf_counter()
         total_decisions += len(roll)
         stats |= {"update": update, "lr": lr, "decisions": len(roll), "total_decisions": total_decisions,
@@ -770,6 +961,12 @@ def main() -> None:
         if league is not None:
             if update % cfg.league_every == 0:
                 league.add(agent, f"update_{update:04d}", role="main")
+            specs = league.members_by_role("specialist")
+            if specs:
+                stats["main_vs_specialists"] = float(np.mean([m.win_rate for m in specs]))
+                for m in specs:
+                    if m.archetype:
+                        stats[f"vs_spec_{m.archetype}"] = m.win_rate
             hardest = min(league.members, key=lambda m: m.win_rate)
             stats |= {"league_size": len(league.members), "league_hardest": hardest.name,
                       "league_hardest_win_rate": hardest.win_rate}
@@ -878,6 +1075,13 @@ def main() -> None:
         if league is not None:
             line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
                      f"{stats['league_hardest_win_rate']:.0%})")
+        if "main_vs_specialists" in stats or "spec_kl" in stats:
+            parts_s = []
+            if "main_vs_specialists" in stats:
+                parts_s.append(f"wr={stats['main_vs_specialists']:.0%}")
+            if "spec_kl" in stats:
+                parts_s.append(f"kl={stats['spec_kl']:.2f}@{stats.get('spec_frac', 0.0):.1%}")
+            line += f"  spec[{' '.join(parts_s)}]"
         if exploiter is not None:
             line += (f"  exp c{exploiter.cycle}[L={exploiter.curriculum.level:.2f} "
                      f"live={exploiter.curriculum.live_win_rate:.0%} arc={exploiter.archived}]")
@@ -902,12 +1106,15 @@ def main() -> None:
                 del exploiter_arena
                 exploiter_arena = None
             arena = build_training_arena(
-                cfg, learner, rng, league, samples, run_dir / "panics.jsonl", prev_field=field
+                cfg, learner, rng, league, samples, run_dir / "panics.jsonl", prev_field=field,
+                specialist_archetypes=specialist_archetypes,
             )
             if exploiter is not None and league is not None:
+                base_slice = arena._team_slices[None] if getattr(arena, "_team_slices", None) else None
                 exploiter_arena = make_exploiter_arena(
                     cfg, exploiter, league, learner, rng,
-                    arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl", prev_field=arena.field,
+                    arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl",
+                    prev_field=arena.field, base_slice=base_slice,
                 )
             log(f"Refreshed training team pool & mutations after update {update} ({time.perf_counter() - t_ref:.2f}s)")
     log(f"Done: {total_decisions:,} decisions in {time.perf_counter() - t_start:,.0f} s; checkpoints in {run_dir}")

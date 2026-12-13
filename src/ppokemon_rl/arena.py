@@ -63,13 +63,15 @@ class PolicyPlayer:
     def __init__(self, agent: torch.nn.Module, device: str | torch.device, greedy: bool = False,
                  amp: bool = False, loops: int | None = None,
                  bring_model: torch.nn.Module | None = None, bring_mode: str = "marginal",
-                 bring_temp: float = 0.25, bring_rng: random.Random | None = None):
+                 bring_temp: float = 0.25, bring_rng: random.Random | None = None,
+                 archetype: str | None = None):
         self.agent, self.device, self.greedy = agent, torch.device(device), greedy
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.bring_model = bring_model.eval() if bring_model is not None else None
         self.bring_mode = str(bring_mode)
         self.bring_temp = float(bring_temp)
         self.bring_rng = bring_rng
+        self.archetype = archetype
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
         if self.bring_model is not None and not self.needs_structured:
             raise ValueError("PolicyPlayer with bring_model requires a structured-obs Transformer agent.")
@@ -196,6 +198,7 @@ class RoundDecisions:
     extra: dict  # "logp", "value" (for PolicyPlayer)
     struct: StructuredObs | None = None  # R17 structured observations when player.needs_structured
     cts_gt: CTSTargets | None = None  # unmasked CTS ground-truth targets aligned with `struct`
+    team_arch: list[str | None] | None = None  # pre-step team archetype per decision when tracked
 
 
 @dataclass
@@ -301,6 +304,11 @@ class Arena:
         paired_matchups: bool = False,
         cts: bool = False,
         cts_players: set | None = None,
+        team_slices: dict[str | None, tuple[int, int]] | None = None,
+        team_archetypes: list[str | None] | None = None,
+        paired_asymmetric: bool = False,
+        builtin_archetype: str | None = None,
+        player_archetypes: dict | None = None,
     ):
         if builtin_opponent is not None and learner is None:
             raise ValueError("Arena with builtin_opponent requires learner=")
@@ -308,8 +316,23 @@ class Arena:
             raise ValueError("Arena without builtin_opponent requires pairing=")
         if paired_matchups and (total is None or total < 1):
             raise ValueError("Arena with paired_matchups=True requires total >= 1")
+        if team_slices is not None:
+            if team_pool is None:
+                raise ValueError("Arena with team_slices requires team_pool=")
+            if not paired_asymmetric and None not in team_slices:
+                raise ValueError("Arena with team_slices requires a default `None` slice")
+            for k, (lo, hi) in team_slices.items():
+                if lo < 0 or hi <= lo or hi > len(team_pool):
+                    raise ValueError(f"Invalid team_slices[{k!r}] = {(lo, hi)} for pool len {len(team_pool)}")
+        if paired_asymmetric and (not paired_matchups or team_slices is None or "a" not in team_slices or "b" not in team_slices):
+            raise ValueError("Arena with paired_asymmetric=True requires paired_matchups=True and team_slices with 'a' and 'b'")
 
         self._paired = bool(paired_matchups)
+        self._paired_asymmetric = bool(paired_asymmetric)
+        self._team_slices = dict(team_slices) if team_slices is not None else None
+        self._team_archetypes = list(team_archetypes) if team_archetypes is not None else None
+        self._builtin_archetype = builtin_archetype
+        self._player_archetypes = dict(player_archetypes) if player_archetypes is not None else None
         self._paired_pool: ppk_py.TeamPool | None = None
         self._matchups: list[tuple[int, int]] = []
         self._n_pairs = 0
@@ -338,6 +361,7 @@ class Arena:
         self.builtin_opponent = builtin_opponent
         self.learner = learner
         self.field = FieldNames()
+        self._slot_archetypes: list[tuple[str | None, str | None]] = [(None, None)] * n
 
         # Only record choices when SampleWriter is actually active and the battle is replayable
         # (sodium PRNG and no species_overrides).
@@ -349,14 +373,29 @@ class Arena:
         )
         self._fast_rng = fast_rng
         self._record = want_record
-        self._same_step = (total is None) and (not want_record)
+        # Per-side archetype team slices require Python-side reset_done_pool dispatch.
+        self._same_step = (total is None) and (not want_record) and (self._team_slices is None)
         autoreset = "same_step" if self._same_step else "off"
+
+        pre_assigned = False
+        self.slot_active = np.ones(n, dtype=bool)
+        self.started = 0
+        self.players: list[tuple[Player | str, Player | str] | None] = [None] * n
 
         if self._paired:
             assert total is not None
             has_odd = (total % 2 == 1)
             total_matchups = self._n_pairs + (1 if has_odd else 0)
-            if team_pool is not None:
+            if self._paired_asymmetric:
+                assert team_pool is not None and self._team_slices is not None
+                self._paired_pool = team_pool
+                lo_a, hi_a = self._team_slices["a"]
+                lo_b, hi_b = self._team_slices["b"]
+                self._matchups = [
+                    (rng.randrange(lo_a, hi_a), rng.randrange(lo_b, hi_b))
+                    for _ in range(total_matchups)
+                ]
+            elif team_pool is not None:
                 self._paired_pool = team_pool
                 pool_len = len(team_pool)
                 self._matchups = [
@@ -373,32 +412,40 @@ class Arena:
 
             init_items: list[tuple[int, int, int]] = []
             if builtin_opponent is not None:
-                # Each slot runs leg 0 (`bot` = p1 on T1, `learner` = p2 on T2) then resets to
-                # leg 1 (`learner` = p1 on T1, `bot` = p2 on T2) as `side_randomize` flips installs%2.
+                # Each slot runs leg 0 (`bot` = p1, `learner` = p2) then resets to
+                # leg 1 (`learner` = p1, `bot` = p2) as `side_randomize` flips installs%2.
                 self._pending_leg1 = [None] * n
                 for i in range(n):
                     m = self._next_pair
                     self._next_pair += 1
-                    i1, i2 = self._matchups[m]
-                    init_items.append((m, i1, i2))
-                    if m < self._n_pairs:
-                        self._pending_leg1[i] = (m, i1, i2)
+                    ia, ib = self._matchups[m]
+                    if self._paired_asymmetric:
+                        # Leg 0: bot=p1 gets ib, learner=p2 gets ia; Leg 1: learner=p1 gets ia, bot=p2 gets ib.
+                        init_items.append((m, ib, ia))
+                        if m < self._n_pairs:
+                            self._pending_leg1[i] = (m, ia, ib)
+                    else:
+                        init_items.append((m, ia, ib))
+                        if m < self._n_pairs:
+                            self._pending_leg1[i] = (m, ia, ib)
             else:
-                # Consecutive battles (2m, 2m+1) share (T1, T2) while alternating `pairing(k)`
-                # swaps (a, b) <-> (b, a) so both bots play both teams and both p1/p2 seats.
+                # Symmetric: battles (2m, 2m+1) share (T1, T2) while alternating (a, b) <-> (b, a).
+                # Asymmetric: battle 2m is (a on ia, b on ib), battle 2m+1 is (b on ib, a on ia).
                 for m in range(self._n_pairs):
-                    i1, i2 = self._matchups[m]
-                    self._scheduled.append((m, i1, i2))
-                    self._scheduled.append((m, i1, i2))
+                    ia, ib = self._matchups[m]
+                    self._scheduled.append((m, ia, ib))
+                    self._scheduled.append((m, ib, ia) if self._paired_asymmetric else (m, ia, ib))
                 if has_odd:
-                    i1, i2 = self._matchups[self._n_pairs]
-                    self._scheduled.append((self._n_pairs, i1, i2))
+                    ia, ib = self._matchups[self._n_pairs]
+                    self._scheduled.append((self._n_pairs, ia, ib))
                 self._sched_pos = n
                 init_items = self._scheduled[:n]
 
             init_seeds = [self._battle_seed() for _ in range(n)]
             init_t1 = [self._paired_pool.team(i1) for _, i1, _ in init_items]
             init_t2 = [self._paired_pool.team(i2) for _, _, i2 in init_items]
+            for i, (_, i1, i2) in enumerate(init_items):
+                self._slot_archetypes[i] = (self._team_arch(i1), self._team_arch(i2))
             self.venv = ppk_py.VecEnv(
                 n, init_seeds, init_t1, init_t2,
                 species_overrides=species_overrides,
@@ -413,6 +460,50 @@ class Arena:
                 observe_builtin=False,
             )
             self._slot_pair_id: list[int | None] = [item[0] for item in init_items]
+        elif self._team_slices is not None:
+            assert team_pool is not None
+            init_seeds = [self._battle_seed() for _ in range(n)]
+            init_t1 = []
+            init_t2 = []
+            if builtin_opponent is None:
+                pre_assigned = True
+                for i in range(n):
+                    if total is not None and self.started >= total:
+                        self.slot_active[i] = False
+                        i1, a1 = self._draw_for_arch(None)
+                        i2, a2 = self._draw_for_arch(None)
+                    else:
+                        self._assign_players(i)
+                        self.started += 1
+                        p0, p1 = self.players[i]
+                        i1, a1 = self._draw_for_player(p0)
+                        i2, a2 = self._draw_for_player(p1)
+                    self._slot_archetypes[i] = (a1, a2)
+                    init_t1.append(team_pool.team(i1))
+                    init_t2.append(team_pool.team(i2))
+            else:
+                # Builtin starts on side 0 (p1) when VecEnv initializes with side_randomize=True.
+                learner_arch = self._player_arch(learner)
+                for i in range(n):
+                    i1, a1 = self._draw_for_arch(self._builtin_archetype)
+                    i2, a2 = self._draw_for_arch(learner_arch)
+                    self._slot_archetypes[i] = (a1, a2)
+                    init_t1.append(team_pool.team(i1))
+                    init_t2.append(team_pool.team(i2))
+            self.venv = ppk_py.VecEnv(
+                n, init_seeds, init_t1, init_t2,
+                species_overrides=species_overrides,
+                threads=threads if (threads and threads > 0) else None,
+                record=want_record,
+                autoreset=autoreset,
+                reset_pool=team_pool,
+                reset_fast_rng=fast_rng,
+                spin_us=spin_us,
+                opponent=builtin_opponent if builtin_opponent is not None else "external",
+                side_randomize=builtin_opponent is not None,
+                observe_builtin=False,
+            )
+            self._slot_pair_id = [None] * n
         else:
             master = random_seed(rng)
             common = dict(
@@ -453,16 +544,14 @@ class Arena:
         self.actions = np.full(n if builtin_opponent is not None else 2 * n, -1, dtype=np.int32)
 
         self.slot_rounds = np.zeros(n, dtype=np.int32)
-        self.slot_active = np.ones(n, dtype=bool)
-        self.started = 0
-        self.players: list[tuple[Player | str, Player | str] | None] = [None] * n
         self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
-        for i in range(n):
-            if total is not None and self.started >= total:
-                self.slot_active[i] = False
-            else:
-                self._assign_players(i)
-                self.started += 1
+        if not pre_assigned:
+            for i in range(n):
+                if total is not None and self.started >= total:
+                    self.slot_active[i] = False
+                else:
+                    self._assign_players(i)
+                    self.started += 1
 
         self.venv.observe_into(self.obs)
         self.total_rows = self.venv.legal_actions_into(self.rows, self.offsets)
@@ -522,6 +611,33 @@ class Arena:
             return self._refresh_structured()
         return self._struct_obs
 
+    def _player_arch(self, player: Player | str | None) -> str | None:
+        if player is None:
+            return None
+        if isinstance(player, str):
+            return self._builtin_archetype
+        if self._player_archetypes is not None and player in self._player_archetypes:
+            return self._player_archetypes[player]
+        return getattr(player, "archetype", None)
+
+    def _team_arch(self, idx: int, fallback: str | None = None) -> str | None:
+        if self._team_archetypes is not None and 0 <= idx < len(self._team_archetypes):
+            return self._team_archetypes[idx]
+        return fallback
+
+    def _draw_for_arch(self, arch: str | None) -> tuple[int, str | None]:
+        assert self._team_slices is not None
+        lo, hi = self._team_slices.get(arch, self._team_slices[None])
+        idx = self.rng.randrange(lo, hi)
+        return idx, self._team_arch(idx, fallback=arch)
+
+    def _draw_for_player(self, player: Player | str | None) -> tuple[int, str | None]:
+        return self._draw_for_arch(self._player_arch(player))
+
+    def slot_archetype(self, battle: int, side: int) -> str | None:
+        """Archetype tag of the team currently piloted by `(battle, side)` (or `None`)."""
+        return self._slot_archetypes[battle][side]
+
     def _assign_players(self, i: int) -> None:
         if self.builtin_opponent is not None:
             label = self.builtin_opponent if isinstance(self.builtin_opponent, str) else "builtin"
@@ -578,7 +694,14 @@ class Arena:
                     idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
                 self.actions[live_slots // 2] = idx
                 comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in live_slots]
-                acted[self.learner] = RoundDecisions(live_slots, obs_snap, comps, idx, extra, s_snap, c_snap)
+                t_arch = (
+                    [self._slot_archetypes[int(s) >> 1][int(s) & 1] for s in live_slots]
+                    if (self._team_slices is not None or self._team_archetypes is not None)
+                    else None
+                )
+                acted[self.learner] = RoundDecisions(
+                    live_slots, obs_snap, comps, idx, extra, s_snap, c_snap, team_arch=t_arch,
+                )
             else:
                 # Group live slots by player (usually just 1 group in self-play, or learner + snapshots in league).
                 groups: dict[Player, list[int]] = {}
@@ -602,7 +725,14 @@ class Arena:
                             idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
                         self.actions[sl] = idx
                         comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in sl]
-                        acted[player] = RoundDecisions(sl, obs_snap[pos_arr], comps, idx, extra, s_slice, c_slice)
+                        t_arch = (
+                            [self._slot_archetypes[int(s) >> 1][int(s) & 1] for s in sl]
+                            if (self._team_slices is not None or self._team_archetypes is not None)
+                            else None
+                        )
+                        acted[player] = RoundDecisions(
+                            sl, obs_snap[pos_arr], comps, idx, extra, s_slice, c_slice, team_arch=t_arch,
+                        )
                     else:
                         pools.setdefault(pool, {})[player] = (pos_arr, sl)
 
@@ -684,7 +814,7 @@ class Arena:
                 self.started += 1
                 need_refresh = True
         else:
-            # Manual reset path (`total` bounded eval or recordable sampling run).
+            # Manual reset path (`total` bounded eval, recordable sampling, or per-side archetype slices).
             to_reset_done: list[tuple[int, tuple[int, int, int] | None]] = []
             for i_np in done_slots:
                 i = int(i_np)
@@ -694,38 +824,92 @@ class Arena:
                         self.slot_active[i] = False
                         self.players[i] = None
                         self._slot_pair_id[i] = None
+                        self._slot_archetypes[i] = (None, None)
                     else:
                         to_reset_done.append((i, nxt))
                 elif self.total is not None and self.started + len(to_reset_done) >= self.total:
                     self.slot_active[i] = False
                     self.players[i] = None
+                    self._slot_archetypes[i] = (None, None)
                 else:
                     to_reset_done.append((i, None))
             if to_reset_done:
-                if len(to_reset_done) == len(np.flatnonzero(self.ended != 0)):
-                    # All ended slots in VecEnv need resetting: use parallel Rust reset.
-                    if self._paired:
-                        assert self._paired_pool is not None
+                if self._paired:
+                    assert self._paired_pool is not None
+                    if len(to_reset_done) == len(np.flatnonzero(self.ended != 0)):
                         p1 = [nxt[1] for _, nxt in to_reset_done if nxt is not None]
                         p2 = [nxt[2] for _, nxt in to_reset_done if nxt is not None]
                         self.venv.reset_done_pool(
                             self._paired_pool, random_seed(self.rng), p1, p2, fast_rng=self._fast_rng,
                         )
                     else:
-                        self._reset_all_ended(len(to_reset_done))
-                else:
-                    for i, nxt in to_reset_done:
-                        if self._paired and nxt is not None:
+                        for i, nxt in to_reset_done:
+                            assert nxt is not None
                             self._reset_single_pool(i, nxt[1], nxt[2])
-                        else:
+                    if self.builtin_opponent is not None:
+                        self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
+                    for i, nxt in to_reset_done:
+                        assert nxt is not None
+                        self.ended[i] = 0
+                        self._slot_pair_id[i] = nxt[0]
+                        self._slot_archetypes[i] = (self._team_arch(nxt[1]), self._team_arch(nxt[2]))
+                        self._assign_players(i)
+                        self.started += 1
+                elif self._team_slices is not None:
+                    assert self.team_pool is not None
+                    p1_idx: list[int] = []
+                    p2_idx: list[int] = []
+                    if self.builtin_opponent is None:
+                        for i, _ in to_reset_done:
+                            self._assign_players(i)
+                            self.started += 1
+                            p0, p1 = self.players[i]
+                            i1, a1 = self._draw_for_player(p0)
+                            i2, a2 = self._draw_for_player(p1)
+                            p1_idx.append(i1)
+                            p2_idx.append(i2)
+                            self._slot_archetypes[i] = (a1, a2)
+                    else:
+                        learner_arch = self._player_arch(self.learner)
+                        for i, _ in to_reset_done:
+                            next_bot_side = 1 - int(self._bot_sides[i])
+                            if next_bot_side == 0:
+                                i1, a1 = self._draw_for_arch(self._builtin_archetype)
+                                i2, a2 = self._draw_for_arch(learner_arch)
+                            else:
+                                i1, a1 = self._draw_for_arch(learner_arch)
+                                i2, a2 = self._draw_for_arch(self._builtin_archetype)
+                            p1_idx.append(i1)
+                            p2_idx.append(i2)
+                            self._slot_archetypes[i] = (a1, a2)
+                    if len(to_reset_done) == len(np.flatnonzero(self.ended != 0)):
+                        self.venv.reset_done_pool(
+                            self.team_pool, random_seed(self.rng), p1_idx, p2_idx, fast_rng=self._fast_rng,
+                        )
+                    else:
+                        for (i, _), i1, i2 in zip(to_reset_done, p1_idx, p2_idx):
+                            self.venv.reset(i, self._battle_seed(), self.team_pool.team(i1), self.team_pool.team(i2))
+                    if self.builtin_opponent is not None:
+                        self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
+                    for i, _ in to_reset_done:
+                        self.ended[i] = 0
+                        self._slot_pair_id[i] = None
+                        if self.builtin_opponent is not None:
+                            self._assign_players(i)
+                            self.started += 1
+                else:
+                    if len(to_reset_done) == len(np.flatnonzero(self.ended != 0)):
+                        self._reset_all_ended(len(to_reset_done))
+                    else:
+                        for i, _ in to_reset_done:
                             self._reset_single(i)
-                if self.builtin_opponent is not None:
-                    self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
-                for i, nxt in to_reset_done:
-                    self.ended[i] = 0
-                    self._slot_pair_id[i] = nxt[0] if nxt is not None else None
-                    self._assign_players(i)
-                    self.started += 1
+                    if self.builtin_opponent is not None:
+                        self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
+                    for i, _ in to_reset_done:
+                        self.ended[i] = 0
+                        self._slot_pair_id[i] = None
+                        self._assign_players(i)
+                        self.started += 1
                 need_refresh = True
 
             for i_np in stalled:
@@ -736,17 +920,45 @@ class Arena:
                         self.slot_active[i] = False
                         self.players[i] = None
                         self._slot_pair_id[i] = None
+                        self._slot_archetypes[i] = (None, None)
                     else:
                         self._reset_single_pool(i, nxt[1], nxt[2])
                         if self.builtin_opponent is not None:
                             self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
                         self._slot_pair_id[i] = nxt[0]
+                        self._slot_archetypes[i] = (self._team_arch(nxt[1]), self._team_arch(nxt[2]))
                         self._assign_players(i)
                         self.started += 1
                         need_refresh = True
                 elif self.total is not None and self.started >= self.total:
                     self.slot_active[i] = False
                     self.players[i] = None
+                    self._slot_archetypes[i] = (None, None)
+                elif self._team_slices is not None:
+                    assert self.team_pool is not None
+                    if self.builtin_opponent is None:
+                        self._assign_players(i)
+                        self.started += 1
+                        p0, p1 = self.players[i]
+                        i1, a1 = self._draw_for_player(p0)
+                        i2, a2 = self._draw_for_player(p1)
+                        self._slot_archetypes[i] = (a1, a2)
+                        self.venv.reset(i, self._battle_seed(), self.team_pool.team(i1), self.team_pool.team(i2))
+                    else:
+                        next_bot_side = 1 - int(self._bot_sides[i])
+                        learner_arch = self._player_arch(self.learner)
+                        if next_bot_side == 0:
+                            i1, a1 = self._draw_for_arch(self._builtin_archetype)
+                            i2, a2 = self._draw_for_arch(learner_arch)
+                        else:
+                            i1, a1 = self._draw_for_arch(learner_arch)
+                            i2, a2 = self._draw_for_arch(self._builtin_archetype)
+                        self._slot_archetypes[i] = (a1, a2)
+                        self.venv.reset(i, self._battle_seed(), self.team_pool.team(i1), self.team_pool.team(i2))
+                        self._bot_sides = np.frombuffer(self.venv.builtin_sides(), dtype=np.uint8).copy()
+                        self._assign_players(i)
+                        self.started += 1
+                    need_refresh = True
                 else:
                     self._reset_single(i)
                     if self.builtin_opponent is not None:
@@ -789,10 +1001,19 @@ class Arena:
             if self._next_pair < len(self._matchups):
                 m = self._next_pair
                 self._next_pair += 1
-                i1, i2 = self._matchups[m]
+                ia, ib = self._matchups[m]
+                if self._paired_asymmetric:
+                    next_bot_side = 1 - int(self._bot_sides[i])
+                    if next_bot_side == 0:
+                        if m < self._n_pairs:
+                            self._pending_leg1[i] = (m, ia, ib)
+                        return (m, ib, ia)
+                    if m < self._n_pairs:
+                        self._pending_leg1[i] = (m, ib, ia)
+                    return (m, ia, ib)
                 if m < self._n_pairs:
-                    self._pending_leg1[i] = (m, i1, i2)
-                return (m, i1, i2)
+                    self._pending_leg1[i] = (m, ia, ib)
+                return (m, ia, ib)
             return None
         if self._sched_pos < len(self._scheduled):
             item = self._scheduled[self._sched_pos]

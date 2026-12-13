@@ -49,8 +49,16 @@ class Snapshot:
 
     needs_obs = True
 
-    def __init__(self, pool: "League", agent: torch.nn.Module, name: str, role: str = "main"):
+    def __init__(
+        self,
+        pool: "League",
+        agent: torch.nn.Module,
+        name: str,
+        role: str = "main",
+        archetype: str | None = None,
+    ):
         self.pool, self.agent, self.name, self.role = pool, agent, name, role
+        self.archetype = archetype
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
         self.wins = self.games = 0.0  # the learner's results against it, decayed (a draw is half a win)
         self.in_play = 0  # battles running against it
@@ -63,18 +71,21 @@ class Snapshot:
         return (self.wins + 0.5) / (self.games + 1)
 
     def __repr__(self) -> str:
-        return f"Snapshot({self.name}[{self.role}], learner wins {self.win_rate:.0%} of {self.games:.0f})"
+        tag = f"{self.role}:{self.archetype}" if self.archetype else self.role
+        return f"Snapshot({self.name}[{tag}], learner wins {self.win_rate:.0%} of {self.games:.0f})"
 
 
 class League:
-    """Up to `size` main snapshots and `exploiter_size` exploiter snapshots. Past a role's cap,
-    adding one drops the snapshot of that role the learner beats most, among those with no battle
-    running (never the newest of that role)."""
+    """Up to `size` main snapshots, `exploiter_size` exploiter snapshots, and `specialist_size`
+    archetype-pinned specialist snapshots. Past a role's cap, adding one drops the snapshot of
+    that role the learner beats most, among those with no battle running (never the newest of
+    that role)."""
 
     def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0,
-                 amp: bool = False, exploiter_size: int = 20):
+                 amp: bool = False, exploiter_size: int = 20, specialist_size: int = 16):
         self.device, self.size, self.power = torch.device(device), size, power
         self.exploiter_size = exploiter_size
+        self.specialist_size = specialist_size
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.needs_structured = False
         self.members: list[Snapshot] = []
@@ -84,12 +95,26 @@ class League:
     def members_by_role(self, role: str) -> list[Snapshot]:
         return [m for m in self.members if m.role == role]
 
-    def _cap_for(self, role: str) -> int:
-        return self.exploiter_size if role == "exploiter" else self.size
+    def specialist_archetypes(self) -> list[str]:
+        """Sorted unique archetype names among active `'specialist'` snapshots."""
+        return sorted({m.archetype for m in self.members if m.role == "specialist" and m.archetype})
 
-    def add(self, agent: torch.nn.Module, name: str, role: str = "main") -> Snapshot:
+    def _cap_for(self, role: str) -> int:
+        if role == "exploiter":
+            return self.exploiter_size
+        if role == "specialist":
+            return self.specialist_size
+        return self.size
+
+    def add(
+        self,
+        agent: torch.nn.Module,
+        name: str,
+        role: str = "main",
+        archetype: str | None = None,
+    ) -> Snapshot:
         model = copy.deepcopy(agent).cpu().eval().requires_grad_(False)
-        snap = Snapshot(self, model, name, role=role)
+        snap = Snapshot(self, model, name, role=role, archetype=archetype)
         if not self.members:
             self.needs_structured = snap.needs_structured
         elif snap.needs_structured != self.needs_structured:
@@ -157,7 +182,7 @@ class League:
         for m in self.members:
             m.in_play = 0
         trimmed = False
-        for role in ("main", "exploiter"):
+        for role in ("main", "exploiter", "specialist"):
             cap = self._cap_for(role)
             while len(same := self.members_by_role(role)) > cap:
                 self.members.remove(max(same[:-1], key=lambda m: m.win_rate))

@@ -22,13 +22,39 @@ from .agent import load_agent
 from .bring_value import load_bring_model
 from .cts_belief import load_belief_model
 from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent, summarize_match
-from .engine import engine_commit
+from .engine import engine_commit, random_seed
 from .features import check_engine
 from .samples import SampleWriter
 from .search import MatrixSearcher, SearchConfig, eval_search_match
 from .teams import build_species_overrides_list, build_team_pool
 
 ALL_BASELINES = ("random", "max_base_power", "simple_heuristics")
+
+
+def _pack_asymmetric_pools(
+    team_pool: ppk_py.TeamPool | None,
+    opp_team_pool: ppk_py.TeamPool | None,
+    battles: int,
+    rng: random.Random,
+) -> tuple[ppk_py.TeamPool, dict[str | None, tuple[int, int]]]:
+    n_rand = max(64, battles)
+    teams_a = (
+        [team_pool.team(i) for i in range(len(team_pool))]
+        if team_pool is not None
+        else [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(n_rand)]
+    )
+    teams_b = (
+        [opp_team_pool.team(i) for i in range(len(opp_team_pool))]
+        if opp_team_pool is not None
+        else [ppk_py.random_team(random_seed(rng), fast=True) for _ in range(n_rand)]
+    )
+    combined = ppk_py.TeamPool(teams_a + teams_b)
+    slices: dict[str | None, tuple[int, int]] = {
+        "a": (0, len(teams_a)),
+        "b": (len(teams_a), len(teams_a) + len(teams_b)),
+        None: (len(teams_a), len(teams_a) + len(teams_b)),
+    }
+    return combined, slices
 
 
 def play_match(
@@ -40,6 +66,7 @@ def play_match(
     max_decisions: int = 400,
     *,
     team_pool: ppk_py.TeamPool | None = None,
+    opp_team_pool: ppk_py.TeamPool | None = None,
     species_overrides: list[dict | None] | None = None,
     threads: int | None = None,
     fast_rng: bool = True,
@@ -52,7 +79,9 @@ def play_match(
     `simple_heuristics`) over `battles` battles; returns `a`'s results.
 
     When `paired=True` (default), each team matchup `(T1, T2)` is played twice with bots and
-    `p1`/`p2` seats swapped so unbalanced team matchups cancel out.
+    `p1`/`p2` seats swapped so unbalanced team matchups cancel out. When `opp_team_pool` is
+    provided, `a` always draws from `team_pool` and `b` always draws from `opp_team_pool`
+    (with `p1`/`p2` seats still swapped across paired legs).
     When `cts=True`, `a` plays under strict Closed Team Sheet masking (`opp_cts` defaults to
     `cts`; set `opp_cts=False` to benchmark CTS `a` against full-OTS `b`).
     """
@@ -66,13 +95,23 @@ def play_match(
         if isinstance(species_overrides, list) and len(species_overrides) > n
         else species_overrides
     )
+    asymmetric = opp_team_pool is not None
+    arena_pool = team_pool
+    arena_slices: dict[str | None, tuple[int, int]] | None = None
+    if asymmetric:
+        arena_pool, arena_slices = _pack_asymmetric_pools(team_pool, opp_team_pool, battles, rng)
+
     if builtin is not None:
         arena = Arena(
             n, None, rng, max_decisions, total=battles, samples=samples,
-            team_pool=team_pool, species_overrides=so,
+            team_pool=arena_pool, species_overrides=so,
             builtin_opponent=builtin, learner=a,
             threads=threads, fast_rng=fast_rng, paired_matchups=paired,
             cts=cts,
+            team_slices=arena_slices,
+            paired_asymmetric=bool(asymmetric and paired),
+            builtin_archetype="b" if asymmetric else None,
+            player_archetypes={a: "a"} if asymmetric else None,
         )
     else:
         assert not isinstance(b, str), f"unknown opponent {b!r}"
@@ -80,10 +119,13 @@ def play_match(
         cts_players = None if cts_all else (({a} if cts else set()) | ({b} if b_cts else set()))
         arena = Arena(
             n, lambda k: (a, b) if k % 2 == 0 else (b, a), rng, max_decisions,
-            total=battles, samples=samples, team_pool=team_pool,
+            total=battles, samples=samples, team_pool=arena_pool,
             species_overrides=so,
             threads=threads, fast_rng=fast_rng, paired_matchups=paired,
             cts=cts_all, cts_players=cts_players or None,
+            team_slices=arena_slices,
+            paired_asymmetric=bool(asymmetric and paired),
+            player_archetypes={a: "a", b: "b"} if asymmetric else None,
         )
     wins = losses = draws = panics = 0
     pair_scores: dict[int, list[float]] = {}
@@ -127,7 +169,8 @@ def main() -> None:
     ap.add_argument("--battles", type=int, default=1000)
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--threads", type=int, default=0, help="Rust VecEnv threads (0 = auto)")
-    ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
+    ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', 'vgc', 'vgc:<archetype>', 'vgc_mix', or a JSON team pool path")
+    ap.add_argument("--opp-teams", default="", help="optional separate team pool spec for the opponent side (asymmetric archetype eval)")
     ap.add_argument("--meta-frac", type=float, default=0.7, help="meta fraction when --teams mix")
     ap.add_argument("--mutate-frac", type=float, default=0.0, help="fraction of teams with Nessie set mutations (e.g. 1.0 for unseen set stress test)")
     ap.add_argument("--mutate-swap-prob", type=float, default=0.08, help="per-mon item/ability/move swap prob when --mutate-frac > 0")
@@ -193,6 +236,21 @@ def main() -> None:
         args.teams, rng, mutate_frac=args.mutate_frac, meta_frac=args.meta_frac,
         swap_prob=args.mutate_swap_prob,
     )
+    opp_team_pool = None
+    if args.opp_teams:
+        opp_team_pool, opp_species = build_team_pool(
+            args.opp_teams, random.Random(args.seed + 31337),
+            mutate_frac=args.mutate_frac, meta_frac=args.meta_frac,
+            swap_prob=args.mutate_swap_prob,
+        )
+        if opp_team_pool is None:
+            # Explicit `--opp-teams random` when `--teams` is non-random: materialize so asymmetric mode triggers.
+            opp_team_pool = ppk_py.TeamPool([
+                ppk_py.random_team(random_seed(random.Random(args.seed + 31337 + k)), fast=True)
+                for k in range(max(64, args.battles))
+            ])
+        pool_species |= opp_species
+    teams_label = f"{args.teams} vs {args.opp_teams}" if args.opp_teams else args.teams
     species_overrides = None
     if args.r05 and args.mutate_frac > 0 and pool_species:
         species_overrides = build_species_overrides_list(args.envs, pool_species, args.mutate_frac, rng)
@@ -280,11 +338,12 @@ def main() -> None:
         t0 = time.perf_counter()
         match_rng = random.Random(f"{args.seed}-{label}")
         r = play_match(player, opp, args.battles, match_rng, envs=args.envs,
-                       team_pool=team_pool, species_overrides=species_overrides,
+                       team_pool=team_pool, opp_team_pool=opp_team_pool,
+                       species_overrides=species_overrides,
                        threads=args.threads, paired=args.paired,
                        cts=use_cts, opp_cts=use_opp_cts)
         tag = "[CTS]" if use_cts else ""
-        print(_format_result(f"{args.checkpoint}{tag} vs {label} ({args.teams})", r, time.perf_counter() - t0))
+        print(_format_result(f"{args.checkpoint}{tag} vs {label} ({teams_label})", r, time.perf_counter() - t0))
 
 
 if __name__ == "__main__":

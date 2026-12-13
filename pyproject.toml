@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 ppk-example = "ppokemon_rl.example:main"
 ppk-train = "ppokemon_rl.ppo:main"
+ppk-specialist = "ppokemon_rl.specialist:main"
 ppk-eval = "ppokemon_rl.evaluate:main"
 ppk-tourney = "ppokemon_rl.tournament:main"
 ppk-value-ft = "ppokemon_rl.value_ft:main"
