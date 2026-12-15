@@ -64,6 +64,7 @@ class Snapshot:
         self.needs_structured = bool(getattr(agent, "needs_structured", False))
         self.wins = self.games = 0.0  # the learner's results against it, decayed (a draw is half a win)
         self.in_play = 0  # battles running against it
+        self.active = True  # whether stacked in GPU VRAM (`_groups`) vs archived in CPU RAM only
         self.group: tuple = ()  # architecture bucket key in `pool._groups`
         self.row = -1  # its row within its architecture bucket's stacked weights
 
@@ -78,24 +79,48 @@ class Snapshot:
 
 
 class League:
-    """Up to `size` main snapshots, `exploiter_size` exploiter snapshots, and `specialist_size`
-    archetype-pinned specialist snapshots. Past a role's cap, adding one drops the snapshot of
-    that role the learner beats most, among those with no battle running (never the newest of
-    that role)."""
+    """RAM-backed archive of past snapshots with an active GPU working set for `torch.vmap`.
 
-    def __init__(self, device: str | torch.device, size: int = 50, power: float = 2.0,
-                 amp: bool = False, exploiter_size: int = 20, specialist_size: int = 16):
+    Holds up to `size` main snapshots, `exploiter_size` exploiter snapshots, and `specialist_size`
+    archetype-pinned specialist snapshots in CPU RAM (FP32). When `gpu_size > 0` or
+    `exploiter_gpu_size > 0`, only a PFSP-sampled active working set (plus all specialists and the
+    newest frontier snapshots) is stacked onto GPU VRAM at a time, rotated cleanly by
+    `refresh_working_set(rng)` whenever battles reset. Under CUDA BF16 (`amp=True`), stacked GPU
+    weights are stored in `bfloat16` (halving League VRAM) while CPU RAM copies stay FP32.
+    """
+
+    def __init__(
+        self,
+        device: str | torch.device,
+        size: int = 50,
+        power: float = 2.0,
+        amp: bool = False,
+        exploiter_size: int = 20,
+        specialist_size: int = 16,
+        gpu_size: int = 0,
+        exploiter_gpu_size: int = 0,
+    ):
         self.device, self.size, self.power = torch.device(device), size, power
         self.exploiter_size = exploiter_size
         self.specialist_size = specialist_size
+        self.gpu_size = max(0, int(gpu_size))
+        self.exploiter_gpu_size = max(0, int(exploiter_gpu_size))
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.needs_structured = False
         self.members: list[Snapshot] = []
         self._groups: dict[tuple, _VmapGroup] = {}
         self._default_group: tuple | None = None
+        self._params = None
+        self._buffers = None
+        self._base = None
 
     def members_by_role(self, role: str) -> list[Snapshot]:
         return [m for m in self.members if m.role == role]
+
+    def active_members(self, role: str | None = None) -> list[Snapshot]:
+        if role is None:
+            return [m for m in self.members if m.active]
+        return [m for m in self.members if m.active and m.role == role]
 
     def specialist_archetypes(self) -> list[str]:
         """Sorted unique archetype names among active `'specialist'` snapshots."""
@@ -108,12 +133,64 @@ class League:
             return self.specialist_size
         return self.size
 
+    def _gpu_cap_for(self, role: str) -> int:
+        if role == "exploiter":
+            return self.exploiter_gpu_size
+        if role == "specialist":
+            return 0  # specialists are always pinned in GPU working set
+        return self.gpu_size
+
+    def _sample_without_replacement(
+        self,
+        rng: random.Random,
+        pool: list[Snapshot],
+        k: int,
+    ) -> list[Snapshot]:
+        if k <= 0 or not pool:
+            return []
+        if k >= len(pool):
+            return list(pool)
+        remaining = list(pool)
+        chosen: list[Snapshot] = []
+        for _ in range(k):
+            w = self.weights(remaining)
+            idx = rng.choices(range(len(remaining)), weights=w, k=1)[0]
+            chosen.append(remaining.pop(idx))
+        return chosen
+
+    def refresh_working_set(self, rng: random.Random, *, recent_main: int = 4, recent_exp: int = 2) -> None:
+        """Select which RAM-archived snapshots are stacked into GPU VRAM for the next horizon.
+
+        Call only when no battles are in play (e.g. right after `reset_in_play()`). Specialists are
+        always pinned active; for `main` and `exploiter`, the newest frontier snapshots are pinned
+        and remaining GPU slots are sampled without replacement by PFSP weight `(1 - p)^power`.
+        """
+        for role, n_recent in (("main", recent_main), ("exploiter", recent_exp), ("specialist", 0)):
+            same = self.members_by_role(role)
+            if not same:
+                continue
+            g_cap = self._gpu_cap_for(role)
+            if g_cap <= 0 or len(same) <= g_cap:
+                for m in same:
+                    m.active = True
+                continue
+            keep_recent = min(n_recent, g_cap)
+            pinned = same[-keep_recent:] if keep_recent > 0 else []
+            older = same[:-keep_recent] if keep_recent > 0 else same
+            picked = self._sample_without_replacement(rng, older, g_cap - len(pinned))
+            active_set = set(pinned) | set(picked)
+            for m in same:
+                m.active = m in active_set
+        self._restack()
+
     def add(
         self,
         agent: torch.nn.Module,
         name: str,
         role: str = "main",
         archetype: str | None = None,
+        *,
+        restack: bool = True,
     ) -> Snapshot:
         model = copy.deepcopy(agent).cpu().eval().requires_grad_(False)
         snap = Snapshot(self, model, name, role=role, archetype=archetype)
@@ -128,21 +205,45 @@ class League:
             if not idle:
                 break
             self.members.remove(max(idle, key=lambda m: m.win_rate))
-        self._restack()
+        g_cap = self._gpu_cap_for(role)
+        if g_cap > 0:
+            while len(same_act := self.active_members(role)) > g_cap:
+                idle_act = [m for m in same_act[:-1] if m.in_play == 0]
+                if not idle_act:
+                    break
+                max(idle_act, key=lambda m: m.win_rate).active = False
+        if restack:
+            self._restack()
         return snap
 
     def _restack(self) -> None:
+        # Release old stacked GPU tensors before allocating new ones to avoid 2x transient VRAM peaks.
+        self._groups = {}
+        self._default_group = None
+        self._params = self._buffers = self._base = None
+
         buckets: dict[tuple, list[Snapshot]] = {}
         for m in self.members:
+            if not m.active:
+                m.group = ()
+                m.row = -1
+                continue
             key = _arch_key(m.agent)
             m.group = key
             buckets.setdefault(key, []).append(m)
 
-        self._groups = {}
+        param_dtype = torch.bfloat16 if self.amp else None
         for key, snaps in buckets.items():
             models = [m.agent for m in snaps]
             params, _ = stack_module_state(models)
-            g_params = {k: v.to(self.device) for k, v in params.items()}
+            g_params = {
+                k: (
+                    v.to(device=self.device, dtype=param_dtype)
+                    if (param_dtype is not None and v.is_floating_point())
+                    else v.to(self.device)
+                )
+                for k, v in params.items()
+            }
             # Buffers are the encoder's index tables, identical within an architecture bucket.
             g_buffers = {k: v.to(self.device) for k, v in models[0].named_buffers()}
             g_base = copy.deepcopy(models[0]).to("meta")
@@ -161,11 +262,11 @@ class League:
         return w / w.sum()
 
     def sample(self, rng: random.Random, role: str | None = None) -> Snapshot:
-        """A snapshot for a new battle, by PFSP weight (optionally restricted to `role`, falling
-        back to all members if `role` has no snapshots yet)."""
-        pool = self.members_by_role(role) if role is not None else self.members
+        """An active GPU snapshot for a new battle, by PFSP weight (optionally restricted to `role`,
+        falling back to all active snapshots if `role` has no active snapshots yet)."""
+        pool = self.active_members(role) if role is not None else self.active_members()
         if not pool:
-            pool = self.members
+            pool = self.active_members()
         snap = rng.choices(pool, weights=self.weights(pool))[0]
         snap.in_play += 1
         return snap
@@ -180,7 +281,7 @@ class League:
 
     def reset_in_play(self) -> None:
         """Clear `in_play` counters before replacing an Arena (e.g. on periodic mutation refresh),
-        and trim any overflow snapshots per role back down to their caps."""
+        and trim any overflow snapshots per role back down to their RAM and GPU caps."""
         for m in self.members:
             m.in_play = 0
         trimmed = False
@@ -189,6 +290,11 @@ class League:
             while len(same := self.members_by_role(role)) > cap:
                 self.members.remove(max(same[:-1], key=lambda m: m.win_rate))
                 trimmed = True
+            g_cap = self._gpu_cap_for(role)
+            if g_cap > 0:
+                while len(same_act := self.active_members(role)) > g_cap:
+                    max(same_act[:-1], key=lambda m: m.win_rate).active = False
+                    trimmed = True
         if trimmed:
             self._restack()
 
@@ -258,7 +364,9 @@ class League:
             pair_embs = None
             snap_idx = None
             if pair.shape[-1] > 0 and "pair_emb.weight" in grp.params:
-                pair_embs = grp.params["pair_emb.weight"].index_select(0, torch.tensor(rows, device=self.device))
+                pair_embs = grp.params["pair_emb.weight"].index_select(
+                    0, torch.tensor(rows, device=self.device)
+                ).float()
                 snap_idx = torch.repeat_interleave(
                     torch.arange(len(snaps), device=self.device),
                     torch.tensor(counts, device=self.device),

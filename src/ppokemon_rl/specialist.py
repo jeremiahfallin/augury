@@ -289,7 +289,7 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
     }, indent=2))
 
     victim_league = League(cfg.device, size=32, amp=use_amp, exploiter_size=16)
-    base_snap = victim_league.add(base_agent, "base", role="main", archetype=None)
+    base_snap = victim_league.add(base_agent, "base", role="main", archetype=None, restack=False)
     if cfg.victim_dir:
         n_v = 0
         for label, ckpt_path, kind in discover_run_checkpoints(Path(cfg.victim_dir), max_milestones=8, max_exploiters=6):
@@ -298,9 +298,13 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
             v_agent, _ = load_agent(ckpt_path, "cpu")
             if bool(getattr(v_agent, "needs_structured", False)) != needs_struct:
                 continue
-            victim_league.add(v_agent, f"v_{label}", role="exploiter" if kind == "exploiter" else "main", archetype=None)
+            victim_league.add(
+                v_agent, f"v_{label}", role="exploiter" if kind == "exploiter" else "main",
+                archetype=None, restack=False,
+            )
             n_v += 1
         log(f"Loaded {n_v} extra victim snapshot(s) from {cfg.victim_dir} (base_share={cfg.victim_base_share:.0%})")
+    victim_league.refresh_working_set(rng)
 
     learner = PolicyPlayer(agent, cfg.device, amp=use_amp, archetype=cfg.archetype)
     base_eval_player = PolicyPlayer(base_agent, cfg.device, amp=use_amp)

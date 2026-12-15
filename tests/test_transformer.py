@@ -357,9 +357,19 @@ def test_transformer_cuda_bf16_and_vmap():
         dict(core_layers=2, postlude_layers=1, loops=3, inj_mode="norm_gate", loop_rank=8),
     ):
         agent = make_agent(_small_xformer_cfg(d_model=128, n_heads=4, **extra_kw)).to(device)
-        league = League(device, size=4, amp=True)
-        for i in range(4):
-            league.add(agent, f"snap_{i}")
+        league = League(device, size=6, amp=True, gpu_size=4)
+        for i in range(6):
+            league.add(agent, f"snap_{i}", restack=False)
+        league.refresh_working_set(random.Random(7))
+        assert len(league.members) == 6 and len(league.active_members()) == 4
+        # Stacked GPU params must be BF16 (halving VRAM) while CPU RAM archive stays FP32
+        grp = league._groups[league._default_group]
+        assert all(
+            v.dtype == torch.bfloat16 for v in grp.params.values() if v.is_floating_point()
+        )
+        assert all(
+            p.dtype == torch.float32 for p in league.members[0].agent.parameters() if p.is_floating_point()
+        )
 
         obs_s = StructuredObs.zeros((4, 8))
         obs_s.mon_ids[..., 0:6, 0] = np.arange(1, 7)
@@ -642,3 +652,80 @@ def test_heterogeneous_league_vmap_and_cts_distill():
     assert all(np.isfinite(v) for v in u_stats.values())
     assert u_stats["aux_loss"] > 0.0
     assert any(not torch.equal(a, b) for a, b in zip(before, student.parameters()))
+
+
+def test_league_ram_archive_and_gpu_working_set():
+    """Verify RAM-backed League archive (`gpu_size` < `size`): full archive lives in CPU RAM,
+    only active working set + pinned specialists are stacked into `_groups`, sampling & exploiter
+    curriculum strictly select active snapshots, and adding past `gpu_size` demotes to RAM rather
+    than deleting."""
+    from ppokemon_rl.exploiter import ExploiterManager
+
+    torch.manual_seed(55)
+    rng = random.Random(55)
+    base_a = make_agent(_small_xformer_cfg(core_layers=2, loops=2))
+    base_b = make_agent(_small_xformer_cfg(core_layers=3, postlude_layers=1, loops=2, inj_mode="norm_gate"))
+
+    league = League("cpu", size=20, exploiter_size=10, gpu_size=6, exploiter_gpu_size=3)
+    mains = []
+    for i in range(12):
+        m = league.add(base_a if i < 6 else base_b, f"main_{i:02d}", role="main", restack=False)
+        mains.append(m)
+    exps = []
+    for i in range(6):
+        e = league.add(base_a if i < 3 else base_b, f"exp_{i:02d}", role="exploiter", restack=False)
+        exps.append(e)
+    sp0 = league.add(base_b, "spec_pt", role="specialist", archetype="perishtrap", restack=False)
+    sp1 = league.add(base_b, "spec_tr", role="specialist", archetype="trickroom", restack=False)
+
+    # Mark an older main snapshot as very hard (0% learner WR) so PFSP strongly favors it
+    mains[0].wins, mains[0].games = 0.0, 50.0
+    for m in mains[1:8]:
+        m.wins, m.games = 49.0, 50.0
+
+    league.refresh_working_set(rng)
+    assert len(league.members) == 20
+    assert len(league.active_members("main")) == 6
+    assert len(league.active_members("exploiter")) == 3
+    assert len(league.active_members("specialist")) == 2
+    assert sp0.active and sp1.active
+    assert all(m.active for m in mains[-4:])  # newest 4 frontier mains pinned
+    assert all(e.active for e in exps[-2:])   # newest 2 frontier exploiters pinned
+    assert mains[0].active                    # hardest historical main pulled from RAM via PFSP
+
+    # Inactive snapshots are archived in RAM only (`row == -1`, `group == ()`)
+    inactive = [m for m in league.members if not m.active]
+    assert len(inactive) == 9
+    assert all(m.row == -1 and m.group == () for m in inactive)
+
+    # Sampling for every role & ExploiterManager curriculum ONLY pick active stacked snapshots
+    for _ in range(40):
+        for role in (None, "main", "exploiter", "specialist"):
+            s = league.sample(rng, role=role)
+            assert s.active and s.row >= 0 and s.group in league._groups
+    league.reset_in_play()
+
+    exp_mgr = ExploiterManager(base_b, "cpu", amp=False)
+    learner = PolicyPlayer(base_b, "cpu")
+    pair_fn = exp_mgr.make_pairing(league, learner, rng)
+    for k in range(30):
+        p1, p2 = pair_fn(k)
+        for p in (p1, p2):
+            if p is not exp_mgr.player and p is not learner:
+                assert p.active and p.row >= 0
+    league.reset_in_play()
+
+    # Adding a new main snapshot demotes easiest active main to RAM instead of dropping from archive
+    league.add(base_b, "main_12", role="main")
+    assert len(league.members_by_role("main")) == 13  # still in RAM archive (< size=20)
+    assert len(league.active_members("main")) == 6    # GPU working set stays capped at 6
+
+    # Exercise live Arena rollout against the RAM-backed heterogeneous working set
+    cfg = Config(
+        arch="transformer", opponent="league", league_frac=1.0,
+        teams="random", envs=4, rounds=4, threads=2, fast_rng=True,
+        device="cpu", amp=False, epochs=1, minibatch=32,
+    )
+    arena = make_arena(cfg, learner, rng, league)
+    roll, stats = collect(arena, learner, cfg)
+    assert len(roll) > 0 and stats["panics"] == 0

@@ -343,9 +343,10 @@ def main() -> None:
             if bool(getattr(sa, "needs_structured", False)) != bool(getattr(student, "needs_structured", False)):
                 continue
             role = "exploiter" if kind == "exploiter" else "main"
-            league.add(sa, f"t_{label}", role=role)
+            league.add(sa, f"t_{label}", role=role, restack=False)
             n_e += (role == "exploiter")
             n_m += (role != "exploiter")
+        league.refresh_working_set(rng)
         log(f"Loaded teacher league from {cfg.teacher_league}: {n_m} milestones, {n_e} exploiters")
 
     eval_pool, _ = build_team_pool(

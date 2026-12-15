@@ -73,10 +73,13 @@ class Config:
     eval_teams: str = ""  # primary eval team spec (default: "meta" when --teams mix, else --teams)
     league_frac: float = 0.5  # with --opponent league: the share of battles against a snapshot
     league_every: int = 10  # take a snapshot every this many updates
-    league_size: int = 50  # snapshots kept
+    league_size: int = 50  # main snapshots kept in CPU RAM archive (and GPU if league_gpu_size=0)
+    league_gpu_size: int = 0  # active main snapshots stacked in GPU VRAM (0 = all; >0 rotates via PFSP from RAM)
     anchor: str = ""  # optional fixed checkpoint path evaluated head-to-head as vs_anchor
     resume: str = ""  # optional checkpoint path to load weights (and optimizer state if present) from
-    seed_league: str = ""  # optional prior run dir whose milestones & exploiters pre-populate the League
+    seed_league: str = ""  # comma-separated prior run dirs whose milestones & exploiters pre-populate the League
+    seed_league_milestones: int = 16  # max main milestones loaded per --seed-league directory
+    seed_league_exploiters: int = 32  # max exploiters loaded per --seed-league directory
     aux: str = "all"  # auxiliary heads: "all", "cts", "all,cts", "", or comma-separated list of auxiliary.ALL_HEADS
     aux_coef: float = 0.1  # the auxiliary losses' weight
     cts: bool = False  # Closed Team Sheet (CTS) mode: mask opponent items/abilities/moves until revealed
@@ -120,7 +123,8 @@ class Config:
     eval_loops: int = 0  # 0 = use --loops; >0 overrides recurrent depth during eval (test-time scaling)
     exploiter_frac: float = 0.0  # share of training updates for Main Exploiter + Victim Curriculum (0 disables)
     exploiter_league_share: float = 0.30  # share of M's league battles played against archived exploiters
-    exploiter_size: int = 20  # max archived exploiter snapshots kept in League
+    exploiter_size: int = 20  # max archived exploiter snapshots kept in CPU RAM archive
+    exploiter_gpu_size: int = 0  # active exploiters stacked in GPU VRAM (0 = all; >0 rotates via PFSP from RAM)
     exploiter_init: str = "warm"  # "warm" (copy M each cycle) or "fresh" (random weights each cycle)
     exploiter_archive_wr: float = 0.55  # archive & reset ME when win rate vs live M >= this
     exploiter_archive_games: int = 100  # minimum battles vs live M before archiving on win rate
@@ -495,12 +499,12 @@ def make_pairing(cfg: Config, learner: PolicyPlayer, rng: random.Random, league:
             return learner, learner
         spec_p = (
             cfg.specialist_league_share
-            if (cfg.specialist_league_share > 0 and league.members_by_role("specialist"))
+            if (cfg.specialist_league_share > 0 and league.active_members("specialist"))
             else 0.0
         )
         exp_p = (
             cfg.exploiter_league_share
-            if (cfg.exploiter_frac > 0 and cfg.exploiter_league_share > 0 and league.members_by_role("exploiter"))
+            if (cfg.exploiter_frac > 0 and cfg.exploiter_league_share > 0 and league.active_members("exploiter"))
             else 0.0
         )
         u = rng.random()
@@ -549,6 +553,7 @@ def build_training_arena(
     """Build (or rebuild) the training `Arena` with fresh team pool and R05 species overrides."""
     if league is not None:
         league.reset_in_play()
+        league.refresh_working_set(rng)
     team_slices: dict[str | None, tuple[int, int]] | None = None
     team_archs: list[str | None] | None = None
     if specialist_archetypes:
@@ -732,8 +737,14 @@ def parse_args() -> Config:
         ap.error(f"--anchor not found: {cfg.anchor}")
     if cfg.resume and not Path(cfg.resume).is_file():
         ap.error(f"--resume not found: {cfg.resume}")
-    if cfg.seed_league and not Path(cfg.seed_league).is_dir():
-        ap.error(f"--seed-league directory not found: {cfg.seed_league}")
+    if cfg.league_gpu_size < 0:
+        ap.error("--league-gpu-size must be >= 0")
+    if cfg.exploiter_gpu_size < 0:
+        ap.error("--exploiter-gpu-size must be >= 0")
+    if cfg.seed_league:
+        for raw_dir in [s.strip() for s in cfg.seed_league.split(",") if s.strip()]:
+            if not Path(raw_dir).is_dir():
+                ap.error(f"--seed-league directory not found: {raw_dir}")
     try:
         auxiliary.parse_heads(cfg.aux)
     except ValueError as e:
@@ -846,25 +857,43 @@ def main() -> None:
     learner = PolicyPlayer(agent, cfg.device, amp=use_amp)
     league = None
     if cfg.opponent == "league":
-        league = League(cfg.device, cfg.league_size, amp=use_amp, exploiter_size=cfg.exploiter_size)
+        league = League(
+            cfg.device,
+            cfg.league_size,
+            amp=use_amp,
+            exploiter_size=cfg.exploiter_size,
+            gpu_size=cfg.league_gpu_size,
+            exploiter_gpu_size=cfg.exploiter_gpu_size,
+        )
         if cfg.seed_league:
             n_seed_m = n_seed_e = 0
-            for label, ckpt_path, kind in discover_run_checkpoints(
-                Path(cfg.seed_league), max_milestones=8, max_exploiters=cfg.exploiter_size,
-            ):
-                if label.endswith(":latest"):
-                    continue
-                seed_agent, _ = load_agent(ckpt_path, "cpu")
-                if bool(getattr(seed_agent, "needs_structured", False)) != bool(getattr(agent, "needs_structured", False)):
-                    continue
-                role = "exploiter" if kind == "exploiter" else "main"
-                league.add(seed_agent, f"seed_{label}", role=role)
-                if role == "exploiter":
-                    n_seed_e += 1
-                else:
-                    n_seed_m += 1
-            log(f"Seeded league from {cfg.seed_league}: {n_seed_m} main milestones, {n_seed_e} exploiters")
-        league.add(agent, "update_0000", role="main")
+            seed_dirs = [Path(s.strip()) for s in cfg.seed_league.split(",") if s.strip()]
+            for sdir in seed_dirs:
+                for label, ckpt_path, kind in discover_run_checkpoints(
+                    sdir,
+                    max_milestones=max(1, cfg.seed_league_milestones),
+                    max_exploiters=max(1, cfg.seed_league_exploiters),
+                ):
+                    if label.endswith(":latest"):
+                        continue
+                    seed_agent, _ = load_agent(ckpt_path, "cpu")
+                    if bool(getattr(seed_agent, "needs_structured", False)) != bool(getattr(agent, "needs_structured", False)):
+                        continue
+                    role = "exploiter" if kind == "exploiter" else "main"
+                    league.add(seed_agent, f"seed_{label}", role=role, restack=False)
+                    if role == "exploiter":
+                        n_seed_e += 1
+                    else:
+                        n_seed_m += 1
+            log(f"Seeded league from {len(seed_dirs)} dir(s) ({cfg.seed_league}): "
+                f"{n_seed_m} main milestones, {n_seed_e} exploiters")
+        league.add(agent, "update_0000", role="main", restack=False)
+        league.refresh_working_set(rng)
+        if cfg.league_gpu_size > 0 or cfg.exploiter_gpu_size > 0:
+            log(f"League RAM archive enabled: active GPU working set {len(league.active_members())}/{len(league.members)} "
+                f"(caps main={cfg.league_gpu_size or cfg.league_size}/{cfg.league_size}, "
+                f"exp={cfg.exploiter_gpu_size or cfg.exploiter_size}/{cfg.exploiter_size}, "
+                f"stack={'bf16' if use_amp else 'fp32'})")
 
     specialist_snaps: list[Snapshot] = []
     specialist_teachers: dict[str, torch.nn.Module] = {}
@@ -908,7 +937,10 @@ def main() -> None:
 
     tourney_ledger = TournamentLedger(teams=eval_teams_name) if cfg.tourney_every > 0 else None
     can_refresh = cfg.refresh_every > 0 and (
-        cfg.mutate_frac > 0 or cfg.teams in ("mix", "vgc", "vgc_mix") or bool(specialist_archetypes)
+        cfg.mutate_frac > 0
+        or cfg.teams in ("mix", "vgc", "vgc_mix")
+        or bool(specialist_archetypes)
+        or (league is not None and (cfg.league_gpu_size > 0 or cfg.exploiter_gpu_size > 0))
     )
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     magnet_agent: torch.nn.Module | None = None
@@ -996,8 +1028,12 @@ def main() -> None:
                     if m.archetype:
                         stats[f"vs_spec_{m.archetype}"] = m.win_rate
             hardest = min(league.members, key=lambda m: m.win_rate)
-            stats |= {"league_size": len(league.members), "league_hardest": hardest.name,
-                      "league_hardest_win_rate": hardest.win_rate}
+            stats |= {
+                "league_size": len(league.members),
+                "league_active": len(league.active_members()),
+                "league_hardest": hardest.name,
+                "league_hardest_win_rate": hardest.win_rate,
+            }
 
         is_eval = update % cfg.eval_every == 0 or update == cfg.updates
         is_save = update % cfg.save_every == 0 or update == cfg.updates
@@ -1101,7 +1137,10 @@ def main() -> None:
                      f"ab={stats.get('aux_foe_ability_acc', 0.0):.0%} "
                      f"mv={stats.get('aux_foe_moves_r4', 0.0):.0%}]")
         if league is not None:
-            line += (f"  league {len(league.members)} (hardest {stats['league_hardest']}: "
+            n_act = len(league.active_members())
+            n_tot = len(league.members)
+            sz_str = f"{n_act}/{n_tot}" if n_act < n_tot else f"{n_tot}"
+            line += (f"  league {sz_str} (hardest {stats['league_hardest']}: "
                      f"{stats['league_hardest_win_rate']:.0%})")
         if "main_vs_specialists" in stats or "spec_kl" in stats:
             parts_s = []
