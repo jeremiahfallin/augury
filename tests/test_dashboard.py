@@ -165,3 +165,102 @@ def test_dashboard_serves_tournament_json(tmp_path):
     assert detail["tournament"]["standings"][0]["name"] == "update_0010"
     assert store.get_tournament("xformer-exp")["teams"] == "meta"
     assert store.get_tournament("../escape") is None
+
+
+def test_health_assessment_detects_healthy_warn_bad_and_warmup(tmp_path):
+    # 1. Healthy climbing PPO run
+    healthy_rows = [
+        {"update": u, "decisions": 10000, "total_decisions": u * 10000, "battles": 300,
+         "collect_s": 1.0, "train_s": 0.5, "elapsed_s": float(u * 2),
+         "explained_var": 0.52, "entropy": 1.25, "approx_kl": 0.005, "clip_frac": 0.05,
+         "panics": 0, **({"vs_heuristic": 0.45 + 0.03 * (u // 5)} if u % 5 == 0 else {})}
+        for u in range(1, 21)
+    ]
+    _write_run(tmp_path, "ppo-healthy", updates=100, rows=healthy_rows)
+
+    # 2. Unhealthy PPO run: entropy collapse, value collapse, regression from peak, panics
+    bad_rows = [
+        {"update": u, "decisions": 10000, "total_decisions": u * 10000, "battles": 300,
+         "collect_s": 1.0, "train_s": 0.5, "elapsed_s": float(u * 2),
+         "explained_var": 0.02, "entropy": 0.12, "approx_kl": 0.08, "clip_frac": 0.38,
+         "panics": 2 if u <= 4 else 0,
+         **({"vs_heuristic": {5: 0.72, 10: 0.68, 15: 0.58, 20: 0.52}[u]} if u in (5, 10, 15, 20) else {})}
+        for u in range(1, 21)
+    ]
+    _write_run(tmp_path, "ppo-broken", updates=100, rows=bad_rows)
+
+    # 3. Warmup run (few updates, no evals yet)
+    _write_run(
+        tmp_path, "ppo-warmup", updates=100,
+        rows=[{"update": 1, "decisions": 1000, "total_decisions": 1000, "battles": 40,
+               "collect_s": 1.0, "elapsed_s": 1.0, "explained_var": 0.15, "entropy": 1.8,
+               "approx_kl": 0.004, "clip_frac": 0.03}],
+    )
+
+    store = RunStore(tmp_path)
+    by_name = {r["name"]: r for r in store.list_all()["runs"]}
+
+    h_good = by_name["ppo-healthy"]["health"]
+    assert h_good["level"] == "good"
+    assert h_good["primary_metric"] == "vs_heuristic"
+    assert h_good["best"]["vs_heuristic"]["val"] == pytest.approx(0.57)
+    assert h_good["trends"]["vs_heuristic"] > 0
+
+    h_bad = by_name["ppo-broken"]["health"]
+    assert h_bad["level"] == "bad"
+    bad_ids = {c["id"] for c in h_bad["checks"] if c["status"] == "bad"}
+    assert {"strength", "critic", "entropy", "stability", "integrity"}.issubset(bad_ids)
+
+    h_warm = by_name["ppo-warmup"]["health"]
+    assert h_warm["level"] == "warmup"
+
+
+def test_dashboard_supports_distill_and_specialist_runs(tmp_path):
+    # Distill run uses `chunk` / `chunks` and `vs_teacher`, `top1_agree`, `kl`
+    d_dir = tmp_path / "distill-cts"
+    d_dir.mkdir(parents=True)
+    (d_dir / "config.json").write_text(json.dumps({
+        "config": {"run": "distill-cts", "chunks": 10, "teams": "vgc_mix"},
+        "engine_commit": "abcdef1234567",
+    }))
+    d_rows = [
+        {"chunk": ch, "decisions": 50000, "total_decisions": ch * 50000,
+         "collect_s": 2.0, "train_s": 1.0, "elapsed_s": float(ch * 3),
+         "kl": 0.5 - 0.03 * ch, "val_mse": 0.1, "top1_agree": 0.55 + 0.02 * ch,
+         **({"vs_teacher": 0.42 + 0.02 * ch, "vs_heur": 0.65 + 0.01 * ch} if ch % 2 == 0 else {})}
+        for ch in range(1, 11)
+    ]
+    (d_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in d_rows) + "\n")
+
+    # Specialist run uses `archetype` and `vs_base`
+    s_dir = tmp_path / "spec-perish"
+    s_dir.mkdir(parents=True)
+    (s_dir / "config.json").write_text(json.dumps({
+        "config": {"run": "spec-perish", "updates": 20, "archetype": "perish"},
+        "engine_commit": "abcdef1234567",
+    }))
+    s_rows = [
+        {"update": u, "decisions": 8000, "total_decisions": u * 8000, "battles": 200,
+         "collect_s": 1.0, "train_s": 0.4, "elapsed_s": float(u * 2),
+         "explained_var": 0.48, "entropy": 1.1, "approx_kl": 0.006, "clip_frac": 0.05,
+         "shaping_scale": max(0.0, 1.0 - u / 10.0), "perish_kos": 12,
+         **({"vs_base": 0.50 + 0.03 * (u // 5), "vs_base_ci95": 0.04} if u % 5 == 0 else {})}
+        for u in range(1, 16)
+    ]
+    (s_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in s_rows) + "\n")
+
+    store = RunStore(tmp_path)
+    by_name = {r["name"]: r for r in store.list_all()["runs"]}
+
+    dist = by_name["distill-cts"]
+    assert dist["kind"] == "distill"
+    assert dist["status"] == "done"
+    assert dist["update"] == 10 and dist["target_updates"] == 10
+    assert dist["health"]["level"] == "good"
+    assert dist["health"]["primary_metric"] == "vs_teacher"
+
+    spec = by_name["spec-perish"]
+    assert spec["kind"] == "specialist"
+    assert spec["health"]["level"] == "good"
+    assert spec["health"]["primary_metric"] == "vs_base"
+    assert spec["latest"]["vs_base"] == pytest.approx(0.59)

@@ -9,9 +9,11 @@
     --bg: #0d1117;
     --surface: #161b22;
     --surface-2: #1c222b;
+    --surface-hover: #212833;
     --border: #30363d;
     --border-soft: #21262d;
     --text: #e6edf3;
+    --text-soft: #c9d1d9;
     --muted: #8b949e;
     --accent: #58a6ff;
     --green: #3fb950;
@@ -21,24 +23,28 @@
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; height: 100%; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; height: 100%;
+    font-variant-numeric: tabular-nums;
+  }
   body { display: flex; flex-direction: column; overflow: hidden; }
 
   /* Header */
   header {
     display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 9px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
     flex-shrink: 0; flex-wrap: wrap;
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; letter-spacing: -0.01em; }
   .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
   .gpu-bar {
     display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 11.5px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px;
     color: var(--muted);
   }
   .gpu-bar strong { color: var(--text); font-weight: 600; }
-  .vram-track { width: 80px; height: 7px; background: var(--surface-2); border-radius: 4px; overflow: hidden; border: 1px solid var(--border-soft); }
+  .vram-track { width: 76px; height: 7px; background: var(--surface-2); border-radius: 4px; overflow: hidden; border: 1px solid var(--border-soft); }
   .vram-fill { height: 100%; background: var(--green); transition: width 0.3s; }
   .vram-fill.warn { background: var(--amber); }
   .vram-fill.crit { background: var(--red); }
@@ -47,9 +53,10 @@
     background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 5px 10px; font-size: 12px; font-family: inherit;
   }
-  button { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
-  button:hover { border-color: var(--accent); background: #222933; }
+  button { cursor: pointer; transition: border-color 0.15s, background 0.15s, color 0.15s; }
+  button:hover { border-color: var(--accent); background: var(--surface-hover); }
   button.active { border-color: var(--accent); color: var(--accent); background: rgba(88,166,255,0.12); }
+  button:disabled { opacity: 0.4; cursor: default; pointer-events: none; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11.5px;
     padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg);
@@ -58,88 +65,192 @@
   .dot-paused { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
+  /* Health dots & badges */
+  .hdot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+  .hdot.good { background: var(--green); box-shadow: 0 0 6px rgba(63,185,80,0.45); }
+  .hdot.warn { background: var(--amber); box-shadow: 0 0 6px rgba(210,153,34,0.45); }
+  .hdot.bad { background: var(--red); box-shadow: 0 0 6px rgba(248,81,73,0.5); }
+  .hdot.warmup, .hdot.info { background: var(--accent); }
+
+  .verdict-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: 0.05em;
+    text-transform: uppercase; padding: 3px 9px; border-radius: 999px; flex-shrink: 0;
+  }
+  .verdict-pill.good { background: rgba(63,185,80,0.16); color: var(--green); border: 1px solid rgba(63,185,80,0.45); }
+  .verdict-pill.warn { background: rgba(210,153,34,0.16); color: var(--amber); border: 1px solid rgba(210,153,34,0.45); }
+  .verdict-pill.bad { background: rgba(248,81,73,0.16); color: var(--red); border: 1px solid rgba(248,81,73,0.45); }
+  .verdict-pill.warmup { background: rgba(88,166,255,0.14); color: var(--accent); border: 1px solid rgba(88,166,255,0.4); }
+
   /* Layout */
   .layout { display: flex; flex: 1; min-height: 0; }
   aside {
-    width: 300px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border);
+    width: 296px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border);
     display: flex; flex-direction: column; min-height: 0;
   }
-  .sidebar-top { padding: 10px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 8px; }
+  .sidebar-top { padding: 10px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 7px; }
   .sidebar-top input { width: 100%; }
-  .sidebar-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-  .sidebar-actions button { padding: 3px 8px; font-size: 11px; flex: 1; }
+  .sidebar-actions { display: flex; gap: 5px; }
+  .sidebar-actions button { padding: 3px 7px; font-size: 11px; flex: 1; }
+  .sidebar-hint { font-size: 11px; color: var(--muted); padding: 0 2px; }
   .run-list { overflow-y: auto; flex: 1; padding: 6px; display: flex; flex-direction: column; gap: 5px; }
 
   .run-card {
     border: 1px solid var(--border-soft); border-radius: 7px; padding: 8px 9px;
     background: var(--bg); cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    position: relative;
   }
   .run-card:hover { border-color: var(--border); background: #11161d; }
-  .run-card.selected { border-color: var(--accent); background: rgba(88,166,255,0.06); }
-  .run-head { display: flex; align-items: center; gap: 7px; }
-  .swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  .run-card.selected { border-color: rgba(88,166,255,0.6); background: rgba(88,166,255,0.06); }
+  .run-card.focused { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  .run-head { display: flex; align-items: center; gap: 6px; }
+  .swatch { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
   .run-name { font-weight: 600; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
   .badge {
-    font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 999px;
+    font-size: 9.5px; font-family: var(--mono); padding: 1px 6px; border-radius: 999px;
     text-transform: uppercase; letter-spacing: 0.03em; flex-shrink: 0;
   }
   .badge.running { background: rgba(63,185,80,0.18); color: var(--green); border: 1px solid rgba(63,185,80,0.45); }
-  .badge.done { background: rgba(88,166,255,0.15); color: var(--accent); border: 1px solid rgba(88,166,255,0.35); }
+  .badge.done { background: rgba(88,166,255,0.14); color: var(--accent); border: 1px solid rgba(88,166,255,0.35); }
   .badge.stopped { background: rgba(139,148,158,0.12); color: var(--muted); border: 1px solid var(--border); }
+  .focus-btn {
+    padding: 0 5px; font-size: 10px; line-height: 16px; border-radius: 4px;
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+  }
+  .focus-btn:hover { border-color: var(--accent); color: var(--accent); background: rgba(88,166,255,0.12); }
+  .focus-btn.is-focus { color: var(--accent); border-color: rgba(88,166,255,0.4); background: rgba(88,166,255,0.12); }
   .run-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
-  .run-stats { margin-top: 5px; font-size: 11px; font-family: var(--mono); color: #c9d1d9; display: flex; gap: 8px; flex-wrap: wrap; }
-  .progress-track { height: 4px; background: var(--surface-2); border-radius: 2px; margin-top: 5px; overflow: hidden; }
+  .run-stats { margin-top: 5px; font-size: 11px; font-family: var(--mono); color: var(--text-soft); display: flex; gap: 8px; flex-wrap: wrap; }
+  .progress-track { height: 3px; background: var(--surface-2); border-radius: 2px; margin-top: 6px; overflow: hidden; }
   .progress-fill { height: 100%; background: var(--green); }
 
   /* Main content */
   main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .toolbar {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0;
   }
-  .tabs, .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .ctrl-label { color: var(--muted); font-size: 11.5px; display: inline-flex; align-items: center; gap: 6px; }
-  input[type="range"] { width: 90px; accent-color: var(--accent); }
-  .content { flex: 1; overflow-y: auto; padding: 16px; }
+  .tabs, .controls { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .ctrl-label { color: var(--muted); font-size: 11.5px; display: inline-flex; align-items: center; gap: 5px; }
+  input[type="range"] { width: 82px; accent-color: var(--accent); }
+  .content { flex: 1; overflow-y: auto; padding: 14px 16px 24px; }
+
+  /* Selected legend bar */
+  .legend-bar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .legend-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-right: 4px; }
+  .legend-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
+    padding: 3px 8px 3px 9px; font-family: var(--mono); font-size: 11.5px; color: var(--text-soft);
+    cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .legend-chip:hover { border-color: var(--accent); }
+  .legend-chip.focused { border-color: var(--accent); background: rgba(88,166,255,0.1); color: var(--text); }
+  .legend-x {
+    background: none; border: none; color: var(--muted); padding: 0 2px; font-size: 13px; line-height: 1;
+  }
+  .legend-x:hover { color: var(--red); background: none; border: none; }
+
+  /* Health Banner */
+  .health-banner {
+    background: var(--surface); border: 1px solid var(--border); border-left-width: 4px;
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 12px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .health-banner.good { border-left-color: var(--green); }
+  .health-banner.warn { border-left-color: var(--amber); }
+  .health-banner.bad { border-left-color: var(--red); }
+  .health-banner.warmup { border-left-color: var(--accent); }
+  .health-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .health-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .health-headline { font-size: 14px; font-weight: 600; color: var(--text); }
+  .health-meta { font-family: var(--mono); font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .health-callout {
+    font-size: 12px; color: var(--text-soft); background: var(--bg);
+    border: 1px solid var(--border-soft); border-radius: 6px; padding: 7px 10px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .health-checks { display: flex; gap: 7px; flex-wrap: wrap; }
+  .check-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--bg); border: 1px solid var(--border-soft); border-radius: 6px;
+    padding: 5px 9px; font-size: 11.5px; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .check-chip:hover { border-color: var(--accent); background: var(--surface-2); }
+  .check-chip.warn { border-color: rgba(210,153,34,0.45); }
+  .check-chip.bad { border-color: rgba(248,81,73,0.55); background: rgba(248,81,73,0.06); }
+  .check-lbl { color: var(--muted); }
+  .check-val { font-family: var(--mono); font-weight: 600; color: var(--text); }
 
   /* KPI Strip */
-  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; margin-bottom: 14px; }
   .kpi {
     background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 2px;
   }
-  .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-val { font-size: 20px; font-weight: 600; font-family: var(--mono); margin-top: 3px; }
-  .kpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+  .kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .kpi-label { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-val-row { display: flex; align-items: baseline; gap: 8px; margin-top: 2px; }
+  .kpi-val { font-size: 20px; font-weight: 600; font-family: var(--mono); }
+  .delta-pill {
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 1px 6px; border-radius: 999px;
+  }
+  .delta-pill.up { background: rgba(63,185,80,0.15); color: var(--green); }
+  .delta-pill.down { background: rgba(248,81,73,0.15); color: var(--red); }
+  .delta-pill.flat { background: rgba(139,148,158,0.14); color: var(--muted); }
+  .kpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* View Filter Bar */
+  .view-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .view-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+  .view-pill {
+    padding: 4px 10px; font-size: 11.5px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  }
+  .view-pill:hover { color: var(--text); border-color: var(--accent); }
+  .view-pill.active { background: rgba(88,166,255,0.14); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .view-pill.empty-group { opacity: 0.42; }
 
   /* Charts */
   .section-head {
-    display: flex; align-items: center; justify-content: space-between; margin: 18px 0 10px;
-    padding-bottom: 5px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin: 18px 0 10px; padding-bottom: 5px; border-bottom: 1px solid var(--border-soft);
   }
-  .section-head:first-of-type { margin-top: 0; }
-  .section-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .section-head:first-of-type { margin-top: 4px; }
+  .section-title { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .section-sub { font-size: 11.5px; color: var(--muted); }
   .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   @media (max-width: 1080px) { .chart-grid { grid-template-columns: 1fr; } }
-  @media (max-width: 760px) { .layout { flex-direction: column; } aside { width: 100%; max-height: 220px; } }
+  @media (max-width: 760px) { .layout { flex-direction: column; } aside { width: 100%; max-height: 230px; } }
   .chart-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-    display: flex; flex-direction: column;
+    display: flex; flex-direction: column; transition: border-color 0.25s, box-shadow 0.25s;
   }
+  .chart-card.flash { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(88,166,255,0.28); }
   .chart-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; gap: 8px; }
-  .chart-title { font-weight: 600; font-size: 12.5px; }
-  .chart-latest { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .canvas-wrap { position: relative; width: 100%; height: 205px; }
+  .chart-title-wrap { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+  .chart-title { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chart-goal { font-family: var(--mono); font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+  .chart-latest { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+  .canvas-wrap { position: relative; width: 100%; height: 210px; }
   canvas { width: 100%; height: 100%; display: block; }
 
   /* Tooltip */
   #tooltip {
     position: fixed; pointer-events: none; z-index: 50; display: none;
-    background: rgba(22, 27, 34, 0.96); border: 1px solid var(--border); border-radius: 7px;
-    padding: 8px 10px; font-family: var(--mono); font-size: 11.5px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-    min-width: 170px;
+    background: rgba(22, 27, 34, 0.97); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px 10px; font-family: var(--mono); font-size: 11.5px; box-shadow: 0 8px 24px rgba(0,0,0,0.48);
+    min-width: 185px;
   }
   .tt-x { color: var(--muted); border-bottom: 1px solid var(--border-soft); padding-bottom: 4px; margin-bottom: 5px; }
-  .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 2px 0; }
+  .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 2px 0; }
   .tt-name { display: inline-flex; align-items: center; gap: 6px; }
 
   /* Tables */
@@ -148,15 +259,17 @@
   th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
   th { background: var(--surface-2); color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer; }
   tr:last-child td { border-bottom: none; }
-  tr:hover td { background: rgba(255,255,255,0.02); }
+  tr:hover td { background: rgba(255,255,255,0.025); }
   tr.diff-row td { background: rgba(210,153,34,0.10); }
   tr.diff-row td:first-child { color: var(--amber); font-weight: 600; }
+  .run-link { color: var(--text); text-decoration: none; cursor: pointer; font-weight: 600; }
+  .run-link:hover { color: var(--accent); text-decoration: underline; }
 
   /* Log viewer */
   .log-box {
     background: #090c10; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
     font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre; overflow: auto;
-    max-height: calc(100vh - 200px); color: #c9d1d9;
+    max-height: calc(100vh - 200px); color: var(--text-soft);
   }
   .empty { color: var(--muted); text-align: center; padding: 48px 16px; font-size: 13px; }
   .hidden { display: none !important; }
@@ -195,10 +308,12 @@
     <div class="sidebar-top">
       <input type="text" id="filterInput" placeholder="Filter runs..." />
       <div class="sidebar-actions">
-        <button id="btnHideSmoke" class="active">Hide smoke</button>
+        <button id="btnHideSmoke" class="active" title="Hide smoke-* runs">No smoke</button>
+        <button id="btnSelectTop" title="Compare the 3 most recent runs">Top 3</button>
         <button id="btnSelectAll">All</button>
         <button id="btnSelectNone">None</button>
       </div>
+      <div class="sidebar-hint">Click to overlay · ◎ to focus health banner</div>
     </div>
     <div id="runList" class="run-list"></div>
   </aside>
@@ -206,8 +321,8 @@
   <main>
     <div class="toolbar">
       <div class="tabs">
-        <button class="tab-btn active" data-tab="charts">Charts</button>
-        <button class="tab-btn" data-tab="compare">Leaderboard &amp; Config Diff</button>
+        <button class="tab-btn active" data-tab="charts">Training Overview</button>
+        <button class="tab-btn" data-tab="compare">Leaderboard &amp; Diff</button>
         <button class="tab-btn" data-tab="tourney">Tournament &amp; Elo</button>
         <button class="tab-btn" data-tab="showdown">Showdown Bench</button>
         <button class="tab-btn" data-tab="logs">Live Log</button>
@@ -225,28 +340,25 @@
           <input type="range" id="smoothSlider" min="0" max="0.95" step="0.05" value="0.6" />
           <span id="smoothVal" style="font-family:var(--mono);width:28px">0.60</span>
         </label>
-        <label class="ctrl-label">Group
-          <select id="groupFilter">
-            <option value="all">All</option>
-            <option value="eval">Evaluation</option>
-            <option value="league">Exploiter &amp; League</option>
-            <option value="ppo">PPO Core</option>
-            <option value="aux">Aux Heads</option>
-            <option value="perf">Throughput</option>
-          </select>
-        </label>
+        <button id="btnZoomY" class="active" title="Auto-zoom Y axis to data range instead of fixed 0–100%">Auto Y</button>
       </div>
     </div>
 
     <div class="content">
       <div id="tab-charts">
+        <div id="legendBar" class="legend-bar hidden"></div>
+        <div id="healthBanner"></div>
         <div id="kpiStrip" class="kpi-strip"></div>
+        <div id="viewBar" class="view-bar hidden">
+          <div id="viewPills" class="view-pills"></div>
+        </div>
         <div id="chartsContainer"></div>
       </div>
 
       <div id="tab-compare" class="hidden">
         <div class="section-head">
           <span class="section-title">All Training Runs</span>
+          <span class="section-sub">Click a run name to inspect in Overview</span>
         </div>
         <div class="table-wrap"><table id="leaderTable"></table></div>
         <div class="section-head">
@@ -301,76 +413,110 @@ const PALETTE = [
 
 const CHART_GROUPS = [
   {
-    id: "eval", title: "Evaluation Win Rates & Elo",
+    id: "eval", label: "Evaluation", title: "Evaluation Win Rates & Elo",
+    subtitle: "Are games getting won against stronger opponents?",
     charts: [
-      { key: "elo", title: "Bradley-Terry Elo (random = 1000)", int: true },
-      { key: "vs_heuristic", title: "vs Simple Heuristics (eval_teams)", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "vs_heuristic_vgc", title: "vs Heuristic (319-sp Synthetic VGC)", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "vs_anchor", title: "vs Anchor Checkpoint", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "vs_heuristic_random", title: "vs Heuristic (Random Teams)", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "vs_maxbp", title: "vs Max Base Power", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "vs_random", title: "vs Random", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "vs_previous", title: "vs Previous Snapshot", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "elo", title: "Bradley-Terry Elo", goal: "↑ higher (rnd=1000)", dir: "up", int: true },
+      { key: "vs_anchor", title: "vs Anchor Checkpoint", goal: "↑ >50% beats anchor", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_heuristic_vgc", title: "vs Heuristic (VGC Pool)", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_heuristic", title: "vs Simple Heuristics", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_heuristic_random", title: "vs Heuristic (Random Teams)", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_previous", title: "vs Previous Snapshot", goal: ">50% still climbing", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_base", title: "Specialist vs Base Agent", goal: "↑ >50% beats base", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_teacher", title: "Distill Student vs Teacher", goal: "↑ →50% matches", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_heur", title: "Distill vs Heuristic", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_maxbp", title: "vs Max Base Power", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "vs_random", title: "vs Random", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
     ]
   },
   {
-    id: "league", title: "Exploiter & League Dynamics",
+    id: "ppo", label: "PPO Core", title: "Optimization & PPO Health",
+    subtitle: "Is the critic learning and are policy updates stable?",
     charts: [
-      { key: "exploiter_level", title: "Exploiter Victim Curriculum Level", pct: true, yRange: [0, 1] },
-      { key: "exploiter_live_wr", title: "Exploiter Win Rate vs Live Main", pct: true, ref: 0.55, yRange: [0, 1] },
-      { key: "main_vs_exploiters", title: "Main Win Rate vs Archived Exploiters", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "exploiter_archived", title: "Exploiters Archived (Cumulative)", int: true },
-      { key: "league_hardest_win_rate", title: "Main Win Rate vs Hardest League Member", pct: true, ref: 0.5, yRange: [0, 1] },
-      { key: "league_size", title: "Active League Size", int: true },
+      { key: "explained_var", title: "Explained Variance (Critic)", goal: "healthy ≥0.35", dir: "up", ref: 0, refLabel: "0.0",
+        zones: [{ from: 0.35, to: 1.0, color: "rgba(63,185,80,0.07)" }, { from: -2.0, to: 0.10, color: "rgba(248,81,73,0.08)" }] },
+      { key: "entropy", title: "Policy Entropy", goal: "avoid <0.20",
+        zones: [{ from: 0, to: 0.20, color: "rgba(248,81,73,0.11)" }, { from: 0.20, to: 0.45, color: "rgba(210,153,34,0.07)" }] },
+      { key: "approx_kl", title: "Approx KL", goal: "stay <target_kl", dir: "down", sci: true, refFromCfg: "target_kl", refDefault: 0.05, refLabel: "target" },
+      { key: "clip_frac", title: "Clip Fraction", goal: "healthy <20%", dir: "down", pct: true,
+        zones: [{ from: 0.20, to: 0.30, color: "rgba(210,153,34,0.07)" }, { from: 0.30, to: 1.0, color: "rgba(248,81,73,0.10)" }] },
+      { key: "value_loss", title: "Value Loss", goal: "↓ lower", dir: "down" },
+      { key: "magnet_kl", title: "Ataraxos Magnet KL", goal: "EMA anchor drift" },
+      { key: "spec_kl", title: "Specialist Teacher KL", goal: "↓ lower", dir: "down" },
+      { key: "epochs", title: "PPO Epochs Completed", goal: "early-stop if <cfg", int: true },
+      { key: "policy_loss", title: "Policy Loss", goal: "near 0" },
+      { key: "top1_agree", title: "Distill Top-1 Agreement", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
+      { key: "kl", title: "Distill Policy KL", goal: "↓ lower", dir: "down" },
+      { key: "val_mse", title: "Distill Value MSE", goal: "↓ lower", dir: "down" },
     ]
   },
   {
-    id: "ppo", title: "PPO Diagnostics",
+    id: "league", label: "League & Exp", title: "League, Exploiter & Specialist Dynamics",
+    subtitle: "Is the main agent closing weaknesses against tough opponents?",
     charts: [
-      { key: "explained_var", title: "Explained Variance", ref: 0 },
-      { key: "entropy", title: "Policy Entropy" },
-      { key: "approx_kl", title: "Approx KL", sci: true },
-      { key: "magnet_kl", title: "Ataraxos Magnet KL" },
-      { key: "value_loss", title: "Value Loss" },
-      { key: "clip_frac", title: "Clip Fraction", pct: true },
-      { key: "policy_loss", title: "Policy Loss" },
+      { key: "main_vs_exploiters", title: "Main vs Archived Exploiters", goal: "↑ ≥45% patching holes", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "league_hardest_win_rate", title: "Main vs Hardest League Member", goal: "↑ ≥42%", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "main_vs_specialists", title: "Main vs Specialists", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "exploiter_live_wr", title: "Exploiter vs Live Main", goal: "≥55% archives", pct: true, ref: 0.55, refLabel: "55%", yRange: [0, 1] },
+      { key: "exploiter_level", title: "Exploiter Victim Curriculum", goal: "→100% live main", pct: true, yRange: [0, 1] },
+      { key: "exploiter_archived", title: "Exploiters Archived", goal: "cumulative", int: true },
+      { key: "league_size", title: "League Archive Size", int: true },
+      { key: "league_active", title: "Active GPU League Working Set", int: true },
+      { key: "victim_base_wr", title: "Specialist Train Win Rate vs Base", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
+      { key: "shaping_scale", title: "Specialist Shaping Scale", goal: "decays →0" },
+      { key: "perish_kos", title: "Perish Song KOs / update", int: true },
     ]
   },
   {
-    id: "aux", title: "Auxiliary Heads",
+    id: "aux", label: "Aux Heads", title: "Auxiliary Prediction Heads",
+    subtitle: "Is the backbone learning game dynamics & opponent reads?",
     charts: [
-      { key: "aux_opp_acc", title: "Opponent Exact-Choice Accuracy", pct: true, yRange: [0, 1] },
-      { key: "aux_foe_item_acc", title: "CTS Foe Item Acc", pct: true, yRange: [0, 1] },
-      { key: "aux_foe_ability_acc", title: "CTS Foe Ability Acc", pct: true, yRange: [0, 1] },
-      { key: "aux_foe_moves_r4", title: "CTS Foe Moves R@4", pct: true, yRange: [0, 1] },
-      { key: "aux_opp", title: "Opponent Choice Loss" },
-      { key: "aux_hp", title: "HP Delta MSE" },
-      { key: "aux_faint", title: "Faint BCE Loss" },
-      { key: "aux_turns", title: "Turns Left Loss" },
-      { key: "aux_weather", title: "Weather Loss" },
+      { key: "aux_opp_acc", title: "Opponent Exact-Choice Accuracy", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
+      { key: "opp_acc", title: "Distill Opponent Accuracy", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
+      { key: "aux_foe_item_acc", title: "CTS Foe Item Acc", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
+      { key: "aux_foe_ability_acc", title: "CTS Foe Ability Acc", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
+      { key: "aux_foe_moves_r4", title: "CTS Foe Moves R@4", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
+      { key: "aux_opp", title: "Opponent Choice Loss", goal: "↓ lower", dir: "down" },
+      { key: "aux_hp", title: "HP Delta MSE", goal: "↓ lower", dir: "down" },
+      { key: "aux_faint", title: "Faint BCE Loss", goal: "↓ lower", dir: "down" },
+      { key: "aux_turns", title: "Turns Left Loss", goal: "↓ lower", dir: "down" },
+      { key: "aux_weather", title: "Weather Loss", goal: "↓ lower", dir: "down" },
     ]
   },
   {
-    id: "perf", title: "Throughput & Battle Shape",
+    id: "perf", label: "Throughput", title: "Throughput & Battle Shape",
+    subtitle: "Runtime speed, learning rate schedule, and battle pacing",
     charts: [
-      { key: "collect_dps", title: "Collection Speed (decisions/s)", int: true },
-      { key: "collect_s", title: "Collect Time (s / update)" },
-      { key: "train_s", title: "PPO Train Time (s / update)" },
+      { key: "collect_dps", title: "Collection Speed (decisions/s)", goal: "↑ higher", dir: "up", int: true },
+      { key: "collect_s", title: "Collect Time (s / update)", goal: "↓ lower", dir: "down" },
+      { key: "train_s", title: "Train Time (s / update)", goal: "↓ lower", dir: "down" },
       { key: "mean_turns", title: "Mean Battle Length (turns)" },
+      { key: "decision_limit", title: "Stalled Battles (max_decisions)", goal: "want 0", dir: "down", int: true },
       { key: "lr", title: "Learning Rate", sci: true },
-      { key: "train_win_rate", title: "In-Training Win Rate (non-selfplay)", pct: true, ref: 0.5, yRange: [0, 1] },
+      { key: "train_win_rate", title: "In-Training Win Rate (non-selfplay)", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
     ]
   }
 ];
+
+const SPEC_BY_KEY = new Map();
+for (const g of CHART_GROUPS) for (const c of g.charts) SPEC_BY_KEY.set(c.key, c);
+
+const VERDICT_LABEL = {
+  good: "Healthy",
+  warn: "Watch",
+  bad: "Attention",
+  warmup: "Warming Up",
+};
 
 const state = {
   runs: [],
   showdown: [],
   tournaments: [],
-  tourneyCache: new Map(), // name -> full tournament JSON
+  tourneyCache: new Map(),
   tourneyName: null,
-  details: new Map(),      // name -> full run JSON
+  details: new Map(),
   selected: new Set(),
+  focusRun: localStorage.getItem("ppk_focus") || null,
   colorOf: new Map(),
   initialized: false,
   autoRefresh: true,
@@ -378,13 +524,13 @@ const state = {
   filter: "",
   xAxis: localStorage.getItem("ppk_xaxis") || "update",
   smooth: parseFloat(localStorage.getItem("ppk_smooth") ?? "0.6"),
-  group: "all",
+  zoomY: (localStorage.getItem("ppk_zoomy") ?? "1") === "1",
+  group: localStorage.getItem("ppk_group") || "signals",
   tab: "charts",
   sortCol: "mtime",
   sortDir: -1,
   logRun: null,
-  hoverX: null,
-  chartMeta: new Map(),    // canvas -> {spec, xMin, xMax, yMin, yMax, pad, seriesList}
+  chartMeta: new Map(),
 };
 
 function esc(s) {
@@ -410,6 +556,27 @@ function fmtNum(v, opts = {}) {
   return v.toFixed(4);
 }
 
+function fmtDelta(d, opts = {}) {
+  if (d === null || d === undefined || Number.isNaN(d)) return null;
+  if (opts.pct) {
+    const pp = d * 100;
+    return `${pp >= 0 ? "+" : ""}${pp.toFixed(1)}pp`;
+  }
+  if (opts.int) {
+    const r = Math.round(d);
+    return `${r >= 0 ? "+" : ""}${r.toLocaleString()}`;
+  }
+  return `${d >= 0 ? "+" : ""}${d.toFixed(3)}`;
+}
+
+function deltaClass(d, dir) {
+  if (d === null || d === undefined || Number.isNaN(d)) return "flat";
+  const eps = 1e-4;
+  if (Math.abs(d) <= eps) return "flat";
+  if (dir === "down") return d < 0 ? "up" : "down";
+  return d > 0 ? "up" : "down";
+}
+
 function fmtCompact(v) {
   if (v === null || v === undefined) return "—";
   if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(1) + "M";
@@ -428,6 +595,21 @@ function fmtDuration(sec) {
   return `${s}s`;
 }
 
+function formatTeams(cfg) {
+  const t = cfg.teams || (cfg.archetype ? `arch:${cfg.archetype}` : "random");
+  const base = (t === "mix" || t === "vgc_mix") && cfg.meta_frac != null
+    ? `${t} ${Math.round(cfg.meta_frac * 100)}/${Math.round((1 - cfg.meta_frac) * 100)}`
+    : t;
+  return base + (cfg.mutate_frac ? ` ${Math.round(cfg.mutate_frac * 100)}%m` : "");
+}
+
+function formatArch(r) {
+  const cfg = r.config || {};
+  if (r.kind === "distill") return "distill";
+  if (r.kind === "specialist") return `spec:${cfg.archetype || "arch"}`;
+  return cfg.arch === "transformer" ? `xf L${cfg.loops ?? 3}${cfg.cts ? " CTS" : ""}` : "mlp";
+}
+
 function emaSmooth(ys, alpha) {
   if (alpha <= 0 || ys.length <= 3) return ys.slice();
   const out = new Array(ys.length);
@@ -440,6 +622,28 @@ function emaSmooth(ys, alpha) {
     out[i] = acc / weight;
   }
   return out;
+}
+
+function getFocusRun(runs) {
+  if (!runs.length) return null;
+  if (state.focusRun) {
+    const exact = runs.find(r => r.name === state.focusRun);
+    if (exact) return exact;
+  }
+  return runs.find(r => r.status === "running") || runs[0];
+}
+
+function setFocusRun(name) {
+  state.focusRun = name;
+  if (name) localStorage.setItem("ppk_focus", name);
+  else localStorage.removeItem("ppk_focus");
+}
+
+async function ensureDetail(name) {
+  if (!state.details.has(name)) {
+    const res = await fetch(`/api/run/${encodeURIComponent(name)}`);
+    if (res.ok) state.details.set(name, await res.json());
+  }
 }
 
 async function fetchAll() {
@@ -455,7 +659,6 @@ async function fetchAll() {
     state.tournaments = runsData.tournaments || [];
     if (!state.tourneyName && state.tournaments.length) state.tourneyName = state.tournaments[0].name;
 
-    // Assign stable colors in chronological/newest order
     for (const r of state.runs) colorFor(r.name);
 
     if (!state.initialized) {
@@ -465,14 +668,24 @@ async function fetchAll() {
       if (Array.isArray(saved) && saved.some(n => names.has(n))) {
         saved.filter(n => names.has(n)).forEach(n => state.selected.add(n));
       } else {
-        const preferred = state.runs.filter(r => r.status === "running" || !r.name.startsWith("smoke"));
-        const picks = (preferred.length ? preferred : state.runs).slice(0, 5);
-        picks.forEach(r => state.selected.add(r.name));
+        // Default to active running runs (up to 3), or else the single newest non-smoke run
+        // so the initial view is clean and readable instead of multi-run spaghetti.
+        const running = state.runs.filter(r => r.status === "running");
+        if (running.length) {
+          running.slice(0, 3).forEach(r => state.selected.add(r.name));
+        } else {
+          const nonSmoke = state.runs.filter(r => !r.name.startsWith("smoke"));
+          const pick = (nonSmoke.length ? nonSmoke : state.runs)[0];
+          if (pick) state.selected.add(pick.name);
+        }
+      }
+      if (!state.focusRun || !state.selected.has(state.focusRun)) {
+        const firstSel = state.runs.find(r => state.selected.has(r.name));
+        setFocusRun(firstSel ? firstSel.name : null);
       }
       if (!state.logRun && state.runs.length) state.logRun = state.runs[0].name;
     }
 
-    // Fetch full series for selected runs + active log run + active tournament
     const toFetch = new Set(state.selected);
     if (state.logRun && state.runs.some(r => r.name === state.logRun)) toFetch.add(state.logRun);
     await Promise.all([
@@ -528,57 +741,77 @@ function renderSidebar() {
     list.innerHTML = `<div class="empty">No matching runs</div>`;
     return;
   }
+  const activeFocus = getFocusRun(state.runs.filter(r => state.selected.has(r.name)));
   list.innerHTML = shown.map(r => {
     const sel = state.selected.has(r.name);
+    const isFocus = activeFocus && activeFocus.name === r.name;
     const col = colorFor(r.name);
     const cfg = r.config || {};
     const lat = r.latest || {};
-    const teams = (cfg.teams === "mix" || cfg.teams === "vgc_mix") && cfg.meta_frac != null
-      ? `${cfg.teams} ${Math.round(cfg.meta_frac * 100)}/${Math.round((1 - cfg.meta_frac) * 100)}`
-      : (cfg.teams || "random");
-    const evalTag = cfg.eval_teams || (cfg.teams === "mix" || cfg.teams === "vgc_mix" ? "meta" : (cfg.teams || "random"));
-    const mut = cfg.mutate_frac ? ` ${(cfg.mutate_frac * 100).toFixed(0)}%m` : "";
-    const archTag = cfg.arch === "transformer" ? `xf L${cfg.loops ?? 3}${cfg.cts ? " CTS" : ""}` : "mlp";
+    const health = r.health || { level: "warmup", headline: "" };
     const prog = r.target_updates ? Math.min(100, (r.update / r.target_updates) * 100) : 0;
+
+    // Pick top 2-3 clearest stats for the card
     const stats = [];
-    if (lat.elo != null) stats.push(`elo ${Math.round(lat.elo)}`);
-    if (lat.vs_heuristic != null) stats.push(`heur(${evalTag}) ${(lat.vs_heuristic*100).toFixed(1)}%`);
-    if (lat.vs_heuristic_vgc != null) stats.push(`hvgc ${(lat.vs_heuristic_vgc*100).toFixed(1)}%`);
-    if (lat.vs_anchor != null) stats.push(`anc ${(lat.vs_anchor*100).toFixed(1)}%`);
-    if (lat.vs_heuristic_random != null) stats.push(`hrnd ${(lat.vs_heuristic_random*100).toFixed(1)}%`);
-    else if (lat.vs_maxbp != null && stats.length < 3) stats.push(`mbp ${(lat.vs_maxbp*100).toFixed(1)}%`);
-    if (lat.vs_random != null && stats.length < 3) stats.push(`rnd ${(lat.vs_random*100).toFixed(1)}%`);
-    if (lat.explained_var != null && stats.length < 3) stats.push(`ev ${lat.explained_var.toFixed(2)}`);
+    if (lat.elo != null) stats.push(`Elo ${Math.round(lat.elo)}`);
+    if (lat.vs_base != null) stats.push(`Base ${(lat.vs_base * 100).toFixed(1)}%`);
+    if (lat.vs_teacher != null) stats.push(`Teach ${(lat.vs_teacher * 100).toFixed(1)}%`);
+    if (lat.vs_anchor != null) stats.push(`Anc ${(lat.vs_anchor * 100).toFixed(1)}%`);
+    if (lat.vs_heuristic_vgc != null && stats.length < 3) stats.push(`VGC ${(lat.vs_heuristic_vgc * 100).toFixed(1)}%`);
+    if (lat.vs_heuristic != null && stats.length < 3) stats.push(`Heur ${(lat.vs_heuristic * 100).toFixed(1)}%`);
+    if (lat.vs_heur != null && stats.length < 3) stats.push(`Heur ${(lat.vs_heur * 100).toFixed(1)}%`);
+    if (lat.vs_random != null && stats.length < 2) stats.push(`Rnd ${(lat.vs_random * 100).toFixed(1)}%`);
+    if (lat.explained_var != null && stats.length < 3) stats.push(`EV ${lat.explained_var.toFixed(2)}`);
+
     return `
-      <div class="run-card ${sel ? "selected" : ""}" data-run="${esc(r.name)}">
+      <div class="run-card ${sel ? "selected" : ""} ${isFocus ? "focused" : ""}" data-run="${esc(r.name)}">
         <div class="run-head">
           <span class="swatch" style="background:${col};opacity:${sel ? 1 : 0.3}"></span>
+          <span class="hdot ${esc(health.level)}" title="${esc(health.headline)}"></span>
           <span class="run-name" title="${esc(r.name)}">${esc(r.name)}</span>
+          <button class="focus-btn ${isFocus ? "is-focus" : ""}" data-focus="${esc(r.name)}" title="Focus this run in Health Banner &amp; KPIs">◎</button>
           <span class="badge ${esc(r.status)}">${esc(r.status)}</span>
         </div>
         <div class="run-meta">
           <span>${r.update}/${r.target_updates ?? "?"}</span>
-          <span>${esc(archTag)}</span>
-          <span>${esc(teams)}${esc(mut)}</span>
-          ${r.engine_commit ? `<span>${esc(r.engine_commit.slice(0,7))}</span>` : ""}
+          <span>${esc(formatArch(r))}</span>
+          <span>${esc(formatTeams(cfg))}</span>
           ${r.eta_s != null ? `<span style="color:var(--green)">ETA ${fmtDuration(r.eta_s)}</span>` : ""}
         </div>
-        ${stats.length ? `<div class="run-stats">${stats.map(s => `<span>${s}</span>`).join("")}</div>` : ""}
+        ${stats.length ? `<div class="run-stats">${stats.map(s => `<span>${esc(s)}</span>`).join("")}</div>` : ""}
         ${r.status === "running" && r.target_updates ? `<div class="progress-track"><div class="progress-fill" style="width:${prog.toFixed(1)}%"></div></div>` : ""}
       </div>
     `;
   }).join("");
 
+  list.querySelectorAll(".focus-btn").forEach(btn => {
+    btn.addEventListener("click", async e => {
+      e.stopPropagation();
+      const name = btn.dataset.focus;
+      state.selected.add(name);
+      setFocusRun(name);
+      localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+      await ensureDetail(name);
+      renderSidebar();
+      renderCurrentTab();
+    });
+  });
+
   list.querySelectorAll(".run-card").forEach(card => {
     card.addEventListener("click", async () => {
       const name = card.dataset.run;
-      if (state.selected.has(name)) state.selected.delete(name);
-      else state.selected.add(name);
-      localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
-      if (state.selected.has(name) && !state.details.has(name)) {
-        const res = await fetch(`/api/run/${encodeURIComponent(name)}`);
-        if (res.ok) state.details.set(name, await res.json());
+      if (state.selected.has(name)) {
+        state.selected.delete(name);
+        if (state.focusRun === name) {
+          const next = state.runs.find(r => state.selected.has(r.name));
+          setFocusRun(next ? next.name : null);
+        }
+      } else {
+        state.selected.add(name);
+        if (!state.focusRun || !state.selected.has(state.focusRun)) setFocusRun(name);
       }
+      localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+      if (state.selected.has(name)) await ensureDetail(name);
       renderSidebar();
       renderCurrentTab();
     });
@@ -602,112 +835,363 @@ function selectedDetails() {
     .map(r => state.details.get(r.name));
 }
 
-function renderKpis(runs) {
-  const el = document.getElementById("kpiStrip");
-  if (!runs.length) { el.innerHTML = ""; return; }
-  // Highlight the primary active run (running first, else newest selected)
-  const focus = runs.find(r => r.status === "running") || runs[0];
-  const lat = focus.latest || {};
-  const kpis = [
-    { label: `Focus · ${focus.name}`, val: `${focus.update}/${focus.target_updates ?? "?"}`, sub: focus.eta_s != null ? `ETA ${fmtDuration(focus.eta_s)}` : `${focus.status} · ${fmtCompact(lat.cum_battles)} battles` },
-    { label: "vs Heuristic", val: fmtNum(lat.vs_heuristic, { pct: true }), sub: `mbp ${fmtNum(lat.vs_maxbp, { pct: true })} · rnd ${fmtNum(lat.vs_random, { pct: true })}` },
-  ];
-  if (lat.elo != null) {
-    kpis.push({
-      label: "Tournament Elo",
-      val: `${Math.round(lat.elo)}`,
-      sub: lat.elo_ci95 != null ? `±${Math.round(lat.elo_ci95)} (random = 1000)` : "random = 1000",
+function renderLegendBar(runs, focus) {
+  const el = document.getElementById("legendBar");
+  if (!runs.length) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <span class="legend-label">Plotted (${runs.length})</span>
+    ${runs.map(r => {
+      const isFocus = focus && r.name === focus.name;
+      return `
+        <span class="legend-chip ${isFocus ? "focused" : ""}" data-focus="${esc(r.name)}" title="Click to focus ${esc(r.name)} in Health &amp; KPIs">
+          <span class="swatch" style="background:${colorFor(r.name)}"></span>
+          <span>${esc(r.name)}</span>
+          ${isFocus && runs.length > 1 ? `<span style="color:var(--accent);font-size:10px">FOCUS</span>` : ""}
+          <button class="legend-x" data-remove="${esc(r.name)}" title="Remove from charts">&times;</button>
+        </span>`;
+    }).join("")}
+  `;
+  el.querySelectorAll(".legend-chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      setFocusRun(chip.dataset.focus);
+      renderSidebar();
+      renderCharts();
     });
-  }
-  if (lat.vs_anchor != null || lat.vs_heuristic_random != null) {
-    kpis.push({
-      label: lat.vs_anchor != null ? "vs Anchor" : "vs Heur (Rnd)",
-      val: fmtNum(lat.vs_anchor != null ? lat.vs_anchor : lat.vs_heuristic_random, { pct: true }),
-      sub: lat.vs_anchor != null && lat.vs_heuristic_random != null
-        ? `heur(rnd) ${fmtNum(lat.vs_heuristic_random, { pct: true })}`
-        : (focus.config?.anchor ? `anchor ${focus.config.anchor.split("/").slice(-2).join("/")}` : "random teams"),
-    });
-  }
-  kpis.push(
-    { label: "Explained Var", val: lat.explained_var != null ? lat.explained_var.toFixed(3) : "—", sub: `opp acc ${fmtNum(lat.aux_opp_acc, { pct: true })}` },
-    { label: "Throughput", val: lat.collect_dps != null ? `${Math.round(lat.collect_dps).toLocaleString()}/s` : "—", sub: `col ${fmtNum(lat.collect_s)}s · trn ${fmtNum(lat.train_s)}s` },
-    { label: "Entropy / KL", val: lat.entropy != null ? lat.entropy.toFixed(2) : "—", sub: `kl ${fmtNum(lat.approx_kl, { sci: true })} · panics ${focus.panics}` },
-  );
-  el.innerHTML = kpis.map(k => `
-    <div class="kpi">
-      <div class="kpi-label">${k.label}</div>
-      <div class="kpi-val">${k.val}</div>
-      <div class="kpi-sub">${k.sub}</div>
-    </div>
-  `).join("");
-}
-
-function renderCharts() {
-  const runs = selectedDetails();
-  renderKpis(runs);
-  const container = document.getElementById("chartsContainer");
-  if (!runs.length) {
-    container.innerHTML = `<div class="empty">Select one or more runs from the sidebar to plot metrics.</div>`;
-    return;
-  }
-
-  state.chartMeta.clear();
-  const groups = CHART_GROUPS.filter(g => state.group === "all" || state.group === g.id);
-  let html = "";
-  for (const g of groups) {
-    const activeCharts = g.charts.filter(spec =>
-      runs.some(r => (r.series[spec.key] || []).some(v => v !== null))
-    );
-    if (!activeCharts.length) continue;
-    html += `<div class="section-head"><span class="section-title">${g.title}</span></div><div class="chart-grid">`;
-    for (const spec of activeCharts) {
-      const latestText = runs.map(r => {
-        const v = r.latest[spec.key];
-        return v != null ? `<span style="color:${colorFor(r.name)}">${fmtNum(v, spec)}</span>` : null;
-      }).filter(Boolean).join(" · ");
-      html += `
-        <div class="chart-card">
-          <div class="chart-head">
-            <span class="chart-title">${spec.title}</span>
-            <span class="chart-latest">${latestText}</span>
-          </div>
-          <div class="canvas-wrap"><canvas data-key="${spec.key}"></canvas></div>
-        </div>`;
-    }
-    html += `</div>`;
-  }
-  container.innerHTML = html || `<div class="empty">No metric series recorded yet for the selected runs.</div>`;
-
-  const specByKey = new Map();
-  for (const g of CHART_GROUPS) for (const c of g.charts) specByKey.set(c.key, c);
-
-  container.querySelectorAll("canvas").forEach(canvas => {
-    const spec = specByKey.get(canvas.dataset.key);
-    drawChart(canvas, spec, runs);
-    canvas.addEventListener("mousemove", e => onChartHover(canvas, e));
-    canvas.addEventListener("mouseleave", () => {
-      document.getElementById("tooltip").style.display = "none";
+  });
+  el.querySelectorAll(".legend-x").forEach(btn => {
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      const name = btn.dataset.remove;
+      state.selected.delete(name);
+      if (state.focusRun === name) {
+        const next = state.runs.find(r => state.selected.has(r.name));
+        setFocusRun(next ? next.name : null);
+      }
+      localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+      renderSidebar();
+      renderCharts();
     });
   });
 }
 
-function drawChart(canvas, spec, runs) {
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const W = Math.max(100, Math.floor(rect.width));
-  const H = Math.max(100, Math.floor(rect.height));
-  canvas.width = W * dpr;
-  canvas.height = H * dpr;
-  const ctx = canvas.getContext("2d");
-  ctx.scale(dpr, dpr);
+function renderHealthBanner(focus) {
+  const el = document.getElementById("healthBanner");
+  if (!focus) { el.innerHTML = ""; return; }
+  const h = focus.health || { level: "warmup", headline: "No health data", checks: [] };
+  const lat = focus.latest || {};
+  const stepUnit = focus.kind === "distill" ? "chunk" : "update";
+  const progressStr = `${stepUnit} ${focus.update}/${focus.target_updates ?? "?"}`;
+  const subParts = [progressStr];
+  if (focus.eta_s != null) subParts.push(`ETA ${fmtDuration(focus.eta_s)}`);
+  else subParts.push(focus.status);
+  if (lat.cum_battles) subParts.push(`${fmtCompact(lat.cum_battles)} battles`);
+  if (focus.engine_commit) subParts.push(`eng ${focus.engine_commit.slice(0, 7)}`);
 
-  const pad = { l: 48, r: 12, t: 10, b: 24 };
-  const pw = W - pad.l - pad.r;
-  const ph = H - pad.t - pad.b;
+  const alerts = (h.checks || []).filter(c => c.status === "bad" || c.status === "warn");
 
+  el.innerHTML = `
+    <div class="health-banner ${esc(h.level)}">
+      <div class="health-top">
+        <div class="health-title-row">
+          <span class="verdict-pill ${esc(h.level)}"><span class="hdot ${esc(h.level)}"></span>${esc(VERDICT_LABEL[h.level] || h.level)}</span>
+          <span class="health-headline">${esc(h.headline)}</span>
+        </div>
+        <div class="health-meta">
+          <span style="color:${colorFor(focus.name)};font-weight:600">${esc(focus.name)}</span>
+          <span>${esc(subParts.join(" · "))}</span>
+        </div>
+      </div>
+      ${alerts.length ? `
+        <div class="health-callout">
+          ${alerts.map(a => `<div><span class="hdot ${esc(a.status)}" style="margin-right:7px;vertical-align:middle"></span><strong>${esc(a.label)}:</strong> ${esc(a.detail)}</div>`).join("")}
+        </div>
+      ` : ""}
+      ${(h.checks || []).length ? `
+        <div class="health-checks">
+          ${h.checks.map(c => `
+            <div class="check-chip ${esc(c.status)}" data-group="${esc(c.group || "all")}" data-metric="${esc(c.metric || "")}" title="${esc(c.detail)} (click to view chart)">
+              <span class="hdot ${esc(c.status)}"></span>
+              <span class="check-lbl">${esc(c.label)}</span>
+              <span class="check-val">${esc(c.value)}</span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+    </div>
+  `;
+
+  el.querySelectorAll(".check-chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const grp = chip.dataset.group;
+      const metric = chip.dataset.metric;
+      const existing = metric ? document.querySelector(`.chart-card[data-key="${metric}"]`) : null;
+      if (!existing && grp) {
+        state.group = grp;
+        localStorage.setItem("ppk_group", state.group);
+        renderCharts();
+      }
+      const target = metric ? document.querySelector(`.chart-card[data-key="${metric}"]`) : null;
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("flash");
+        setTimeout(() => target.classList.remove("flash"), 1100);
+      }
+    });
+  });
+}
+
+function renderKpis(focus) {
+  const el = document.getElementById("kpiStrip");
+  if (!focus) { el.innerHTML = ""; return; }
+  const lat = focus.latest || {};
+  const h = focus.health || {};
+  const best = h.best || {};
+  const trends = h.trends || {};
+
+  const peakNote = (key, opts) => {
+    const b = best[key];
+    if (!b) return "";
+    const cur = lat[key];
+    const atPeak = cur != null && Math.abs(cur - b.val) <= (opts.int ? 0.5 : 1e-4);
+    return atPeak ? `At peak (u${b.update})` : `Peak ${fmtNum(b.val, opts)} @ u${b.update}`;
+  };
+
+  const makeCard = (label, key, opts, extraSub = "") => {
+    const val = fmtNum(lat[key], opts);
+    const tr = trends[key];
+    const dStr = tr != null ? fmtDelta(tr, opts) : null;
+    const dCls = tr != null ? deltaClass(tr, opts.dir || "up") : "flat";
+    const subBits = [peakNote(key, opts), extraSub].filter(Boolean);
+    return { label, val, dStr, dCls, sub: subBits.join(" · ") || "—" };
+  };
+
+  const kpis = [];
+  if (focus.kind === "distill") {
+    if (lat.vs_teacher != null) kpis.push(makeCard("vs Teacher", "vs_teacher", { pct: true, dir: "up" }));
+    if (lat.vs_heur != null) kpis.push(makeCard("vs Heuristic", "vs_heur", { pct: true, dir: "up" }));
+    if (lat.top1_agree != null) kpis.push(makeCard("Top-1 Agree", "top1_agree", { pct: true, dir: "up" }));
+    if (lat.kl != null) kpis.push(makeCard("Distill KL", "kl", { dir: "down" }));
+  } else if (focus.kind === "specialist") {
+    if (lat.vs_base != null) kpis.push(makeCard("vs Base Agent", "vs_base", { pct: true, dir: "up" }, lat.vs_base_ci95 != null ? `±${(lat.vs_base_ci95 * 100).toFixed(1)}%` : ""));
+    if (lat.explained_var != null) kpis.push(makeCard("Explained Var", "explained_var", { dir: "up" }));
+    if (lat.entropy != null) kpis.push({ label: "Policy Entropy", val: lat.entropy.toFixed(2), sub: `kl ${fmtNum(lat.approx_kl, { sci: true })} · clip ${fmtNum(lat.clip_frac, { pct: true })}` });
+  } else {
+    if (lat.elo != null) {
+      kpis.push(makeCard("Tournament Elo", "elo", { int: true, dir: "up" }, lat.elo_ci95 != null ? `±${Math.round(lat.elo_ci95)}` : ""));
+    }
+    if (lat.vs_anchor != null) {
+      kpis.push(makeCard("vs Anchor", "vs_anchor", { pct: true, dir: "up" }));
+    }
+    if (lat.vs_heuristic_vgc != null) {
+      kpis.push(makeCard("vs Heur (VGC)", "vs_heuristic_vgc", { pct: true, dir: "up" }));
+    }
+    if (lat.vs_heuristic != null) {
+      kpis.push(makeCard("vs Heuristic", "vs_heuristic", { pct: true, dir: "up" }, lat.vs_previous != null ? `prev ${fmtNum(lat.vs_previous, { pct: true })}` : ""));
+    } else if (lat.vs_random != null) {
+      kpis.push(makeCard("vs Random", "vs_random", { pct: true, dir: "up" }, lat.vs_previous != null ? `prev ${fmtNum(lat.vs_previous, { pct: true })}` : ""));
+    }
+    if (lat.explained_var != null) {
+      kpis.push(makeCard("Explained Var", "explained_var", { dir: "up" }, lat.aux_opp_acc != null ? `opp ${fmtNum(lat.aux_opp_acc, { pct: true })}` : ""));
+    }
+    if (lat.entropy != null) {
+      kpis.push({
+        label: "Entropy / KL",
+        val: lat.entropy.toFixed(2),
+        sub: `kl ${fmtNum(lat.approx_kl, { sci: true })} · clip ${fmtNum(lat.clip_frac, { pct: true })}`,
+      });
+    }
+  }
+  if (lat.collect_dps != null) {
+    kpis.push({
+      label: "Throughput",
+      val: `${Math.round(lat.collect_dps).toLocaleString()}/s`,
+      sub: `col ${fmtNum(lat.collect_s)}s · trn ${fmtNum(lat.train_s)}s`,
+    });
+  }
+
+  el.innerHTML = kpis.slice(0, 6).map(k => `
+    <div class="kpi">
+      <div class="kpi-head">
+        <span class="kpi-label">${esc(k.label)}</span>
+      </div>
+      <div class="kpi-val-row">
+        <span class="kpi-val">${esc(k.val)}</span>
+        ${k.dStr ? `<span class="delta-pill ${k.dCls}">${esc(k.dStr)}</span>` : ""}
+      </div>
+      <div class="kpi-sub">${esc(k.sub)}</div>
+    </div>
+  `).join("");
+}
+
+function hasSeries(runs, key) {
+  return runs.some(r => (r.series[key] || []).some(v => v !== null));
+}
+
+function buildKeySignalSections(runs, focus) {
+  const kind = focus?.kind || "ppo";
+  let strengthKeys;
+  let healthKeys;
+  if (kind === "distill") {
+    strengthKeys = ["vs_teacher", "vs_heur", "top1_agree", "opp_acc"];
+    healthKeys = ["kl", "val_mse", "lr", "collect_dps"];
+  } else if (kind === "specialist") {
+    strengthKeys = ["vs_base", "victim_base_wr", "shaping_scale", "perish_kos"];
+    healthKeys = ["explained_var", "entropy", "approx_kl", "clip_frac"];
+  } else {
+    // Pick up to 4 most informative strength charts that actually have data
+    const candidates = ["elo", "vs_anchor", "vs_heuristic_vgc", "vs_heuristic", "vs_previous", "vs_heuristic_random", "vs_maxbp", "vs_random"];
+    strengthKeys = candidates.filter(k => hasSeries(runs, k)).slice(0, 4);
+    healthKeys = ["explained_var", "entropy", "approx_kl", "clip_frac"];
+    if (hasSeries(runs, "main_vs_exploiters")) healthKeys.push("main_vs_exploiters");
+    else if (hasSeries(runs, "league_hardest_win_rate")) healthKeys.push("league_hardest_win_rate");
+    if (hasSeries(runs, "aux_opp_acc")) healthKeys.push("aux_opp_acc");
+  }
+
+  const sections = [];
+  const sCharts = strengthKeys.map(k => SPEC_BY_KEY.get(k)).filter(s => s && hasSeries(runs, s.key));
+  if (sCharts.length) {
+    sections.push({
+      title: "1. Is It Getting Stronger?",
+      subtitle: "Primary evaluation strength & progress benchmarks",
+      charts: sCharts,
+    });
+  }
+  const hCharts = healthKeys.map(k => SPEC_BY_KEY.get(k)).filter(s => s && hasSeries(runs, s.key));
+  if (hCharts.length) {
+    sections.push({
+      title: "2. Is Optimization Healthy?",
+      subtitle: "Critic fit, exploration, trust-region stability & league pressure",
+      charts: hCharts,
+    });
+  }
+  return sections;
+}
+
+function renderViewBar(runs) {
+  const bar = document.getElementById("viewBar");
+  const pills = document.getElementById("viewPills");
+  if (!runs.length) { bar.classList.add("hidden"); return; }
+  bar.classList.remove("hidden");
+
+  const items = [
+    { id: "signals", label: "Key Signals", count: null },
+    ...CHART_GROUPS.map(g => ({
+      id: g.id,
+      label: g.label,
+      count: g.charts.filter(c => hasSeries(runs, c.key)).length,
+    })),
+    { id: "all", label: "All Charts", count: null },
+  ];
+
+  pills.innerHTML = items.map(it => {
+    const empty = it.count === 0;
+    const countTxt = it.count != null && it.count > 0 ? ` (${it.count})` : "";
+    return `<button class="view-pill ${state.group === it.id ? "active" : ""} ${empty ? "empty-group" : ""}" data-group="${it.id}">${esc(it.label)}${countTxt}</button>`;
+  }).join("");
+
+  pills.querySelectorAll(".view-pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.group = btn.dataset.group;
+      localStorage.setItem("ppk_group", state.group);
+      renderCharts();
+    });
+  });
+}
+
+function renderCharts() {
+  const runs = selectedDetails();
+  const focus = getFocusRun(runs);
+  renderLegendBar(runs, focus);
+  renderHealthBanner(focus);
+  renderKpis(focus);
+  renderViewBar(runs);
+
+  const container = document.getElementById("chartsContainer");
+  if (!runs.length) {
+    container.innerHTML = `<div class="empty">Select one or more runs from the sidebar to inspect training progress.</div>`;
+    return;
+  }
+
+  state.chartMeta.clear();
+  let sections = [];
+  if (state.group === "signals") {
+    sections = buildKeySignalSections(runs, focus);
+  } else {
+    const groups = CHART_GROUPS.filter(g => state.group === "all" || state.group === g.id);
+    for (const g of groups) {
+      const activeCharts = g.charts.filter(spec => hasSeries(runs, spec.key));
+      if (activeCharts.length) {
+        sections.push({ title: g.title, subtitle: g.subtitle || "", charts: activeCharts });
+      }
+    }
+  }
+
+  let html = "";
+  for (const sec of sections) {
+    html += `
+      <div class="section-head">
+        <span class="section-title">${esc(sec.title)}</span>
+        ${sec.subtitle ? `<span class="section-sub">${esc(sec.subtitle)}</span>` : ""}
+      </div>
+      <div class="chart-grid">`;
+    for (const spec of sec.charts) {
+      let latestText = "";
+      if (runs.length === 1) {
+        const r = runs[0];
+        const v = r.latest[spec.key];
+        const b = r.health?.best?.[spec.key];
+        const d = r.health?.trends?.[spec.key];
+        const bits = [];
+        if (v != null) bits.push(`<strong style="color:${colorFor(r.name)}">${fmtNum(v, spec)}</strong>`);
+        if (d != null && spec.dir) {
+          const dStr = fmtDelta(d, spec);
+          const dCol = deltaClass(d, spec.dir) === "up" ? "var(--green)" : (deltaClass(d, spec.dir) === "down" ? "var(--red)" : "var(--muted)");
+          bits.push(`<span style="color:${dCol}">${dStr}</span>`);
+        }
+        if (b && v != null && Math.abs(b.val - v) > (spec.int ? 1 : 0.002)) {
+          bits.push(`<span>peak ${fmtNum(b.val, spec)}</span>`);
+        }
+        latestText = bits.join(" · ");
+      } else {
+        latestText = runs.map(r => {
+          const v = r.latest[spec.key];
+          return v != null ? `<span style="color:${colorFor(r.name)}">${fmtNum(v, spec)}</span>` : null;
+        }).filter(Boolean).join(" · ");
+      }
+      html += `
+        <div class="chart-card" data-key="${esc(spec.key)}">
+          <div class="chart-head">
+            <div class="chart-title-wrap">
+              <span class="chart-title">${esc(spec.title)}</span>
+              ${spec.goal ? `<span class="chart-goal">${esc(spec.goal)}</span>` : ""}
+            </div>
+            <span class="chart-latest">${latestText}</span>
+          </div>
+          <div class="canvas-wrap"><canvas data-key="${esc(spec.key)}"></canvas></div>
+        </div>`;
+    }
+    html += `</div>`;
+  }
+  container.innerHTML = html || `<div class="empty">No metric series recorded yet in this view for the selected runs.</div>`;
+
+  container.querySelectorAll("canvas").forEach(canvas => {
+    const spec = SPEC_BY_KEY.get(canvas.dataset.key);
+    drawRunChart(canvas, spec, runs, focus);
+    canvas.addEventListener("mousemove", e => onChartHover(canvas, e));
+    canvas.addEventListener("mouseleave", () => {
+      document.getElementById("tooltip").style.display = "none";
+      const meta = state.chartMeta.get(canvas);
+      if (meta && meta.hoverX != null) {
+        meta.hoverX = null;
+        renderSeriesCanvas(canvas, meta);
+      }
+    });
+  });
+}
+
+function drawRunChart(canvas, spec, runs, focus) {
   const seriesList = [];
-  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-
   for (const r of runs) {
     const xsRaw = r.series[state.xAxis] || r.series.update || [];
     const ysRaw = r.series[spec.key] || [];
@@ -720,29 +1204,103 @@ function drawChart(canvas, spec, runs) {
     }
     if (!xs.length) continue;
     const smoothYs = emaSmooth(ys, state.smooth);
-    for (let i = 0; i < xs.length; i++) {
-      if (xs[i] < xMin) xMin = xs[i];
-      if (xs[i] > xMax) xMax = xs[i];
-      if (ys[i] < yMin) yMin = ys[i];
-      if (ys[i] > yMax) yMax = ys[i];
-      if (smoothYs[i] < yMin) yMin = smoothYs[i];
-      if (smoothYs[i] > yMax) yMax = smoothYs[i];
+    seriesList.push({
+      name: r.name,
+      color: colorFor(r.name),
+      xs,
+      ys,
+      smoothYs,
+      isFocus: !focus || runs.length === 1 || r.name === focus.name,
+    });
+  }
+  if (!seriesList.length) return;
+
+  // Resolve dynamic reference line from focused run's config if configured (e.g. target_kl)
+  let resolvedSpec = spec;
+  if (spec.refFromCfg) {
+    const cfgVal = focus?.config?.[spec.refFromCfg];
+    resolvedSpec = { ...spec, ref: typeof cfgVal === "number" ? cfgVal : spec.refDefault };
+  }
+  drawSeriesCanvas(canvas, resolvedSpec, seriesList);
+}
+
+function drawSeriesCanvas(canvas, spec, seriesList) {
+  if (!seriesList.length) return;
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+  for (const s of seriesList) {
+    for (let i = 0; i < s.xs.length; i++) {
+      if (s.xs[i] < xMin) xMin = s.xs[i];
+      if (s.xs[i] > xMax) xMax = s.xs[i];
+      if (s.ys[i] < yMin) yMin = s.ys[i];
+      if (s.ys[i] > yMax) yMax = s.ys[i];
+      if (s.smoothYs[i] < yMin) yMin = s.smoothYs[i];
+      if (s.smoothYs[i] > yMax) yMax = s.smoothYs[i];
     }
-    seriesList.push({ name: r.name, color: colorFor(r.name), xs, ys, smoothYs });
   }
 
-  if (!seriesList.length) return;
-  if (spec.yRange) { yMin = Math.min(yMin, spec.yRange[0]); yMax = Math.max(yMax, spec.yRange[1]); }
-  if (spec.ref !== undefined && spec.ref >= yMin - 0.1 && spec.ref <= yMax + 0.1) {
-    yMin = Math.min(yMin, spec.ref); yMax = Math.max(yMax, spec.ref);
+  // Y range: if Auto Y is OFF and spec defines yRange (e.g. [0,1]), use full [0,1].
+  // If Auto Y is ON, zoom tightly to data with generous padding while clamping pct to [0, 1].
+  if (spec.yRange && !state.zoomY) {
+    yMin = Math.min(yMin, spec.yRange[0]);
+    yMax = Math.max(yMax, spec.yRange[1]);
+  } else {
+    const refWindow = Math.max(spec.pct ? 0.12 : 0, (yMax - yMin) * 1.5);
+    if (spec.ref !== undefined && Math.abs(spec.ref - (yMin + yMax) / 2) <= refWindow) {
+      yMin = Math.min(yMin, spec.ref);
+      yMax = Math.max(yMax, spec.ref);
+    }
+    if (yMax === yMin) {
+      const span = spec.pct ? 0.1 : Math.max(0.1, Math.abs(yMin) * 0.1);
+      yMin -= span; yMax += span;
+    } else {
+      const pad = (yMax - yMin) * 0.12;
+      yMin -= pad; yMax += pad;
+    }
+    if (spec.yRange) {
+      yMin = Math.max(spec.yRange[0], yMin);
+      yMax = Math.min(spec.yRange[1], yMax);
+    }
   }
   if (xMax === xMin) { xMin -= 1; xMax += 1; }
-  if (yMax === yMin) { yMin -= 0.1; yMax += 0.1; }
-  const yPad = (yMax - yMin) * 0.06;
-  if (!spec.yRange) { yMin -= yPad; yMax += yPad; }
 
+  const meta = { spec, xMin, xMax, yMin, yMax, pad: { l: 48, r: 14, t: 10, b: 24 }, seriesList, hoverX: null };
+  state.chartMeta.set(canvas, meta);
+  renderSeriesCanvas(canvas, meta);
+}
+
+function renderSeriesCanvas(canvas, meta) {
+  const { spec, xMin, xMax, yMin, yMax, pad, seriesList, hoverX } = meta;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const W = Math.max(100, Math.floor(rect.width));
+  const H = Math.max(100, Math.floor(rect.height));
+  meta.W = W; meta.H = H;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const pw = W - pad.l - pad.r;
+  const ph = H - pad.t - pad.b;
   const toX = x => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
   const toY = y => pad.t + (1 - (y - yMin) / (yMax - yMin)) * ph;
+
+  // Healthy / warning shaded bands inside plot area
+  if (spec.zones) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
+    for (const z of spec.zones) {
+      const z0 = Math.max(yMin, z.from);
+      const z1 = Math.min(yMax, z.to);
+      if (z1 > z0) {
+        const pyTop = toY(z1);
+        const pyBot = toY(z0);
+        ctx.fillStyle = z.color;
+        ctx.fillRect(pad.l, pyTop, pw, pyBot - pyTop);
+      }
+    }
+    ctx.restore();
+  }
 
   // Grid & axes
   ctx.strokeStyle = "#21262d";
@@ -757,7 +1315,8 @@ function drawChart(canvas, spec, runs) {
     const val = yMin + (yMax - yMin) * (i / yTicks);
     const y = toY(val);
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
-    let lbl = spec.pct ? Math.round(val * 100) + "%" : (spec.sci ? val.toExponential(1) : fmtCompact(val));
+    let lbl = spec.pct ? (Math.abs(yMax - yMin) < 0.15 ? (val * 100).toFixed(1) + "%" : Math.round(val * 100) + "%")
+      : (spec.sci ? val.toExponential(1) : fmtCompact(val));
     ctx.fillText(lbl, pad.l - 6, y);
   }
 
@@ -775,9 +1334,15 @@ function drawChart(canvas, spec, runs) {
   if (spec.ref !== undefined && spec.ref >= yMin && spec.ref <= yMax) {
     const ry = toY(spec.ref);
     ctx.save();
-    ctx.strokeStyle = "rgba(139,148,158,0.45)";
+    ctx.strokeStyle = spec.refFromCfg ? "rgba(210,153,34,0.6)" : "rgba(139,148,158,0.5)";
     ctx.setLineDash([4, 4]);
     ctx.beginPath(); ctx.moveTo(pad.l, ry); ctx.lineTo(W - pad.r, ry); ctx.stroke();
+    if (spec.refLabel) {
+      ctx.fillStyle = spec.refFromCfg ? "rgba(210,153,34,0.85)" : "rgba(139,148,158,0.8)";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(spec.refLabel, W - pad.r - 3, ry - 2);
+    }
     ctx.restore();
   }
 
@@ -788,8 +1353,8 @@ function drawChart(canvas, spec, runs) {
     const showRaw = state.smooth > 0 && s.xs.length > 5;
     if (showRaw) {
       ctx.strokeStyle = s.color;
-      ctx.globalAlpha = 0.22;
-      ctx.lineWidth = 1.2;
+      ctx.globalAlpha = s.isFocus ? 0.22 : 0.12;
+      ctx.lineWidth = 1.1;
       ctx.beginPath();
       for (let i = 0; i < s.xs.length; i++) {
         const px = toX(s.xs[i]), py = toY(s.ys[i]);
@@ -797,9 +1362,9 @@ function drawChart(canvas, spec, runs) {
       }
       ctx.stroke();
     }
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = s.isFocus ? 1 : 0.65;
     ctx.strokeStyle = s.color;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = s.isFocus ? 2.2 : 1.6;
     ctx.beginPath();
     const plotY = showRaw ? s.smoothYs : s.ys;
     for (let i = 0; i < s.xs.length; i++) {
@@ -813,14 +1378,41 @@ function drawChart(canvas, spec, runs) {
       ctx.fillStyle = s.color;
       for (let i = 0; i < s.xs.length; i++) {
         ctx.beginPath();
-        ctx.arc(toX(s.xs[i]), toY(plotY[i]), 2.5, 0, Math.PI * 2);
+        ctx.arc(toX(s.xs[i]), toY(plotY[i]), s.isFocus ? 2.6 : 2.0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
   }
-  ctx.restore();
 
-  state.chartMeta.set(canvas, { spec, xMin, xMax, yMin, yMax, pad, W, H, seriesList });
+  // Hover crosshair & highlighted points
+  if (hoverX != null) {
+    const cx = toX(hoverX);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = "rgba(230,237,243,0.3)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(cx, pad.t); ctx.lineTo(cx, H - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    for (const s of seriesList) {
+      const idx = nearestIdx(s.xs, hoverX);
+      const plotY = (state.smooth > 0 && s.xs.length > 5) ? s.smoothYs : s.ys;
+      const px = toX(s.xs[idx]), py = toY(plotY[idx]);
+      ctx.fillStyle = s.color;
+      ctx.strokeStyle = "#0d1117";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function nearestIdx(xs, xTarget) {
+  let best = 0, bestDist = Infinity;
+  for (let i = 0; i < xs.length; i++) {
+    const d = Math.abs(xs[i] - xTarget);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return best;
 }
 
 function onChartHover(canvas, ev) {
@@ -830,28 +1422,31 @@ function onChartHover(canvas, ev) {
   const rect = canvas.getBoundingClientRect();
   const mx = ev.clientX - rect.left;
   const { spec, xMin, xMax, pad, W, seriesList } = meta;
-  if (mx < pad.l || mx > W - pad.r) { tt.style.display = "none"; return; }
+  if (mx < pad.l || mx > W - pad.r) {
+    tt.style.display = "none";
+    if (meta.hoverX != null) { meta.hoverX = null; renderSeriesCanvas(canvas, meta); }
+    return;
+  }
   const xTarget = xMin + ((mx - pad.l) / (W - pad.l - pad.r)) * (xMax - xMin);
 
   const rows = [];
   for (const s of seriesList) {
-    let best = 0, bestDist = Infinity;
-    for (let i = 0; i < s.xs.length; i++) {
-      const d = Math.abs(s.xs[i] - xTarget);
-      if (d < bestDist) { bestDist = d; best = i; }
-    }
+    const best = nearestIdx(s.xs, xTarget);
     rows.push({
       name: s.name, color: s.color, x: s.xs[best],
       raw: s.ys[best], smooth: s.smoothYs[best], hasSmooth: state.smooth > 0 && s.xs.length > 5
     });
   }
+  meta.hoverX = rows[0]?.x ?? xTarget;
+  renderSeriesCanvas(canvas, meta);
+
   rows.sort((a, b) => b.raw - a.raw);
-  const xLabel = document.getElementById("xAxis").selectedOptions[0].text;
+  const xLabel = spec.key === "tourney_elo" ? "Update" : document.getElementById("xAxis").selectedOptions[0].text;
   tt.innerHTML = `
-    <div class="tt-x">${xLabel}: ${fmtCompact(rows[0]?.x)}</div>
+    <div class="tt-x">${esc(xLabel)}: ${fmtCompact(rows[0]?.x)}</div>
     ${rows.map(r => `
       <div class="tt-row">
-        <span class="tt-name"><span class="swatch" style="background:${r.color}"></span>${r.name}</span>
+        <span class="tt-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.name)}</span>
         <span>${fmtNum(r.hasSmooth ? r.smooth : r.raw, spec)}${r.hasSmooth ? ` <span style="color:var(--muted)">(${fmtNum(r.raw, spec)})</span>` : ""}</span>
       </div>
     `).join("")}
@@ -864,41 +1459,49 @@ function onChartHover(canvas, ev) {
 }
 
 function renderCompare() {
+  const vis = visibleRuns();
+  const hasVgc = vis.some(r => r.latest?.vs_heuristic_vgc != null);
+  const hasSpec = vis.some(r => r.latest?.vs_base != null);
+  const hasDistill = vis.some(r => r.latest?.vs_teacher != null);
+
   const cols = [
     { key: "name", label: "Run" },
+    { key: "health", label: "Health" },
     { key: "status", label: "Status" },
     { key: "update", label: "Progress" },
     { key: "arch", label: "Arch" },
     { key: "teams", label: "Teams" },
-    { key: "engine", label: "Engine" },
     { key: "battles", label: "Battles" },
     { key: "elo", label: "Elo" },
-    { key: "vs_random", label: "vs Random" },
-    { key: "vs_maxbp", label: "vs MaxBP" },
-    { key: "vs_heuristic", label: "vs Heuristic" },
+    { key: "vs_heuristic", label: "vs Heur" },
+    ...(hasVgc ? [{ key: "vs_heuristic_vgc", label: "vs VGC" }] : []),
     { key: "vs_anchor", label: "vs Anchor" },
-    { key: "vs_heuristic_random", label: "vs Heur(Rnd)" },
+    ...(hasSpec ? [{ key: "vs_base", label: "vs Base" }] : []),
+    ...(hasDistill ? [{ key: "vs_teacher", label: "vs Teach" }] : []),
+    { key: "vs_random", label: "vs Rnd" },
     { key: "explained_var", label: "Expl Var" },
-    { key: "aux_opp_acc", label: "Opp Acc" },
+    { key: "entropy", label: "Entropy" },
+    { key: "approx_kl", label: "KL" },
     { key: "collect_dps", label: "Dec/s" },
     { key: "panics", label: "Panics" },
   ];
 
+  const healthRank = { good: 3, warmup: 2, warn: 1, bad: 0 };
   const valOf = (r, k) => {
-    const l = r.latest || {}, c = r.config || {};
+    const l = r.latest || {};
     if (k === "name") return r.name;
+    if (k === "health") return healthRank[r.health?.level] ?? -1;
     if (k === "status") return r.status;
     if (k === "update") return r.update || 0;
-    if (k === "arch") return c.arch === "transformer" ? `xf-L${c.loops ?? 3}` : "mlp";
-    if (k === "teams") return (c.teams || "random") + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}%)` : "");
-    if (k === "engine") return (r.engine_commit || "").slice(0, 7);
+    if (k === "arch") return formatArch(r);
+    if (k === "teams") return formatTeams(r.config || {});
     if (k === "battles") return l.cum_battles ?? -1;
     if (k === "panics") return r.panics ?? 0;
     if (k === "mtime") return r.mtime ?? 0;
     return l[k] ?? -Infinity;
   };
 
-  const rows = visibleRuns().slice().sort((a, b) => {
+  const rows = vis.slice().sort((a, b) => {
     const va = valOf(a, state.sortCol), vb = valOf(b, state.sortCol);
     if (va < vb) return -state.sortDir;
     if (va > vb) return state.sortDir;
@@ -907,30 +1510,27 @@ function renderCompare() {
 
   const lt = document.getElementById("leaderTable");
   lt.innerHTML = `
-    <thead><tr>${cols.map(c => `<th data-col="${c.key}">${c.label}${state.sortCol === c.key ? (state.sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
+    <thead><tr>${cols.map(c => `<th data-col="${c.key}">${esc(c.label)}${state.sortCol === c.key ? (state.sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(r => {
-      const l = r.latest || {}, c = r.config || {};
-      const teamBase = c.teams === "mix" && c.meta_frac != null
-        ? `mix ${Math.round(c.meta_frac*100)}/${Math.round((1-c.meta_frac)*100)}`
-        : (c.teams || "random");
-      const teams = teamBase + (c.mutate_frac ? ` (${Math.round(c.mutate_frac*100)}% mut)` : "");
-      const arch = c.arch === "transformer" ? `xf L${c.loops ?? 3}` : "mlp";
+      const l = r.latest || {}, c = r.config || {}, h = r.health || { level: "warmup", headline: "" };
       return `<tr>
-        <td><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span>${r.name}</td>
-        <td><span class="badge ${r.status}">${r.status}</span></td>
+        <td><span class="swatch" style="background:${colorFor(r.name)};display:inline-block;margin-right:6px;vertical-align:middle"></span><a class="run-link" data-open="${esc(r.name)}">${esc(r.name)}</a></td>
+        <td><span class="verdict-pill ${esc(h.level)}" title="${esc(h.headline)}">${esc(VERDICT_LABEL[h.level] || h.level)}</span></td>
+        <td><span class="badge ${esc(r.status)}">${esc(r.status)}</span></td>
         <td>${r.update}/${r.target_updates ?? "?"}</td>
-        <td>${esc(arch)}</td>
-        <td>${teams}</td>
-        <td>${(r.engine_commit || "—").slice(0, 7)}</td>
+        <td>${esc(formatArch(r))}</td>
+        <td>${esc(formatTeams(c))}</td>
         <td>${fmtCompact(l.cum_battles)}</td>
         <td style="font-weight:600">${l.elo != null ? Math.round(l.elo) : "—"}</td>
-        <td>${fmtNum(l.vs_random, { pct: true })}</td>
-        <td>${fmtNum(l.vs_maxbp, { pct: true })}</td>
         <td>${fmtNum(l.vs_heuristic, { pct: true })}</td>
+        ${hasVgc ? `<td>${fmtNum(l.vs_heuristic_vgc, { pct: true })}</td>` : ""}
         <td>${fmtNum(l.vs_anchor, { pct: true })}</td>
-        <td>${fmtNum(l.vs_heuristic_random, { pct: true })}</td>
+        ${hasSpec ? `<td>${fmtNum(l.vs_base, { pct: true })}</td>` : ""}
+        ${hasDistill ? `<td>${fmtNum(l.vs_teacher, { pct: true })}</td>` : ""}
+        <td>${fmtNum(l.vs_random, { pct: true })}</td>
         <td>${l.explained_var != null ? l.explained_var.toFixed(3) : "—"}</td>
-        <td>${fmtNum(l.aux_opp_acc, { pct: true })}</td>
+        <td>${l.entropy != null ? l.entropy.toFixed(2) : "—"}</td>
+        <td>${fmtNum(l.approx_kl, { sci: true })}</td>
         <td>${fmtNum(l.collect_dps, { int: true })}</td>
         <td style="color:${r.panics ? "var(--red)" : "var(--muted)"}">${r.panics}</td>
       </tr>`;
@@ -941,6 +1541,19 @@ function renderCompare() {
       if (state.sortCol === c) state.sortDir *= -1;
       else { state.sortCol = c; state.sortDir = -1; }
       renderCompare();
+    });
+  });
+  lt.querySelectorAll(".run-link").forEach(link => {
+    link.addEventListener("click", async () => {
+      const name = link.dataset.open;
+      state.selected.add(name);
+      setFocusRun(name);
+      localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+      await ensureDetail(name);
+      state.tab = "charts";
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "charts"));
+      renderSidebar();
+      renderCurrentTab();
     });
   });
 
@@ -1032,8 +1645,6 @@ function renderTourney() {
   if (history.length >= 2) {
     histWrap.classList.remove("hidden");
     const canvas = document.getElementById("tourneyEloCanvas");
-    const xs = history.map(h => h.update);
-    // Plot the latest milestone Elo trajectory + reference lines for anchors/baselines
     const milestoneXs = [], milestoneYs = [];
     for (const h of history) {
       const mKey = `update_${String(h.update).padStart(4, "0")}`;
@@ -1042,7 +1653,7 @@ function renderTourney() {
     }
     const seriesList = [];
     if (milestoneXs.length >= 2) {
-      seriesList.push({ name: "Main Agent (latest)", color: "#58a6ff", xs: milestoneXs, ys: milestoneYs, smoothYs: milestoneYs });
+      seriesList.push({ name: "Main Agent (latest)", color: "#58a6ff", xs: milestoneXs, ys: milestoneYs, smoothYs: milestoneYs, isFocus: true });
     }
     const refNames = standings.filter(s => s.kind === "anchor" || s.name === "simple_heuristics" || s.name === "max_base_power").slice(0, 4);
     refNames.forEach((s, i) => {
@@ -1051,11 +1662,20 @@ function renderTourney() {
         if (h.ratings?.[s.name] != null) { rxs.push(h.update); rys.push(h.ratings[s.name]); }
       }
       if (rxs.length >= 2) {
-        seriesList.push({ name: s.name, color: PALETTE[(i + 1) % PALETTE.length], xs: rxs, ys: rys, smoothYs: rys });
+        seriesList.push({ name: s.name, color: PALETTE[(i + 1) % PALETTE.length], xs: rxs, ys: rys, smoothYs: rys, isFocus: false });
       }
     });
     if (seriesList.length) {
-      drawChart(canvas, { key: "tourney_elo", title: "Elo", int: true }, seriesList);
+      drawSeriesCanvas(canvas, { key: "tourney_elo", title: "Elo", int: true }, seriesList);
+      if (!canvas.dataset.hoverWired) {
+        canvas.dataset.hoverWired = "1";
+        canvas.addEventListener("mousemove", e => onChartHover(canvas, e));
+        canvas.addEventListener("mouseleave", () => {
+          document.getElementById("tooltip").style.display = "none";
+          const meta = state.chartMeta.get(canvas);
+          if (meta && meta.hoverX != null) { meta.hoverX = null; renderSeriesCanvas(canvas, meta); }
+        });
+      }
     }
   } else {
     histWrap.classList.add("hidden");
@@ -1114,7 +1734,7 @@ function renderLogs() {
   const sel = document.getElementById("logRunSelect");
   if (!state.runs.length) return;
   if (!state.logRun || !state.runs.some(r => r.name === state.logRun)) state.logRun = state.runs[0].name;
-  sel.innerHTML = state.runs.map(r => `<option value="${r.name}" ${r.name === state.logRun ? "selected" : ""}>${r.name} (${r.status})</option>`).join("");
+  sel.innerHTML = state.runs.map(r => `<option value="${esc(r.name)}" ${r.name === state.logRun ? "selected" : ""}>${esc(r.name)} (${esc(r.status)})</option>`).join("");
   const detail = state.details.get(state.logRun);
   const box = document.getElementById("logBox");
   if (!detail) { box.textContent = "Loading log..."; return; }
@@ -1126,6 +1746,8 @@ function renderLogs() {
 document.getElementById("xAxis").value = state.xAxis;
 document.getElementById("smoothSlider").value = String(state.smooth);
 document.getElementById("smoothVal").textContent = state.smooth.toFixed(2);
+document.getElementById("btnZoomY").classList.toggle("active", state.zoomY);
+document.getElementById("btnZoomY").textContent = state.zoomY ? "Auto Y" : "Full Y";
 
 document.getElementById("xAxis").addEventListener("change", e => {
   state.xAxis = e.target.value;
@@ -1138,8 +1760,11 @@ document.getElementById("smoothSlider").addEventListener("input", e => {
   localStorage.setItem("ppk_smooth", String(state.smooth));
   renderCharts();
 });
-document.getElementById("groupFilter").addEventListener("change", e => {
-  state.group = e.target.value;
+document.getElementById("btnZoomY").addEventListener("click", e => {
+  state.zoomY = !state.zoomY;
+  localStorage.setItem("ppk_zoomy", state.zoomY ? "1" : "0");
+  e.currentTarget.classList.toggle("active", state.zoomY);
+  e.currentTarget.textContent = state.zoomY ? "Auto Y" : "Full Y";
   renderCharts();
 });
 document.getElementById("filterInput").addEventListener("input", e => {
@@ -1153,13 +1778,24 @@ document.getElementById("btnHideSmoke").addEventListener("click", e => {
   renderSidebar();
   if (state.tab === "compare") renderCompare();
 });
+document.getElementById("btnSelectTop").addEventListener("click", async () => {
+  state.selected.clear();
+  const top = visibleRuns().slice(0, 3);
+  top.forEach(r => state.selected.add(r.name));
+  setFocusRun(top[0]?.name || null);
+  localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
+  await fetchAll();
+});
 document.getElementById("btnSelectAll").addEventListener("click", async () => {
-  visibleRuns().forEach(r => state.selected.add(r.name));
+  const vis = visibleRuns();
+  vis.forEach(r => state.selected.add(r.name));
+  if (!state.focusRun && vis.length) setFocusRun(vis[0].name);
   localStorage.setItem("ppk_selected", JSON.stringify([...state.selected]));
   await fetchAll();
 });
 document.getElementById("btnSelectNone").addEventListener("click", () => {
   state.selected.clear();
+  setFocusRun(null);
   localStorage.setItem("ppk_selected", "[]");
   renderSidebar();
   renderCurrentTab();
@@ -1184,8 +1820,7 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     state.tab = btn.dataset.tab;
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
     if (state.tab === "logs" && state.logRun && !state.details.has(state.logRun)) {
-      const res = await fetch(`/api/run/${encodeURIComponent(state.logRun)}`);
-      if (res.ok) state.details.set(state.logRun, await res.json());
+      await ensureDetail(state.logRun);
     }
     if (state.tab === "tourney" && state.tourneyName && !state.tourneyCache.has(state.tourneyName)) {
       const res = await fetch(`/api/tournament/${encodeURIComponent(state.tourneyName)}`);

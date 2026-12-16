@@ -12,6 +12,7 @@ process breakdown.
 import argparse
 import json
 import math
+import statistics
 import subprocess
 import time
 from http import HTTPStatus
@@ -26,20 +27,27 @@ RUNNING_WINDOW_S = 180.0  # consider a run active if metrics.jsonl updated withi
 
 SERIES_KEYS = (
     "update",
+    "chunk",
     "total_decisions",
     "elapsed_s",
     "lr",
     "decisions",
     "battles",
     "mean_turns",
+    "decision_limit",
     "collect_s",
     "train_s",
     "eval_s",
+    "epochs",
     "policy_loss",
     "value_loss",
     "entropy",
     "approx_kl",
     "magnet_kl",
+    "magnet_coef",
+    "spec_kl",
+    "spec_kl_coef",
+    "spec_frac",
     "clip_frac",
     "explained_var",
     "train_win_rate",
@@ -50,6 +58,18 @@ SERIES_KEYS = (
     "vs_previous",
     "vs_anchor",
     "vs_heuristic_random",
+    "vs_base",
+    "vs_base_ci95",
+    "victim_base_wr",
+    "shaping_scale",
+    "perish_songs",
+    "perish_kos",
+    "vs_teacher",
+    "vs_heur",
+    "kl",
+    "val_mse",
+    "top1_agree",
+    "opp_acc",
     "aux_opp",
     "aux_opp_acc",
     "aux_foe_item_acc",
@@ -61,7 +81,9 @@ SERIES_KEYS = (
     "aux_weather",
     "aux_terrain",
     "league_size",
+    "league_active",
     "league_hardest_win_rate",
+    "main_vs_specialists",
     "elo",
     "elo_ci95",
     "exploiter_cycle",
@@ -73,6 +95,32 @@ SERIES_KEYS = (
     "exploiter_s",
     "tourney_s",
     "panics",
+)
+
+# Metrics where we compute peak (best) and recent trend for quick health assessment.
+PEAK_KEYS_HIGH = (
+    "elo",
+    "vs_anchor",
+    "vs_heuristic_vgc",
+    "vs_heuristic",
+    "vs_heuristic_random",
+    "vs_maxbp",
+    "vs_random",
+    "vs_base",
+    "vs_teacher",
+    "vs_heur",
+    "top1_agree",
+    "explained_var",
+    "aux_opp_acc",
+    "aux_foe_item_acc",
+    "aux_foe_ability_acc",
+    "aux_foe_moves_r4",
+)
+
+PEAK_KEYS_LOW = (
+    "kl",
+    "val_mse",
+    "value_loss",
 )
 
 
@@ -120,6 +168,390 @@ def _count_lines(path: Path) -> int:
         return 0
 
 
+def _non_null_pairs(
+    steps: list[int | float | None], vals: list[int | float | None]
+) -> list[tuple[int | float, float]]:
+    out: list[tuple[int | float, float]] = []
+    for i, v in enumerate(vals):
+        if v is not None:
+            s = steps[i] if i < len(steps) and steps[i] is not None else i + 1
+            out.append((s, float(v)))
+    return out
+
+
+def _recent_median(vals: list[int | float | None], window: int = 5) -> float | None:
+    clean = [float(v) for v in vals if v is not None]
+    if not clean:
+        return None
+    return float(statistics.median(clean[-window:]))
+
+
+def _series_trend(pairs: list[tuple[int | float, float]]) -> float | None:
+    n = len(pairs)
+    if n < 2:
+        return None
+    ys = [y for _, y in pairs]
+    if n > 20:
+        cur = float(statistics.median(ys[-5:]))
+        prev_slice = ys[-15:-5] if n >= 15 else ys[:-5]
+        prev = float(statistics.median(prev_slice))
+        return cur - prev
+    if n >= 4:
+        cur = float(statistics.mean(ys[-2:]))
+        prev_slice = ys[-min(n, 5):-2]
+        prev = float(statistics.mean(prev_slice))
+        return cur - prev
+    return ys[-1] - ys[0]
+
+
+def _fmt_pct(v: float) -> str:
+    return f"{v * 100:.1f}%"
+
+
+def _fmt_signed_pct(v: float) -> str:
+    return f"{v * 100:+.1f}pp"
+
+
+def detect_run_kind(cfg: dict[str, Any], series: dict[str, list[int | float | None]]) -> str:
+    if cfg.get("chunks") is not None or any(v is not None for v in series.get("vs_teacher", [])):
+        return "distill"
+    if any(v is not None for v in series.get("chunk", [])) and not any(
+        v is not None for v in series.get("explained_var", [])
+    ):
+        return "distill"
+    if cfg.get("archetype") or any(v is not None for v in series.get("vs_base", [])):
+        return "specialist"
+    return "ppo"
+
+
+def assess_run_health(
+    cfg: dict[str, Any],
+    series: dict[str, list[int | float | None]],
+    latest: dict[str, int | float | None],
+    rows: int,
+    panics: int,
+) -> dict[str, Any]:
+    """Compute human-scannable health checks, peaks, and trends for a training run."""
+    run_kind = detect_run_kind(cfg, series)
+    steps = series.get("update") or []
+
+    best: dict[str, dict[str, Any]] = {}
+    trends: dict[str, float] = {}
+    for k in PEAK_KEYS_HIGH:
+        pairs = _non_null_pairs(steps, series.get(k, []))
+        if pairs:
+            step_b, val_b = max(pairs, key=lambda p: p[1])
+            best[k] = {"val": val_b, "update": step_b}
+            tr = _series_trend(pairs)
+            if tr is not None:
+                trends[k] = tr
+    for k in PEAK_KEYS_LOW:
+        pairs = _non_null_pairs(steps, series.get(k, []))
+        if pairs:
+            step_b, val_b = min(pairs, key=lambda p: p[1])
+            best[k] = {"val": val_b, "update": step_b}
+            tr = _series_trend(pairs)
+            if tr is not None:
+                trends[k] = tr
+
+    checks: list[dict[str, Any]] = []
+
+    if rows == 0:
+        return {
+            "kind": run_kind,
+            "level": "warmup",
+            "headline": "Starting — no metrics recorded yet",
+            "primary_metric": None,
+            "checks": [],
+            "best": best,
+            "trends": trends,
+        }
+
+    # 1. Strength / Progress check (picks strongest available benchmark for this run kind)
+    if run_kind == "distill":
+        primary_candidates = (
+            ("vs_teacher", "vs Teacher", "pct"),
+            ("vs_heur", "vs Heuristic", "pct"),
+            ("top1_agree", "Top-1 Agree", "pct"),
+        )
+    elif run_kind == "specialist":
+        primary_candidates = (
+            ("vs_base", "vs Base", "pct"),
+            ("victim_base_wr", "Train vs Base", "pct"),
+        )
+    else:
+        primary_candidates = (
+            ("elo", "Elo", "elo"),
+            ("vs_anchor", "vs Anchor", "pct"),
+            ("vs_heuristic_vgc", "vs Heur (VGC)", "pct"),
+            ("vs_heuristic", "vs Heuristic", "pct"),
+            ("vs_maxbp", "vs MaxBP", "pct"),
+            ("vs_random", "vs Random", "pct"),
+        )
+
+    primary_key: str | None = None
+    primary_label = ""
+    primary_fmt = "pct"
+    primary_pairs: list[tuple[int | float, float]] = []
+    # Prefer a benchmark with >= 2 points so we can judge trend; fall back to any 1-point benchmark.
+    for key, lbl, fmt in primary_candidates:
+        pairs = _non_null_pairs(steps, series.get(key, []))
+        if len(pairs) >= 2:
+            primary_key, primary_label, primary_fmt, primary_pairs = key, lbl, fmt, pairs
+            break
+    if primary_key is None:
+        for key, lbl, fmt in primary_candidates:
+            pairs = _non_null_pairs(steps, series.get(key, []))
+            if pairs:
+                primary_key, primary_label, primary_fmt, primary_pairs = key, lbl, fmt, pairs
+                break
+
+    if primary_key is None:
+        checks.append({
+            "id": "strength",
+            "label": "Strength",
+            "status": "info",
+            "value": "Pending eval",
+            "detail": "Waiting for the first evaluation checkpoint.",
+            "group": "eval",
+            "metric": "vs_heuristic",
+        })
+    elif len(primary_pairs) == 1:
+        val = primary_pairs[0][1]
+        v_str = f"{round(val)}" if primary_fmt == "elo" else _fmt_pct(val)
+        checks.append({
+            "id": "strength",
+            "label": primary_label,
+            "status": "info",
+            "value": v_str,
+            "detail": f"First {primary_label} eval recorded ({v_str}); need 2+ evals for trend.",
+            "group": "eval",
+            "metric": primary_key,
+        })
+    else:
+        ys = [y for _, y in primary_pairs]
+        cur_val = ys[-1]
+        recent_val = float(statistics.mean(ys[-2:])) if len(ys) >= 3 else cur_val
+        peak_val = max(ys)
+        drop = peak_val - recent_val
+        delta = _series_trend(primary_pairs) or 0.0
+
+        if primary_fmt == "elo":
+            v_str = f"{round(cur_val)} ({delta:+.0f})"
+            if drop > 45 and delta < -15:
+                st, det = "bad", f"Elo dropped {drop:.0f} below peak ({peak_val:.0f})."
+            elif drop > 25:
+                st, det = "warn", f"Elo {drop:.0f} below peak ({peak_val:.0f}); watch for regression."
+            elif delta >= 8:
+                st, det = "good", f"Climbing steadily (peak {peak_val:.0f})."
+            else:
+                st, det = "good", f"Holding near peak ({peak_val:.0f})."
+        else:
+            v_str = f"{_fmt_pct(cur_val)} ({_fmt_signed_pct(delta)})"
+            if drop > 0.07 and delta < -0.02:
+                st, det = "bad", f"{primary_label} dropped {_fmt_pct(drop)} below peak ({_fmt_pct(peak_val)})."
+            elif drop > 0.04:
+                st, det = "warn", f"{primary_label} is {_fmt_pct(drop)} below peak ({_fmt_pct(peak_val)})."
+            elif delta >= 0.015:
+                st, det = "good", f"{primary_label} climbing (peak {_fmt_pct(peak_val)})."
+            else:
+                st, det = "good", f"{primary_label} holding near peak ({_fmt_pct(peak_val)})."
+
+        # Extra check: if vs_previous is consistently below 44% across last 2 evals, flag drift.
+        prev_pairs = _non_null_pairs(steps, series.get("vs_previous", []))
+        if len(prev_pairs) >= 2 and st == "good":
+            prev_recent = float(statistics.mean(y for _, y in prev_pairs[-2:]))
+            if prev_recent < 0.44:
+                st = "warn"
+                det += f" Recent vs_previous is low ({_fmt_pct(prev_recent)})."
+
+        checks.append({
+            "id": "strength",
+            "label": primary_label,
+            "status": st,
+            "value": v_str,
+            "detail": det,
+            "group": "eval",
+            "metric": primary_key,
+        })
+
+    # 2. Optimization / Diagnostics checks
+    if run_kind == "distill":
+        top1 = _recent_median(series.get("top1_agree", []), 3)
+        kl = _recent_median(series.get("kl", []), 3)
+        if top1 is not None or kl is not None:
+            kl_pairs = _non_null_pairs(steps, series.get("kl", []))
+            kl_tr = _series_trend(kl_pairs) if len(kl_pairs) >= 2 else None
+            val_bits = []
+            if top1 is not None:
+                val_bits.append(f"top1 {_fmt_pct(top1)}")
+            if kl is not None:
+                val_bits.append(f"KL {kl:.3f}")
+            if kl_tr is not None and kl_tr > 0.15:
+                st, det = "warn", f"Distillation KL rising ({kl_tr:+.3f}); check DAgger switch or LR."
+            elif top1 is not None and rows >= 5 and top1 < 0.35:
+                st, det = "warn", f"Low top-1 teacher agreement ({_fmt_pct(top1)})."
+            else:
+                st, det = "good", "Student tracking teacher policy cleanly."
+            checks.append({
+                "id": "distill",
+                "label": "Distill Fit",
+                "status": st,
+                "value": " · ".join(val_bits),
+                "detail": det,
+                "group": "ppo",
+                "metric": "top1_agree",
+            })
+    else:
+        # Critic / Explained Variance
+        ev = _recent_median(series.get("explained_var", []), 5)
+        if ev is not None:
+            if rows < 10 and ev < 0.35:
+                st, det = "info", f"Critic warming up (recent median EV {ev:.2f})."
+            elif ev >= 0.35:
+                st, det = "good", f"Value head tracks returns well (median EV {ev:.2f}, healthy ≥ 0.35)."
+            elif ev >= 0.10:
+                st, det = "warn", f"Weak critic signal (median EV {ev:.2f}; target ≥ 0.35)."
+            else:
+                st, det = "bad", f"Value collapse / uncalibrated critic (median EV {ev:.2f} < 0.10)."
+            checks.append({
+                "id": "critic",
+                "label": "Critic (EV)",
+                "status": st,
+                "value": f"{ev:.2f}",
+                "detail": det,
+                "group": "ppo",
+                "metric": "explained_var",
+            })
+
+        # Entropy
+        ent = _recent_median(series.get("entropy", []), 5)
+        if ent is not None:
+            if ent < 0.20:
+                st, det = "bad", f"Entropy collapse ({ent:.2f} < 0.20) — policy nearly deterministic."
+            elif ent < 0.45:
+                st, det = "warn", f"Low entropy ({ent:.2f} < 0.45) — exploration narrowing."
+            else:
+                st, det = "good", f"Healthy exploration (recent median entropy {ent:.2f})."
+            checks.append({
+                "id": "entropy",
+                "label": "Entropy",
+                "status": st,
+                "value": f"{ent:.2f}",
+                "detail": det,
+                "group": "ppo",
+                "metric": "entropy",
+            })
+
+        # KL & Clip stability
+        kl = _recent_median(series.get("approx_kl", []), 5)
+        clip = _recent_median(series.get("clip_frac", []), 5)
+        target_kl = _clean_num(cfg.get("target_kl")) or 0.05
+        if kl is not None or clip is not None:
+            kl_s = f"KL {kl:.4f}" if kl is not None else ""
+            clip_s = f"clip {_fmt_pct(clip)}" if clip is not None else ""
+            val_str = " · ".join(x for x in (kl_s, clip_s) if x)
+            if (kl is not None and kl > target_kl) or (clip is not None and clip > 0.30):
+                st = "bad"
+                det = f"Updates unstable (KL {kl or 0:.4f} vs target {target_kl:.3f}, clip {_fmt_pct(clip or 0)})."
+            elif (kl is not None and kl > target_kl * 0.55) or (clip is not None and clip > 0.20):
+                st = "warn"
+                det = f"Elevated step size (KL {kl or 0:.4f}, clip {_fmt_pct(clip or 0)}); consider lower LR."
+            else:
+                st = "good"
+                det = f"Updates safely inside PPO trust region (target KL {target_kl:.3f})."
+            checks.append({
+                "id": "stability",
+                "label": "PPO Stability",
+                "status": st,
+                "value": val_str,
+                "detail": det,
+                "group": "ppo",
+                "metric": "approx_kl",
+            })
+
+    # 3. League / Exploiter pressure (when active)
+    m_exp = _recent_median(series.get("main_vs_exploiters", []), 5)
+    l_hard = _recent_median(series.get("league_hardest_win_rate", []), 5)
+    if m_exp is not None or l_hard is not None:
+        key_l = "main_vs_exploiters" if m_exp is not None else "league_hardest_win_rate"
+        wr = m_exp if m_exp is not None else l_hard
+        lbl = "vs Exploiters" if m_exp is not None else "League Hardest"
+        assert wr is not None
+        if wr < 0.30:
+            st, det = "bad", f"Main is being heavily exploited ({lbl} {_fmt_pct(wr)} < 30%)."
+        elif wr < 0.42:
+            st, det = "warn", f"Vulnerable to tough opponent ({lbl} {_fmt_pct(wr)} < 42%)."
+        else:
+            st, det = "good", f"Holding up against league ({lbl} {_fmt_pct(wr)})."
+        checks.append({
+            "id": "league",
+            "label": lbl,
+            "status": st,
+            "value": _fmt_pct(wr),
+            "detail": det,
+            "group": "league",
+            "metric": key_l,
+        })
+
+    # 4. Engine & Battle Integrity (panics + decision_limit stalls)
+    dec_lim_vals = [float(v) for v in series.get("decision_limit", [])[-10:] if v is not None]
+    bat_vals = [float(v) for v in series.get("battles", [])[-10:] if v is not None]
+    stall_rate = (sum(dec_lim_vals) / sum(bat_vals)) if (dec_lim_vals and sum(bat_vals) > 0) else 0.0
+    if panics > 5:
+        st, val_i, det = "bad", f"{panics} panics", f"{panics} engine panics logged — inspect panics.jsonl."
+    elif panics > 0:
+        st, val_i, det = "warn", f"{panics} panic{'s' if panics != 1 else ''}", f"{panics} engine panic(s) logged."
+    elif stall_rate > 0.02:
+        st, val_i, det = "warn", f"{_fmt_pct(stall_rate)} stalls", "Over 2% of recent battles hit max_decisions."
+    else:
+        st, val_i, det = "good", "0 panics", "No engine panics or stalled battles."
+    checks.append({
+        "id": "integrity",
+        "label": "Engine",
+        "status": st,
+        "value": val_i,
+        "detail": det,
+        "group": "perf",
+        "metric": "mean_turns",
+    })
+
+    # Aggregate overall verdict & concise headline
+    bad_checks = [c for c in checks if c["status"] == "bad"]
+    warn_checks = [c for c in checks if c["status"] == "warn"]
+    strength_chk = next((c for c in checks if c["id"] == "strength"), None)
+
+    if bad_checks:
+        level = "bad"
+        reasons = ", ".join(c["label"] for c in bad_checks[:2])
+        headline = f"Needs attention — {reasons}"
+    elif warn_checks:
+        level = "warn"
+        reasons = ", ".join(c["label"] for c in warn_checks[:2])
+        headline = f"Watch — {reasons}"
+    elif rows < 5 and (strength_chk is None or strength_chk["status"] == "info"):
+        level = "warmup"
+        headline = "Warming up — collecting initial evaluations"
+    else:
+        level = "good"
+        if strength_chk and "climbing" in strength_chk["detail"].lower():
+            headline = f"Looking good — {strength_chk['label']} climbing, diagnostics healthy"
+        elif strength_chk and strength_chk["status"] == "good":
+            headline = f"Healthy — {strength_chk['label']} near peak, diagnostics clean"
+        else:
+            headline = "Healthy — optimization clean, awaiting more evals"
+
+    return {
+        "kind": run_kind,
+        "level": level,
+        "headline": headline,
+        "primary_metric": primary_key,
+        "checks": checks,
+        "best": best,
+        "trends": trends,
+    }
+
+
 class RunStore:
     """Read-only, mtime-cached index of training runs and Showdown benchmarks."""
 
@@ -130,11 +562,11 @@ class RunStore:
     def _load_metrics(self, run_dir: Path) -> dict[str, Any]:
         metrics_path = run_dir / "metrics.jsonl"
         if not metrics_path.is_file():
-            return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}}
+            return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}, "sec_per_update": None}
         try:
             st = metrics_path.stat()
         except OSError:
-            return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}}
+            return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}, "sec_per_update": None}
         cached = self._metrics_cache.get(metrics_path)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
@@ -151,7 +583,7 @@ class RunStore:
         try:
             text = metrics_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}}
+            return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}, "sec_per_update": None}
 
         for line in text.splitlines():
             line = line.strip()
@@ -166,6 +598,8 @@ class RunStore:
             rows += 1
             for k in SERIES_KEYS:
                 v = _clean_num(rec.get(k))
+                if k == "update" and v is None:
+                    v = _clean_num(rec.get("chunk"))
                 cols[k].append(v)
                 if v is not None:
                     latest[k] = v
@@ -211,6 +645,8 @@ class RunStore:
         m = self._load_metrics(run_dir)
         latest = m["latest"]
         target_updates = _clean_num(cfg.get("updates"))
+        if target_updates is None:
+            target_updates = _clean_num(cfg.get("chunks"))
         cur_update = latest.get("update") or 0
         age_s = (now - m["mtime"]) if m["mtime"] > 0 else float("inf")
 
@@ -226,8 +662,10 @@ class RunStore:
             eta_s = max(0.0, (target_updates - cur_update) * m["sec_per_update"])
 
         panics_logged = max(int(latest.get("total_panics") or 0), _count_lines(run_dir / "panics.jsonl"))
+        health = assess_run_health(cfg, m["series"], latest, m["rows"], panics_logged)
         return {
             "name": run_dir.name,
+            "kind": health["kind"],
             "status": status,
             "started": cfg_file.get("started") or "",
             "host": cfg_file.get("host") or "",
@@ -242,6 +680,7 @@ class RunStore:
             "config": cfg,
             "latest": latest,
             "panics": panics_logged,
+            "health": health,
         }
 
     def list_all(self) -> dict[str, Any]:
