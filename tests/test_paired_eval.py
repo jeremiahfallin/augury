@@ -11,8 +11,17 @@ import ppk_py
 import pytest
 
 from ppokemon_rl.agent import Agent, AgentConfig
-from ppokemon_rl.arena import Arena, PolicyPlayer, RandomPlayer, summarize_match
+from ppokemon_rl.arena import (
+    Arena,
+    PolicyPlayer,
+    RandomPlayer,
+    merge_match_results,
+    split_paired_battles,
+    strip_cli_flags,
+    summarize_match,
+)
 from ppokemon_rl.evaluate import play_match
+from ppokemon_rl.ppo import Config as PPOConfig
 from ppokemon_rl.search import MatrixSearcher, SearchConfig, eval_search_match
 from ppokemon_rl.showdown import paired_team_index, summarize_showdown_results, team_fingerprint
 from ppokemon_rl.teams import build_team_pool
@@ -234,3 +243,105 @@ def test_showdown_paired_fingerprints_and_foulplay_index_parity():
                 assert fp_paired_team_index(seed, pair_idx, slot, weights) == paired_team_index(
                     seed, pair_idx, slot, weights
                 )
+
+
+def test_split_paired_battles_and_strip_cli_flags():
+    assert split_paired_battles(1000, 4, paired=True) == [250, 250, 250, 250]
+    assert split_paired_battles(1000, 3, paired=True) == [334, 334, 332]
+    assert split_paired_battles(6, 4, paired=True) == [2, 2, 2]
+    assert split_paired_battles(7, 2, paired=True) == [5, 2]
+    assert split_paired_battles(1000, 4, paired=False) == [250, 250, 250, 250]
+    assert split_paired_battles(0, 4, paired=True) == []
+
+    argv = ["ckpt.pt", "--battles", "1000", "--workers=4", "--search", "--seed", "1001", "--teams=meta"]
+    stripped = strip_cli_flags(argv, {"--battles", "--workers", "--seed"})
+    assert stripped == ["ckpt.pt", "--search", "--teams=meta"]
+
+
+def test_merge_match_results_exact_paired_ci():
+    w1_scores = {0: [1.0, 1.0], 1: [1.0, 0.0], 2: [1.0, 0.0]}
+    w2_scores = {0: [1.0, 1.0], 1: [0.0, 1.0], 2: [0.0, 0.0]}
+    w1 = {
+        **summarize_match(4, 2, 0, pair_scores=w1_scores, paired=True),
+        "_pair_means": [1.0, 0.5, 0.5],
+        "decisions": 30,
+        "avg_ms_per_decision": 100.0,
+        "avg_leaves_per_decision": 500.0,
+        "seconds": 12.0,
+    }
+    w2 = {
+        **summarize_match(3, 3, 0, pair_scores=w2_scores, paired=True),
+        "_pair_means": [1.0, 0.5, 0.0],
+        "decisions": 10,
+        "avg_ms_per_decision": 200.0,
+        "avg_leaves_per_decision": 900.0,
+        "seconds": 10.0,
+    }
+    merged = merge_match_results([w1, w2], wall_seconds=12.5)
+    combined_scores = {**w1_scores, **{k + 3: v for k, v in w2_scores.items()}}
+    expected = summarize_match(7, 5, 0, pair_scores=combined_scores, paired=True)
+    assert merged["battles"] == 12
+    assert merged["win_rate"] == pytest.approx(expected["win_rate"])
+    assert merged["ci95"] == pytest.approx(expected["ci95"])
+    assert merged["pairs"] == 6
+    assert merged["pair_wins"] == 2 and merged["pair_splits"] == 3 and merged["pair_losses"] == 1
+    assert merged["avg_ms_per_decision"] == pytest.approx(125.0)
+    assert merged["avg_leaves_per_decision"] == pytest.approx(600.0)
+    assert merged["seconds"] == pytest.approx(12.5)
+
+
+def test_eval_defaults_at_least_1000():
+    assert PPOConfig().eval_battles >= 1000
+
+
+def test_showdown_parallel_helpers(tmp_path: Path):
+    import json
+    from ppokemon_rl import showdown as sd
+
+    assert sd.DEFAULT_SHOWDOWN_BATTLES >= 1000
+    assert sd.resolve_challenge_targets("hibiki", 0) == ["hibiki1", "hibiki2", "hibiki3", "hibiki4"]
+    assert sd.resolve_challenge_targets("hibiki1", 0) == ["hibiki1"]
+    assert sd.resolve_challenge_targets("hibiki1", 4) == ["hibiki1", "hibiki2", "hibiki3", "hibiki4"]
+    assert sd.resolve_challenge_targets("hibiki1,hibiki2,hibiki3", 0) == ["hibiki1", "hibiki2", "hibiki3"]
+    assert sd.challenge_label(["hibiki1", "hibiki2", "hibiki3", "hibiki4"]) == "hibikix4"
+    assert sd.resolve_showdown_workers("", 0, 1000, search=True) == ([], 4)
+    assert sd.resolve_showdown_workers("", 0, 1000, search=False) == ([], 1)
+
+    w1 = tmp_path / "_workers" / "w1"
+    w2 = tmp_path / "_workers" / "w2"
+    w1.mkdir(parents=True)
+    w2.mkdir(parents=True)
+    rows1 = [
+        {"battle": "b1", "won": True, "failure": None, "our_team_hash": "a1", "opp_team_hash": "b1"},
+        {"battle": "b2", "won": False, "failure": None, "our_team_hash": "b1", "opp_team_hash": "a1"},
+    ]
+    rows2 = [
+        {"battle": "b3", "won": True, "failure": None, "our_team_hash": "a2", "opp_team_hash": "b2"},
+        {"battle": "b4", "won": True, "failure": None, "our_team_hash": "b2", "opp_team_hash": "a2"},
+    ]
+    (w1 / "battles.jsonl").write_text("\n".join(json.dumps(r) for r in rows1) + "\n", encoding="utf-8")
+    (w2 / "battles.jsonl").write_text("\n".join(json.dumps(r) for r in rows2) + "\n", encoding="utf-8")
+    (w1 / "summary.json").write_text(json.dumps({
+        "counted": 2, "wins": 1, "losses": 1, "ties": 0, "desyncs": 0,
+        "search_decisions": 20, "avg_search_ms": 100.0, "avg_search_leaves": 500.0,
+        "poke_env_parse_errors": {"ours": 0}, "seconds": 10.0,
+    }), encoding="utf-8")
+    (w2 / "summary.json").write_text(json.dumps({
+        "counted": 2, "wins": 2, "losses": 0, "ties": 0, "desyncs": 0,
+        "search_decisions": 20, "avg_search_ms": 200.0, "avg_search_leaves": 700.0,
+        "poke_env_parse_errors": {"ours": 1}, "seconds": 12.0,
+    }), encoding="utf-8")
+    merged = sd.merge_showdown_worker_outputs(
+        tmp_path,
+        [w1, w2],
+        [{"worker": 1, "opponent": "hibiki1", "seed": 1001, "rc": 0},
+         {"worker": 2, "opponent": "hibiki2", "seed": 1002, "rc": 0}],
+        wall_s=12.3,
+    )
+    assert merged["counted"] == 4 and merged["wins"] == 3 and merged["losses"] == 1
+    assert merged["pairs"] == 2 and merged["pair_wins"] == 1 and merged["pair_splits"] == 1
+    assert merged["paired_ci"] is True
+    assert merged["avg_search_ms"] == pytest.approx(150.0)
+    assert merged["avg_search_leaves"] == pytest.approx(600.0)
+    assert merged["poke_env_parse_errors"] == {"ours": 1}
+    assert len((tmp_path / "battles.jsonl").read_text(encoding="utf-8").splitlines()) == 4

@@ -1,7 +1,13 @@
 """Benchmark an agent against Showdown bots on a local server (see `showdown.py`).
 
-    uv run --group showdown ppk-showdown runs/<run>/latest.pt --opponent heuristic --battles 200
+    uv run --group showdown ppk-showdown runs/<run>/latest.pt --opponent heuristic
+    uv run --group showdown ppk-showdown runs/<run>/latest.pt --challenge hibiki --teams runs/hibiki_pool_regmd.json --search
     uv run --group showdown ppk-showdown random --opponent maxbp --battles 20    # the bridge alone
+
+Defaults to 1,000 paired battles (`--battles 1000`). Multiple parallel workers (`--workers`) shard
+paired battles across separate processes (and across `hibiki1..hibikiN` when challenging a worker
+pool via `--challenge hibiki` or `--challenge hibiki1,hibiki2,...`) and merge all outcomes into one
+`battles.jsonl` and `summary.json` with exact paired 95% CIs.
 
 Our agent plays as a poke-env player named `ppk...`, deciding from the engine battle the
 server's `|ppkmirror|` messages keep in step. The opponent is a poke-env baseline that plays
@@ -23,6 +29,9 @@ import logging
 import math
 import random
 import secrets
+import subprocess
+import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -38,7 +47,7 @@ from poke_env.teambuilder import Teambuilder
 
 from .actions import encode_env_actions
 from .agent import load_agent
-from .arena import PolicyPlayer
+from .arena import PolicyPlayer, split_paired_battles, strip_cli_flags
 from .bring_value import load_bring_model
 from .cts import SingleEnvCTSTracker
 from .cts_belief import load_belief_model
@@ -46,12 +55,18 @@ from .engine import active_format_id, engine_commit, random_seed
 from .features import check_engine
 from .search import MatrixSearcher, SearchConfig
 from .showdown import (
+    DEFAULT_SHOWDOWN_BATTLES,
+    DEFAULT_SHOWDOWN_WORKERS,
     Mirror,
     MirrorError,
     canonical_request,
+    challenge_label,
+    merge_showdown_worker_outputs,
     pack_team,
     paired_team_index,
     parse_mirror_line,
+    resolve_challenge_targets,
+    resolve_showdown_workers,
     summarize_showdown_results,
     team_fingerprint,
     validator_refuses,
@@ -61,6 +76,8 @@ from .teams import META_POOL_PATH, REGMD_META_POOL_PATH, active_meta_pool_path, 
 
 FORMAT = active_format_id()
 DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
+DEFAULT_BATTLES = DEFAULT_SHOWDOWN_BATTLES
+DEFAULT_PARALLEL_WORKERS = DEFAULT_SHOWDOWN_WORKERS
 OPPONENTS = {"random": RandomPlayer, "maxbp": MaxBasePowerPlayer, "heuristic": SimpleHeuristicsPlayer}
 
 Decide = Callable[[ppk_py.Env, int, list[str]], str]
@@ -575,18 +592,150 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
 summarize = summarize_showdown_results
 
 
+def _stream_prefixed(pipe, prefix: str) -> None:
+    try:
+        for line in pipe:
+            print(f"{prefix} {line}", end="", flush=True)
+    finally:
+        pipe.close()
+
+
+def _run_parallel_showdown(
+    args: argparse.Namespace,
+    targets: list[str],
+    shards: list[int],
+    opp_label: str,
+    out: Path,
+    raw_argv: list[str],
+) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    workers_root = out / "_workers"
+    workers_root.mkdir(parents=True, exist_ok=True)
+
+    base_argv = strip_cli_flags(
+        raw_argv,
+        {"--workers", "--battles", "--seed", "--out", "--challenge", "--username", "--search-threads"},
+    )
+    per_worker_threads = args.search_threads or max(2, 16 // len(shards))
+
+    procs: list[subprocess.Popen] = []
+    threads: list[threading.Thread] = []
+    worker_dirs: list[Path] = []
+    worker_meta: list[dict] = []
+
+    print(
+        f"Launching {len(shards)} parallel Showdown workers for {sum(shards)} battles "
+        f"({shards}) vs {targets or args.opponent} -> {out}",
+        flush=True,
+    )
+    t0 = time.time()
+    try:
+        for i, shard_battles in enumerate(shards):
+            w_idx = i + 1
+            w_seed = args.seed + i
+            w_dir = workers_root / f"w{w_idx}"
+            cmd = [
+                sys.executable, "-m", "ppokemon_rl.showdown_bench",
+                *base_argv,
+                "--workers", "1",
+                "--battles", str(shard_battles),
+                "--seed", str(w_seed),
+                "--out", str(w_dir),
+            ]
+            w_opp = args.opponent
+            if targets:
+                w_opp = targets[i]
+                cmd.extend(["--challenge", w_opp])
+            if args.username:
+                cmd.extend(["--username", f"{args.username}w{w_idx}"])
+            if args.search:
+                cmd.extend(["--search-threads", str(per_worker_threads)])
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            procs.append(proc)
+            worker_dirs.append(w_dir)
+            worker_meta.append({"worker": w_idx, "opponent": w_opp, "seed": w_seed, "target_battles": shard_battles})
+            th = threading.Thread(target=_stream_prefixed, args=(proc.stdout, f"[w{w_idx}:{w_opp}]"), daemon=True)
+            th.start()
+            threads.append(th)
+
+        rcs = [p.wait() for p in procs]
+        for th in threads:
+            th.join(timeout=5.0)
+    except KeyboardInterrupt:
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        raise
+
+    for meta, rc in zip(worker_meta, rcs):
+        meta["rc"] = rc
+
+    wall_s = time.time() - t0
+    base_cfg: dict = {}
+    for w_dir in worker_dirs:
+        cfg_path = w_dir / "config.json"
+        if cfg_path.is_file():
+            base_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            break
+    base_cfg.update({
+        "checkpoint": args.checkpoint,
+        "opponent": opp_label,
+        "opponents": targets or [args.opponent],
+        "teams": args.teams,
+        "paired": args.paired,
+        "battles": sum(shards),
+        "workers": len(shards),
+        "seed": args.seed,
+        "seeds": [args.seed + i for i in range(len(shards))],
+        "server": args.server,
+    })
+    (out / "config.json").write_text(json.dumps(base_cfg, indent=1))
+
+    s = merge_showdown_worker_outputs(out, worker_dirs, worker_meta, wall_s)
+    (out / "summary.json").write_text(json.dumps(s, indent=1))
+
+    failed = [m["worker"] for m in worker_meta if m["rc"] != 0]
+    fail_note = f"; WARN workers {failed} exited nonzero" if failed else ""
+    search_info = (f"; search {s['avg_search_ms']:.1f} ms/dec ({s['avg_search_leaves']:.0f} leaves)"
+                   if "avg_search_ms" in s else "")
+    pair_info = (f" [pairs {s['pair_wins']}W-{s['pair_splits']}S-{s['pair_losses']}L]"
+                 if s.get("pairs") else "")
+    print(f"{args.checkpoint} vs {opp_label} ({len(shards)} workers): {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
+          f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}{pair_info}; "
+          f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
+          f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; "
+          f"{s['seconds']} s{search_info}{fail_note}", flush=True)
+    if all(rc != 0 for rc in rcs) and s["counted"] == 0:
+        raise SystemExit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("checkpoint", help="a checkpoint, or 'random' for a random legal choice")
     ap.add_argument("--opponent", choices=sorted(OPPONENTS), default="heuristic")
-    ap.add_argument("--challenge", default="", help="external Showdown username to challenge instead of --opponent")
+    ap.add_argument("--challenge", default="",
+                    help="external Showdown username(s) to challenge (single name, comma list 'hibiki1,hibiki2,...', "
+                         "or prefix 'hibiki' to auto-expand to hibiki1..hibiki4)")
     ap.add_argument("--format", default=FORMAT, help="Showdown battle format (e.g. append '@@@Force Open Team Sheets')")
     ap.add_argument("--username", default="", help="our Showdown username (must start with 'ppk' for mirror patch)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', or a JSON team pool path")
     ap.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True,
                     help="swap teams across paired battles so both sides play each matchup")
-    ap.add_argument("--battles", type=int, default=100)
-    ap.add_argument("--concurrent", type=int, default=0, help="battles at once (default 1 for --challenge, 8 otherwise)")
+    ap.add_argument("--battles", type=int, default=DEFAULT_BATTLES,
+                    help=f"total battles to play (default {DEFAULT_BATTLES})")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="parallel worker processes (0 = auto: len(--challenge) / 4 for bare prefix or --search vs builtin, 1 otherwise)")
+    ap.add_argument("--concurrent", type=int, default=0, help="battles at once per worker (default 1 for --challenge/--search, 8 otherwise)")
     ap.add_argument("--stall-seconds", type=float, default=180.0, help="abort if no battle finishes in this many seconds")
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
@@ -625,7 +774,8 @@ def main() -> None:
     ap.add_argument("--bring-ckpt", default="", help="optional dedicated CTS BringValueTransformer checkpoint for Team Preview")
     ap.add_argument("--bring-mode", choices=("marginal", "nash"), default="marginal", help="Team Preview selection mode for --bring-ckpt")
     ap.add_argument("--bring-temp", type=float, default=0.25, help="z-scored Boltzmann temperature for --bring-ckpt (0 = argmax)")
-    ap.add_argument("--search-threads", type=int, default=8, help="Rust VecEnv threads for parallel search")
+    ap.add_argument("--search-threads", type=int, default=0,
+                    help="Rust VecEnv threads for parallel search (0 = 8 for 1 worker, auto-scaled for multi-worker)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--save-replays", choices=("none", "losses", "all"), default="none",
                     help="save deterministic mirror.record() JSON replays under <out>/replays/")
@@ -635,8 +785,23 @@ def main() -> None:
     args = ap.parse_args()
     if args.username and not args.username.lower().startswith("ppk"):
         ap.error("--username must start with 'ppk' so the local server emits |ppkmirror| lines")
-    concurrent = args.concurrent or (1 if (args.challenge or args.search) else 8)
-    opp_label = args.challenge or args.opponent
+
+    targets, n_workers = resolve_showdown_workers(args.challenge, args.workers, args.battles, args.search)
+    shards = split_paired_battles(args.battles, n_workers, paired=args.paired)
+    if targets:
+        targets = targets[:len(shards)]
+        opp_label = challenge_label(targets)
+    else:
+        opp_label = args.opponent
+    run_name = "random" if args.checkpoint == "random" else Path(args.checkpoint).parent.name
+    out = Path(args.out or f"runs/showdown-{run_name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
+
+    if len(shards) > 1:
+        _run_parallel_showdown(args, targets, shards, opp_label, out, sys.argv[1:])
+        return
+
+    challenge_user = targets[0] if targets else ""
+    concurrent = args.concurrent or (1 if (challenge_user or args.search) else 8)
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
 
@@ -669,7 +834,7 @@ def main() -> None:
             bring_mode=args.bring_mode,
             bring_temp=args.bring_temp,
             greedy=args.greedy,
-            threads=args.search_threads,
+            threads=args.search_threads or 8,
             loops=args.loops or None,
             cts=bool(args.cts) if args.cts is not None else False,
             cts_belief_temp=args.search_cts_temp,
@@ -687,7 +852,6 @@ def main() -> None:
                                       bring_mode=args.bring_mode,
                                       bring_temp=args.bring_temp, cts=args.cts)
         name = Path(args.checkpoint).parent.name
-    out = Path(args.out or f"runs/showdown-{name}-{opp_label}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
     config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "paired": args.paired,
               "battles": args.battles, "greedy": args.greedy, "search": args.search, "cts": bool(info.get("_cts_active", False)),
@@ -720,8 +884,8 @@ def main() -> None:
     log_level = logging.INFO if args.verbose else logging.WARNING
     cts_ingest = info.get("_cts_ingest")
     cts_cleanup = info.get("_cts_cleanup")
-    if args.challenge:
-        player = asyncio.run(play_external(decide, args.challenge, args.battles, args.server, concurrent, out,
+    if challenge_user:
+        player = asyncio.run(play_external(decide, challenge_user, args.battles, args.server, concurrent, out,
                                            rng, log_level, stall_seconds=args.stall_seconds,
                                            team_pool=team_pool, username=args.username,
                                            battle_format=args.format, save_replays=args.save_replays,
@@ -739,6 +903,7 @@ def main() -> None:
     s["seconds"] = round(time.time() - t0, 1)
     if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:
         ss = info["_search_stats"]
+        s["search_decisions"] = ss["decisions"]
         s["avg_search_ms"] = round(ss["ms"] / ss["decisions"], 2)
         s["avg_search_leaves"] = round(ss["leaves"] / ss["decisions"], 1)
     if opponent is not None:

@@ -104,7 +104,7 @@ class Config:
     magnet_coef_end: float = 0.004  # final magnet KL weight annealed linearly alongside --lr -> --lr-end
     magnet_tau: float = 0.98  # EMA decay for the moving magnet policy parameters per update
     eval_every: int = 10
-    eval_battles: int = 400
+    eval_battles: int = 1000
     save_every: int = 25
     emb_dim: int = AgentConfig.emb_dim
     pokemon_dim: int = AgentConfig.pokemon_dim

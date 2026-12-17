@@ -3,15 +3,18 @@
 # pinned to CPUs 0-9,12-19 (never CPUs 10-11, reserved for the engine supervisor):
 #   server/hibiki.sh build            clone or update to upstream main, download v0.3.0 weights,
 #                                     build vgc_engine venv (the only command that moves Hibiki)
-#   server/hibiki.sh start [args...]  start container ppk-hibiki accepting Bo1 challenges
+#   server/hibiki.sh start [--workers N] [args...]
+#                                     start N containers ppk-hibiki-1..N (default N=4, usernames
+#                                     hibiki1..hibikiN) accepting Bo1 challenges in parallel
 #                                     (builds first only if it was never built)
-#   server/hibiki.sh stop             stop and remove container ppk-hibiki
+#   server/hibiki.sh stop             stop and remove all ppk-hibiki* containers
 #   server/hibiki.sh status
-#   server/hibiki.sh logs
+#   server/hibiki.sh logs [N|all]
 # Paired benchmarks: start it with the same team pool as ppk-showdown's --teams (e.g. --team-pool
 # /hibiki/data/format_buckets/gen9championsvgc2026regmd.json with --teams runs/hibiki_pool_regmd.json,
-# made by run_bo1.py --export-ppk-pool). ppk-showdown's `ppk-pair <seed>` PM sets the seed and
-# restarts the schedule for each benchmark, so one running container serves any number of them.
+# made by run_bo1.py --export-ppk-pool), then run `ppk-showdown ... --challenge hibiki` (which
+# auto-shards 1,000 paired games across hibiki1..hibiki4). ppk-showdown's `ppk-pair <seed>` PM sets
+# the seed and restarts the schedule for each benchmark, so one running pool serves any number of them.
 set -e
 ROOT=/mnt/nvme/appdata/ppokemon-rl
 SRC=$ROOT/hibiki-src
@@ -24,6 +27,8 @@ TEAMS=$ROOT/ppokemon-engine/pools/teams_meta.json
 UV_CACHE=$ROOT/uv-cache
 IMAGE=ppk-rl
 NAME=ppk-hibiki
+WORKERS=${PPK_HIBIKI_WORKERS:-4}
+MEM_PER_WORKER=${PPK_HIBIKI_MEM:-4g}
 MODEL_URL="https://github.com/HibikiDev/openVGCengine/releases/download/v0.3.0/openVGCengine-0.3.0-models-ckpt_61000.zip"
 
 build() {
@@ -64,18 +69,73 @@ build() {
   echo "Built Hibiki openVGCengine ($(git -C "$SRC" rev-parse --short HEAD)) in $VENV"
 }
 
+stop_all() {
+  ids=$(docker ps -aq --filter "name=^/${NAME}\$" --filter "name=^/${NAME}-")
+  if [ -n "$ids" ]; then
+    docker rm -f $ids >/dev/null 2>&1 || true
+    echo "stopped"
+  else
+    echo "not running"
+  fi
+}
+
 start() {
   [ -f "$STAMP" ] || build
-  echo "Hibiki openVGCengine $(cut -c1-7 "$STAMP")"
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
-  docker run -d --name "$NAME" --gpus all --cpuset-cpus=0-9,12-19 --memory 8g \
-    -v "$SRC:/hibiki:ro" \
-    -v "$VENV:/venv:ro" \
-    -v "$RUNNER:/run_bo1.py:ro" \
-    -v "$TEAMS:/teams/teams_meta.json:ro" \
-    "$IMAGE" /venv/bin/python /run_bo1.py "$@" >/dev/null
+  n="$WORKERS"
+  case "${1:-}" in
+    --workers) n="$2"; shift 2 ;;
+    --workers=*) n="${1#--workers=}"; shift 1 ;;
+  esac
+  has_user=0
+  for a in "$@"; do
+    case "$a" in
+      --ps-username|--ps-username=*) has_user=1 ;;
+    esac
+  done
+  if [ "$has_user" -eq 1 ]; then
+    n=1
+  fi
+  echo "Hibiki openVGCengine $(cut -c1-7 "$STAMP") (starting $n worker(s))"
+  stop_all >/dev/null
+  i=1
+  while [ "$i" -le "$n" ]; do
+    cname="${NAME}-${i}"
+    if [ "$has_user" -eq 1 ]; then
+      docker run -d --name "$cname" --gpus all --cpuset-cpus=0-9,12-19 --memory "$MEM_PER_WORKER" \
+        -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+        -v "$SRC:/hibiki:ro" \
+        -v "$VENV:/venv:ro" \
+        -v "$RUNNER:/run_bo1.py:ro" \
+        -v "$TEAMS:/teams/teams_meta.json:ro" \
+        "$IMAGE" /venv/bin/python /run_bo1.py "$@" >/dev/null
+    else
+      docker run -d --name "$cname" --gpus all --cpuset-cpus=0-9,12-19 --memory "$MEM_PER_WORKER" \
+        -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+        -v "$SRC:/hibiki:ro" \
+        -v "$VENV:/venv:ro" \
+        -v "$RUNNER:/run_bo1.py:ro" \
+        -v "$TEAMS:/teams/teams_meta.json:ro" \
+        "$IMAGE" /venv/bin/python /run_bo1.py --ps-username "hibiki${i}" --seed "$i" "$@" >/dev/null
+    fi
+    i=$((i + 1))
+  done
   sleep 4
-  docker logs "$NAME" 2>&1 | tail -n 15
+  docker ps --filter "name=^/${NAME}-" --format '{{.Names}} {{.Status}}' | sort
+  docker logs "${NAME}-1" 2>&1 | tail -n 10
+}
+
+logs() {
+  target=${1:-1}
+  if [ "$target" = "all" ]; then
+    for c in $(docker ps -a --filter "name=^/${NAME}-" --format '{{.Names}}' | sort); do
+      echo "=== $c ==="
+      docker logs --tail 20 "$c" 2>&1
+    done
+  elif docker ps -a --filter "name=^/${NAME}-${target}\$" --format '{{.Names}}' | grep -q .; then
+    docker logs --tail 40 "${NAME}-${target}" 2>&1
+  else
+    docker logs --tail 40 "$NAME" 2>&1
+  fi
 }
 
 cmd=${1:-status}
@@ -83,8 +143,8 @@ shift 2>/dev/null || true
 case "$cmd" in
   build) build ;;
   start) start "$@" ;;
-  stop) docker rm -f "$NAME" >/dev/null 2>&1 && echo "stopped" || echo "not running" ;;
-  status) docker ps --filter "name=^$NAME\$" --format '{{.Names}} {{.Status}}' ;;
-  logs) docker logs --tail 40 "$NAME" 2>&1 ;;
-  *) echo "usage: $0 build|start [args...]|stop|status|logs" >&2; exit 2 ;;
+  stop) stop_all ;;
+  status) docker ps --filter "name=^/${NAME}\$" --filter "name=^/${NAME}-" --format '{{.Names}} {{.Status}}' | sort ;;
+  logs) logs "$@" ;;
+  *) echo "usage: $0 build|start [--workers N] [args...]|stop|status|logs [N|all]" >&2; exit 2 ;;
 esac

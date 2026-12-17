@@ -11,9 +11,15 @@ decision limit, engine panics) count half.
 """
 
 import argparse
+import json
 import math
 import random
+import subprocess
+import sys
+import tempfile
+import threading
 import time
+from pathlib import Path
 
 import ppk_py
 import torch
@@ -21,7 +27,16 @@ import torch
 from .agent import load_agent
 from .bring_value import load_bring_model
 from .cts_belief import load_belief_model
-from .arena import Arena, Player, PolicyPlayer, normalize_builtin_opponent, summarize_match
+from .arena import (
+    Arena,
+    Player,
+    PolicyPlayer,
+    merge_match_results,
+    normalize_builtin_opponent,
+    split_paired_battles,
+    strip_cli_flags,
+    summarize_match,
+)
 from .engine import engine_commit, random_seed
 from .features import check_engine
 from .samples import SampleWriter
@@ -29,6 +44,7 @@ from .search import MatrixSearcher, SearchConfig, eval_search_match
 from .teams import build_species_overrides_list, build_team_pool
 
 ALL_BASELINES = ("random", "max_base_power", "simple_heuristics")
+DEFAULT_SEARCH_WORKERS = 4
 
 
 def _pack_asymmetric_pools(
@@ -160,6 +176,98 @@ def _format_result(label: str, r: dict, secs: float) -> str:
             f"{p:.1%} +/- {ci:.1%}{pair_info}{extra} ({secs:.1f}s)")
 
 
+def _stream_prefixed(pipe, prefix: str) -> None:
+    try:
+        for line in pipe:
+            print(f"{prefix} {line}", end="", flush=True)
+    finally:
+        pipe.close()
+
+
+def _run_parallel_search_eval(args: argparse.Namespace, shards: list[int], raw_argv: list[str]) -> None:
+    base_argv = strip_cli_flags(
+        raw_argv,
+        {"--workers", "--battles", "--seed", "--threads", "--_worker-json"},
+    )
+    per_worker_threads = args.threads or max(2, 16 // len(shards))
+    print(
+        f"Launching {len(shards)} parallel search eval workers for {sum(shards)} battles "
+        f"({shards}, {per_worker_threads} threads/worker)...",
+        flush=True,
+    )
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="ppk-eval-workers-") as tmpdir:
+        tmp_path = Path(tmpdir)
+        procs: list[subprocess.Popen] = []
+        threads: list[threading.Thread] = []
+        out_files: list[Path] = []
+        try:
+            for i, shard_battles in enumerate(shards):
+                w_idx = i + 1
+                w_json = tmp_path / f"w{w_idx}.json"
+                cmd = [
+                    sys.executable, "-m", "ppokemon_rl.evaluate",
+                    *base_argv,
+                    "--workers", "1",
+                    "--battles", str(shard_battles),
+                    "--seed", str(args.seed + i * 1000),
+                    "--threads", str(per_worker_threads),
+                    "--_worker-json", str(w_json),
+                ]
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                procs.append(proc)
+                out_files.append(w_json)
+                th = threading.Thread(target=_stream_prefixed, args=(proc.stdout, f"[w{w_idx}]"), daemon=True)
+                th.start()
+                threads.append(th)
+
+            rcs = [p.wait() for p in procs]
+            for th in threads:
+                th.join(timeout=5.0)
+        except KeyboardInterrupt:
+            for p in procs:
+                p.terminate()
+            for p in procs:
+                try:
+                    p.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+            raise
+
+        wall_s = time.perf_counter() - t0
+        payloads: list[dict] = []
+        for idx, (rc, fp) in enumerate(zip(rcs, out_files), start=1):
+            if rc != 0 or not fp.is_file():
+                print(f"WARN: search eval worker {idx} exited with code {rc}", file=sys.stderr, flush=True)
+                continue
+            payloads.append(json.loads(fp.read_text(encoding="utf-8")))
+        if not payloads:
+            raise SystemExit(1)
+
+        tag = payloads[0]["tag"]
+        labels = [entry["label"] for entry in payloads[0]["results"]]
+        for label in labels:
+            per_worker = [
+                entry["result"]
+                for p in payloads
+                for entry in p["results"]
+                if entry["label"] == label
+            ]
+            merged = merge_match_results(per_worker, wall_seconds=wall_s)
+            print(
+                _format_result(f"{args.checkpoint}[{tag}] vs {label} ({args.teams})", merged, wall_s)
+                + f"  [{merged['avg_ms_per_decision']:.1f} ms/dec, {merged['avg_leaves_per_decision']:.0f} leaves, "
+                + f"{len(payloads)} workers]",
+                flush=True,
+            )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("checkpoint")
@@ -168,6 +276,8 @@ def main() -> None:
                          "or another checkpoint path")
     ap.add_argument("--battles", type=int, default=1000)
     ap.add_argument("--envs", type=int, default=128)
+    ap.add_argument("--workers", type=int, default=0,
+                    help="parallel worker processes for --search eval (0 = auto: 4 when --search and battles >= 40, else 1)")
     ap.add_argument("--threads", type=int, default=0, help="Rust VecEnv threads (0 = auto)")
     ap.add_argument("--teams", default="random", help="'random', 'meta', 'mix', 'vgc', 'vgc:<archetype>', 'vgc_mix', or a JSON team pool path")
     ap.add_argument("--opp-teams", default="", help="optional separate team pool spec for the opponent side (asymmetric archetype eval)")
@@ -222,7 +332,14 @@ def main() -> None:
     ap.add_argument("--opp-bring-temp", type=float, default=0.25)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--_worker-json", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.search:
+        n_workers = args.workers if args.workers > 0 else (DEFAULT_SEARCH_WORKERS if args.battles >= 40 else 1)
+        shards = split_paired_battles(args.battles, n_workers, paired=args.paired)
+        if len(shards) > 1:
+            _run_parallel_search_eval(args, shards, sys.argv[1:])
+            return
     check_engine()
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)  # the policy's sampling; torch's default seed differs every run
@@ -317,16 +434,24 @@ def main() -> None:
             print(f"[search] Ataraxos autoregressive CTS belief model active ({args.search_belief_ckpt})", flush=True)
         if searcher.value_world_stats:
             print(f"[search] V_world belief-conditioned leaf critic active ({args.search_value_ckpt})", flush=True)
+        tag = "search+CTS" if use_cts else "search"
+        worker_entries: list[dict] = []
         for label, opp in targets:
             t0 = time.perf_counter()
             match_rng = random.Random(f"{args.seed}-{label}")
             r = eval_search_match(
                 searcher, opp, args.battles, match_rng,
-                team_pool=team_pool, paired=args.paired, opp_cts=use_opp_cts, verbose=True,
+                team_pool=team_pool, paired=args.paired, opp_cts=use_opp_cts,
+                verbose=True, return_pair_means=bool(args._worker_json),
             )
-            tag = "search+CTS" if use_cts else "search"
+            worker_entries.append({"label": label, "result": r})
             print(_format_result(f"{args.checkpoint}[{tag}] vs {label} ({args.teams})", r, time.perf_counter() - t0)
                   + f"  [{r['avg_ms_per_decision']:.1f} ms/dec, {r['avg_leaves_per_decision']:.0f} leaves]")
+        if args._worker_json:
+            Path(args._worker_json).write_text(
+                json.dumps({"tag": tag, "results": worker_entries}),
+                encoding="utf-8",
+            )
         return
 
     player = PolicyPlayer(

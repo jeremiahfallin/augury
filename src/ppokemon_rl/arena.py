@@ -266,6 +266,112 @@ def summarize_match(
     return out
 
 
+def split_paired_battles(battles: int, workers: int, paired: bool = True) -> list[int]:
+    """Split `battles` across up to `workers` shards, keeping every shard even when `paired=True`
+    (except at most one leftover battle if `battles` is odd) and dropping empty shards."""
+    if battles <= 0:
+        return []
+    w = max(1, int(workers))
+    if w == 1:
+        return [battles]
+    if paired and battles >= 2:
+        pairs, rem = divmod(battles, 2)
+        w = min(w, pairs)
+        base, extra = divmod(pairs, w)
+        shards = [2 * (base + (1 if i < extra else 0)) for i in range(w)]
+        if rem:
+            shards[0] += rem
+        return shards
+    w = min(w, battles)
+    base, extra = divmod(battles, w)
+    return [base + (1 if i < extra else 0) for i in range(w)]
+
+
+def strip_cli_flags(argv: list[str], value_flags: set[str]) -> list[str]:
+    """Return a copy of `argv` with every `--flag value` and `--flag=value` in `value_flags` removed."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in value_flags:
+            i += 2
+            continue
+        if "=" in tok and tok.split("=", 1)[0] in value_flags:
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def merge_match_results(results: list[dict], *, wall_seconds: float | None = None) -> dict:
+    """Merge per-worker match summary dicts into one combined summary with exact paired CI95."""
+    wins = sum(int(r.get("wins", 0)) for r in results)
+    losses = sum(int(r.get("losses", 0)) for r in results)
+    draws = sum(int(r.get("draws", 0)) for r in results)
+    panics = sum(int(r.get("panics", 0)) for r in results)
+    battles = wins + losses + draws
+    p = (wins + 0.5 * draws) / battles if battles > 0 else float("nan")
+
+    all_means: list[float] = []
+    have_all_means = bool(results) and all("_pair_means" in r for r in results)
+    if have_all_means:
+        for r in results:
+            all_means.extend(float(x) for x in r["_pair_means"])
+
+    if have_all_means and all_means:
+        n_pairs = len(all_means)
+        pair_wins = sum(1 for m in all_means if m > 0.5)
+        pair_losses = sum(1 for m in all_means if m < 0.5)
+        pair_splits = n_pairs - pair_wins - pair_losses
+        if n_pairs >= 2 and 2 * n_pairs == battles:
+            mean_s = sum(all_means) / n_pairs
+            var_s = sum((x - mean_s) ** 2 for x in all_means) / (n_pairs - 1)
+            ci95 = 1.96 * math.sqrt(var_s / n_pairs)
+        elif battles > 0:
+            ci95 = 1.96 * math.sqrt(p * (1.0 - p) / battles)
+        else:
+            ci95 = float("nan")
+    else:
+        n_pairs = sum(int(r.get("pairs", 0)) for r in results)
+        pair_wins = sum(int(r.get("pair_wins", 0)) for r in results)
+        pair_splits = sum(int(r.get("pair_splits", 0)) for r in results)
+        pair_losses = sum(int(r.get("pair_losses", 0)) for r in results)
+        ci95 = 1.96 * math.sqrt(p * (1.0 - p) / battles) if battles > 0 else float("nan")
+
+    out: dict = {
+        "battles": battles,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "panics": panics,
+        "win_rate": p,
+        "ci95": ci95,
+        "paired": bool(n_pairs > 0 and all(r.get("paired", False) for r in results)),
+    }
+    if n_pairs > 0:
+        out |= {
+            "pairs": n_pairs,
+            "pair_wins": pair_wins,
+            "pair_splits": pair_splits,
+            "pair_losses": pair_losses,
+        }
+    if any("decisions" in r for r in results):
+        total_dec = sum(int(r.get("decisions", 0)) for r in results)
+        total_ms = sum(float(r.get("avg_ms_per_decision", 0.0)) * int(r.get("decisions", 0)) for r in results)
+        total_leaves = sum(float(r.get("avg_leaves_per_decision", 0.0)) * int(r.get("decisions", 0)) for r in results)
+        out |= {
+            "decisions": total_dec,
+            "avg_ms_per_decision": round(total_ms / max(total_dec, 1), 2),
+            "avg_leaves_per_decision": round(total_leaves / max(total_dec, 1), 1),
+        }
+    if wall_seconds is not None:
+        out["seconds"] = round(wall_seconds, 1)
+    elif any("seconds" in r for r in results):
+        out["seconds"] = round(max(float(r.get("seconds", 0.0)) for r in results), 1)
+    return out
+
+
 class Arena:
     """`n` concurrent battles in a `ppk_py.VecEnv`.
 

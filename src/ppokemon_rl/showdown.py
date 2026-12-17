@@ -22,10 +22,15 @@ import hashlib
 import json
 import math
 import re
+import shutil
+from pathlib import Path
 
 import ppk_py
 
 from .engine import greninja_bond_legal
+
+DEFAULT_SHOWDOWN_BATTLES = 1000
+DEFAULT_SHOWDOWN_WORKERS = 4
 
 STATS = ("hp", "atk", "def", "spa", "spd", "spe")
 
@@ -176,6 +181,146 @@ def summarize_showdown_results(results: list[dict]) -> dict:
             "paired_ci": paired_ci,
         }
     return out
+
+
+def resolve_challenge_targets(challenge: str, workers: int = 0) -> list[str]:
+    """Resolve `--challenge` + `--workers` into per-worker Showdown opponent usernames.
+
+    - Comma-separated list (`hibiki1,hibiki2,hibiki3,hibiki4`) uses those exact usernames.
+    - A bare prefix with no trailing digits (`hibiki`) and `workers=0` auto-expands to
+      `hibiki1..hibiki4` (`DEFAULT_SHOWDOWN_WORKERS`) to match `server/hibiki.sh start`.
+    - A numbered name (`hibiki1`) with `workers=0` stays single-target (`["hibiki1"]`);
+      with explicit `workers > 1` it expands sequentially (`hibiki1..hibikiN`).
+    """
+    if not challenge:
+        return []
+    parts = [p.strip() for p in challenge.split(",") if p.strip()]
+    if not parts:
+        return []
+    if len(parts) > 1:
+        return parts[:workers] if 0 < workers < len(parts) else parts
+    name = parts[0]
+    m = re.match(r"^(.*?)(\d+)$", name)
+    if workers <= 0:
+        if m is None:
+            return [f"{name}{i}" for i in range(1, DEFAULT_SHOWDOWN_WORKERS + 1)]
+        return [name]
+    if workers == 1:
+        return [name]
+    base, start = (m.group(1), int(m.group(2))) if m else (name, 1)
+    return [f"{base}{start + i}" for i in range(workers)]
+
+
+def challenge_label(targets: list[str]) -> str:
+    if len(targets) == 1:
+        return targets[0]
+    bases = {re.sub(r"\d+$", "", t) for t in targets}
+    if len(bases) == 1:
+        base = next(iter(bases))
+        if base:
+            return f"{base}x{len(targets)}"
+    return f"{targets[0]}+{len(targets) - 1}"
+
+
+def resolve_showdown_workers(challenge: str, workers: int, battles: int, search: bool) -> tuple[list[str], int]:
+    if challenge:
+        targets = resolve_challenge_targets(challenge, workers)
+        return targets, len(targets)
+    if workers > 0:
+        return [], workers
+    if search and battles >= 40:
+        return [], DEFAULT_SHOWDOWN_WORKERS
+    return [], 1
+
+
+def merge_showdown_worker_outputs(
+    out: Path,
+    worker_dirs: list[Path],
+    worker_meta: list[dict],
+    wall_s: float,
+) -> dict:
+    """Merge per-worker `battles.jsonl`, artifacts, and `summary.json` into `out`."""
+    all_rows: list[dict] = []
+    merged_jsonl = out / "battles.jsonl"
+    with merged_jsonl.open("w", encoding="utf-8") as dst:
+        for w_dir in worker_dirs:
+            src = w_dir / "battles.jsonl"
+            if not src.is_file():
+                continue
+            for line in src.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                dst.write(line + "\n")
+                all_rows.append(json.loads(line))
+
+    for idx, w_dir in enumerate(worker_dirs, start=1):
+        for pat in ("desync-*.json", "stall-*.json"):
+            for fp in sorted(w_dir.glob(pat)):
+                dest = out / fp.name
+                if dest.exists():
+                    dest = out / f"w{idx}-{fp.name}"
+                shutil.copy2(fp, dest)
+        w_replays = w_dir / "replays"
+        if w_replays.is_dir():
+            out_replays = out / "replays"
+            out_replays.mkdir(exist_ok=True)
+            for fp in sorted(w_replays.iterdir()):
+                if fp.is_file():
+                    dest = out_replays / fp.name
+                    if dest.exists():
+                        dest = out_replays / f"w{idx}-{fp.name}"
+                    shutil.copy2(fp, dest)
+
+    s = summarize_showdown_results(all_rows)
+    s["seconds"] = round(wall_s, 1)
+
+    total_search_dec = 0
+    total_search_ms = 0.0
+    total_search_leaves = 0.0
+    total_opp_defaults = 0
+    has_opp_defaults = False
+    parse_ours = 0
+    parse_opp = 0
+    has_parse_opp = False
+    worker_summaries: list[dict] = []
+
+    for meta, w_dir in zip(worker_meta, worker_dirs):
+        ws_path = w_dir / "summary.json"
+        ws = json.loads(ws_path.read_text(encoding="utf-8")) if ws_path.is_file() else {}
+        dec = int(ws.get("search_decisions", 0))
+        if dec > 0:
+            total_search_dec += dec
+            total_search_ms += float(ws.get("avg_search_ms", 0.0)) * dec
+            total_search_leaves += float(ws.get("avg_search_leaves", 0.0)) * dec
+        if "opponent_defaults_replaced" in ws:
+            has_opp_defaults = True
+            total_opp_defaults += int(ws["opponent_defaults_replaced"])
+        pe = ws.get("poke_env_parse_errors") or {}
+        parse_ours += int(pe.get("ours", 0))
+        if "opponent" in pe:
+            has_parse_opp = True
+            parse_opp += int(pe["opponent"])
+        worker_summaries.append({
+            **meta,
+            "counted": int(ws.get("counted", 0)),
+            "wins": int(ws.get("wins", 0)),
+            "losses": int(ws.get("losses", 0)),
+            "ties": int(ws.get("ties", 0)),
+            "desyncs": int(ws.get("desyncs", 0)),
+            "seconds": ws.get("seconds"),
+        })
+
+    if total_search_dec > 0:
+        s["search_decisions"] = total_search_dec
+        s["avg_search_ms"] = round(total_search_ms / total_search_dec, 2)
+        s["avg_search_leaves"] = round(total_search_leaves / total_search_dec, 1)
+    if has_opp_defaults:
+        s["opponent_defaults_replaced"] = total_opp_defaults
+    s["poke_env_parse_errors"] = (
+        {"ours": parse_ours, "opponent": parse_opp} if has_parse_opp else {"ours": parse_ours}
+    )
+    s["workers"] = worker_summaries
+    return s
 
 
 def canonical_request(request: dict | None) -> dict | None:

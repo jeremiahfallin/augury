@@ -12,4 +12,8 @@ commands and server setup.
   supervisor's speed benchmark runs on CPU 11).
 - Samples for the fuzz campaign go through `SampleWriter` (about 1 in 1,000 battles, written
   under a temporary name, then renamed); see `docs/RL_TRAINING.md` in the engine.
+- Evals default to ≥ 1,000 paired games run in parallel (`ppk-eval` uses 128 `VecEnv` envs or
+  `--workers 4` for `--search`; `ppk-showdown` defaults to `--battles 1000` with parallel
+  `--workers`, e.g. `server/hibiki.sh start` launches 4 workers `hibiki1..hibiki4` and
+  `ppk-showdown ... --challenge hibiki` auto-shards across them and merges into one `summary.json`).
 - Python: use `uv`.

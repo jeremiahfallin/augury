@@ -1572,6 +1572,7 @@ def eval_search_match(
     paired: bool = True,
     opp_cts: bool = False,
     verbose: bool = False,
+    return_pair_means: bool = False,
 ) -> dict[str, Any]:
     """Play `battles` battles between `searcher` and `opponent` (a `PolicyPlayer` or a built-in
     Rust baseline name). When `paired=True` (default), each team matchup `(T1, T2)` is played
@@ -1776,10 +1777,13 @@ def eval_search_match(
                 print(f"  [{b + 1}/{battles}] {wins}W-{losses}L-{draws}D ({wr:.1%})  "
                       f"{total_ms / max(total_decisions, 1):.1f} ms/dec", flush=True)
 
-    return {
+    out = {
         **summarize_match(wins, losses, draws, panics, pair_scores if paired else None, paired=paired),
         "avg_ms_per_decision": round(total_ms / max(total_decisions, 1), 2),
         "avg_leaves_per_decision": round(total_leaves / max(total_decisions, 1), 1),
         "decisions": total_decisions,
         "seconds": round(time.perf_counter() - t_match, 1),
     }
+    if return_pair_means and paired:
+        out["_pair_means"] = [0.5 * (sc[0] + sc[1]) for sc in pair_scores.values() if len(sc) == 2]
+    return out
