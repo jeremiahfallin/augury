@@ -378,8 +378,8 @@ def test_mirror_player_ots_rejection_before_teampreview_does_not_stall(tmp_path:
             pass
 
     player = object.__new__(MirrorPlayer)
-    player.accept_open_team_sheet = True
-    player.format_is_bestof = False
+    player._accept_open_team_sheet = True
+    player._format = "gen9championsvgc2026regmd"
     player._strict_battle_tracking = False
     player.MESSAGES_TO_IGNORE = set()
     player.parse_errors = 0
