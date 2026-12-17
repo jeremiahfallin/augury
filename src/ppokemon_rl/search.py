@@ -221,6 +221,7 @@ class SearchConfig:
     min_prob: float = 0.12  # prune tiny/risky RM+ tail probabilities below this before sampling
     temp: float = 0.5  # sharpened equilibrium sampling temperature (greedy overrides)
     greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
+    closer_val: float = 0.0  # when > 0 and raw_val >= this, switch to risk-averse deterministic closing (e.g. 0.45)
     search_preview: bool = False  # also run matrix search at Team Preview (default: trust trained policy)
     bring_mode: str = "marginal"  # dedicated BringValueTransformer mode at Team Preview: "marginal" or "nash"
     bring_temp: float = 0.25  # z-scored Boltzmann temp for marginal preview / PiKL prior in nash mode
@@ -348,6 +349,54 @@ def solve_bayesian_nash_rm_plus(
     br_opp = float(np.mean(np.min(u_opp_final, axis=1)))
     exploitability = max(0.0, (br_me - val) + (val - br_opp))
     return p_avg, q_avg, val, exploitability
+
+
+def _pick_closer_action(
+    M: np.ndarray,
+    q_nash: np.ndarray,
+    my_prior: np.ndarray,
+    *,
+    floor_weight: float = 0.25,
+    low_prior_thresh: float = 0.02,
+    low_prior_margin: float = 0.08,
+    ev_slack: float = 0.06,
+) -> int:
+    """Risk-averse deterministic action selector for clearly winning endgames.
+
+    Maximizes `ev_under_q + floor_weight * worst_case_floor` across all worlds and active
+    opponent replies, while blocking noisy overrides by low-prior (`< 2%`) actions unless
+    they beat the top-prior move by at least `low_prior_margin`.
+    """
+    n_worlds, k_me, _ = M.shape
+    ev = np.einsum("wij,wj->i", M, q_nash) / max(n_worlds, 1)
+    floors = np.full(k_me, np.inf, dtype=np.float64)
+    for w in range(n_worlds):
+        active = q_nash[w] >= 0.05
+        if not np.any(active):
+            active = np.zeros_like(q_nash[w], dtype=bool)
+            active[int(np.argmax(q_nash[w]))] = True
+        w_min = M[w][:, active].min(axis=1)
+        floors = np.minimum(floors, w_min)
+    scores = ev + floor_weight * floors
+
+    top_prior_idx = int(np.argmax(my_prior))
+    best_ev = float(ev.max())
+    top_prior_score = float(scores[top_prior_idx])
+
+    eligible = np.ones(k_me, dtype=bool)
+    for i in range(k_me):
+        if i == top_prior_idx:
+            if ev[i] < best_ev - max(ev_slack, low_prior_margin):
+                eligible[i] = False
+            continue
+        if ev[i] < best_ev - ev_slack:
+            eligible[i] = False
+        elif my_prior[i] < low_prior_thresh and scores[i] < top_prior_score + low_prior_margin:
+            eligible[i] = False
+    if not np.any(eligible):
+        return int(np.argmax(scores))
+    masked = np.where(eligible, scores, -1e9)
+    return int(np.argmax(masked))
 
 
 def _clean_probs(probs: np.ndarray, *, min_prob: float = 0.03, temp: float = 1.0) -> np.ndarray:
@@ -1529,7 +1578,7 @@ class MatrixSearcher:
         M_solved = M + pikl_term
 
         # 5. Solve exact Bayesian Nash Equilibrium via Regret Matching+
-        p_nash, _, game_val, expl = solve_bayesian_nash_rm_plus(
+        p_nash, q_nash, game_val, expl = solve_bayesian_nash_rm_plus(
             M_solved,
             iters=cfg.rm_iters,
             opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
@@ -1540,7 +1589,11 @@ class MatrixSearcher:
         else:
             raw_val = float(np.clip(game_val, -1.0, 1.0))
         probs = _clean_probs(p_nash, min_prob=cfg.min_prob, temp=cfg.temp)
-        if cfg.greedy:
+        if cfg.closer_val > 0.0 and raw_val >= cfg.closer_val:
+            pick_local = _pick_closer_action(M, q_nash, my_prior)
+            probs = np.zeros(k_me, dtype=np.float64)
+            probs[pick_local] = 1.0
+        elif cfg.greedy:
             pick_local = int(np.argmax(probs))
         else:
             pick_local = int(self.rng.choices(range(k_me), weights=probs, k=1)[0])

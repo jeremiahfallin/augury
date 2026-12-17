@@ -344,3 +344,37 @@ def test_double_oracle_opponent_screening_multiworld_and_honest():
     res = eval_search_match(sa, "simple_heuristics", battles=2, rng=random.Random(73), team_pool=pool)
     assert res["panics"] == 0
     assert res["decisions"] > 0
+
+
+def test_endgame_closer_blocks_noisy_low_prior_and_prefers_safe_floor():
+    from ppokemon_rl.search import _pick_closer_action
+
+    # 2 worlds, 3 actions, 2 active opp replies (q = [0.5, 0.5] per world)
+    q = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=np.float64)
+
+    # Case 1: Action 0 (p=0.90) is safe (+0.66 across both replies), Action 1 (p=0.002)
+    # has slightly higher EV (+0.68) via a risky gamble (+0.96 / +0.40). Closer picks Action 0.
+    M1 = np.array([
+        [[0.66, 0.66], [0.96, 0.40], [0.20, 0.20]],
+        [[0.66, 0.66], [0.96, 0.40], [0.20, 0.20]],
+    ], dtype=np.float64)
+    prior1 = np.array([0.90, 0.002, 0.098], dtype=np.float64)
+    assert _pick_closer_action(M1, q, prior1) == 0
+
+    # Case 2: Action 0 (p=0.90) is a genuine tactical blunder (+0.10 / -0.40) while Action 1
+    # (p=0.005) is a forced win (+0.85 / +0.80). Closer MUST still allow the tactical save!
+    M2 = np.array([
+        [[0.10, -0.40], [0.85, 0.80], [0.00, 0.00]],
+        [[0.10, -0.40], [0.85, 0.80], [0.00, 0.00]],
+    ], dtype=np.float64)
+    prior2 = np.array([0.90, 0.005, 0.095], dtype=np.float64)
+    assert _pick_closer_action(M2, q, prior2) == 1
+
+    # Case 3: Both Action 0 (p=0.50) and Action 1 (p=0.45) are high-prior with equal EV (+0.70),
+    # but Action 1 has a higher worst-case floor (+0.68 vs +0.45). Closer picks safer Action 1.
+    M3 = np.array([
+        [[0.95, 0.45], [0.72, 0.68], [0.10, 0.10]],
+        [[0.95, 0.45], [0.72, 0.68], [0.10, 0.10]],
+    ], dtype=np.float64)
+    prior3 = np.array([0.50, 0.45, 0.05], dtype=np.float64)
+    assert _pick_closer_action(M3, q, prior3) == 1

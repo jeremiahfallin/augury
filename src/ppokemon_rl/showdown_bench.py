@@ -783,6 +783,8 @@ def main() -> None:
     ap.add_argument("--search-prior-floor", type=float, default=0.002, help="minimum prior floor inside log() for PiKL")
     ap.add_argument("--search-min-prob", type=float, default=0.12, help="prune RM+ tail probabilities below this")
     ap.add_argument("--search-temp", type=float, default=0.5, help="equilibrium sampling temperature")
+    ap.add_argument("--search-closer", type=float, default=0.0,
+                    help="endgame closer threshold on raw_val (0=off; e.g. 0.45 switches to risk-averse deterministic closing)")
     ap.add_argument("--search-opp-source", choices=("policy", "aux", "blend"), default="policy")
     ap.add_argument("--search-depth2-alive", type=int, default=2, help="trigger selective depth-2 when both sides have <= N alive (0=off)")
     ap.add_argument("--search-depth2-cells", type=int, default=4, help="top d2 x d2 cells refined to depth 2")
@@ -845,6 +847,7 @@ def main() -> None:
             prior_floor=args.search_prior_floor,
             min_prob=args.search_min_prob,
             temp=args.search_temp,
+            closer_val=args.search_closer,
             opp_source=args.search_opp_source,
             depth2_max_alive=args.search_depth2_alive,
             depth2_cells=args.search_depth2_cells,
@@ -891,6 +894,7 @@ def main() -> None:
             "belief_tracking": search_cfg.belief_tracking,
             "opp_prior_weight": search_cfg.opp_prior_weight, "prior_bonus": search_cfg.prior_bonus,
             "prior_floor": search_cfg.prior_floor, "min_prob": search_cfg.min_prob, "temp": search_cfg.temp,
+            "closer_val": search_cfg.closer_val,
             "opp_source": search_cfg.opp_source, "depth2_max_alive": search_cfg.depth2_max_alive,
             "depth2_cells": search_cfg.depth2_cells, "depth2_k": search_cfg.depth2_k,
             "depth2_seeds": search_cfg.depth2_seeds,
