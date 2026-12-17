@@ -219,6 +219,8 @@ class MirrorPlayer(TolerantParsing, Player):
         self.failures: dict[str, str] = {}
         self.sent: dict[str, str] = {}  # the last choice we sent, per battle
         self._pending_lines: dict[str, list[str]] = {}
+        self._ots_rejected: set[str] = set()
+        self._preview_sent: set[str] = set()
         self.results: list[dict] = []
 
     def fail(self, tag: str, why: str, request: dict | None = None, mirror: Mirror | None = None) -> None:
@@ -248,6 +250,11 @@ class MirrorPlayer(TolerantParsing, Player):
             if msg is None:
                 if len(parts) > 2 and parts[1] == "error" and parts[2].startswith("[Invalid choice]"):
                     self.fail(tag, f"Showdown refused the engine's legal choice: {'|'.join(parts[2:])}")
+                if (
+                    (len(parts) == 1 and "rejected open team sheets." in parts[0])
+                    or (len(parts) >= 3 and parts[1] == "error" and "rejected open team sheets" in parts[2])
+                ):
+                    self._ots_rejected.add(tag)
                 if self.cts_ingest is not None and len(parts) >= 3:
                     self._pending_lines.setdefault(tag, []).append("|".join(parts))
                 rest.append(parts)
@@ -262,6 +269,12 @@ class MirrorPlayer(TolerantParsing, Player):
                 self.fail(tag, f"{type(e).__name__}: {e}")
         if len(rest) > 1:
             await super()._handle_battle_message(rest)
+        if self.accept_open_team_sheet and tag in self._ots_rejected and tag not in self._preview_sent:
+            # poke-env drops a "rejected open team sheets." line that arrives before the
+            # teamPreview |request| and then waits forever for |showteam| or another rejection.
+            battle = self._battles.get(tag)
+            if battle is not None and battle.teampreview and not battle.finished:
+                await self._handle_battle_request(battle)
 
     def _order(self, battle) -> BattleOrder:
         tag = battle.battle_tag
@@ -290,6 +303,9 @@ class MirrorPlayer(TolerantParsing, Player):
         return self._order(battle)
 
     def teampreview(self, battle) -> str:
+        if battle.battle_tag in self._preview_sent:
+            return ""
+        self._preview_sent.add(battle.battle_tag)
         return self._order(battle).message
 
     def _battle_finished_callback(self, battle) -> None:
@@ -325,6 +341,8 @@ class MirrorPlayer(TolerantParsing, Player):
                 }, indent=1))
         self.sent.pop(tag, None)
         self._pending_lines.pop(tag, None)
+        self._ots_rejected.discard(tag)
+        self._preview_sent.discard(tag)
         if mirror is not None and self.cts_cleanup is not None:
             self.cts_cleanup(mirror.env)
         self.results.append(result)
@@ -523,11 +541,12 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
                battle_format: str = FORMAT, save_replays: str = "none",
                paired: bool = True, teams_spec: str = "random", seed: int = 1,
                cts_ingest: Callable[[ppk_py.Env, int, str], None] | None = None,
-               cts_cleanup: Callable[[ppk_py.Env], None] | None = None) -> tuple[MirrorPlayer, Player]:
+               cts_cleanup: Callable[[ppk_py.Env], None] | None = None,
+               accept_open_team_sheet: bool = True) -> tuple[MirrorPlayer, Player]:
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
-              "accept_open_team_sheet": True, "log_level": log_level}
+              "accept_open_team_sheet": accept_open_team_sheet, "log_level": log_level}
     if paired:
         ours_packed, opp_packed, _ = _build_paired_showdown_teams(teams_spec, battles, seed, rng, team_pool)
         ours_tb: Teambuilder = QueuedTeams(ours_packed, fallback=PoolTeams(random.Random(rng.random()), team_pool))
@@ -554,12 +573,13 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
                         battle_format: str = FORMAT, save_replays: str = "none",
                         paired: bool = True, teams_spec: str = "random", seed: int = 1,
                         cts_ingest: Callable[[ppk_py.Env, int, str], None] | None = None,
-                        cts_cleanup: Callable[[ppk_py.Env], None] | None = None) -> MirrorPlayer:
+                        cts_cleanup: Callable[[ppk_py.Env], None] | None = None,
+                        accept_open_team_sheet: bool = True) -> MirrorPlayer:
     """Challenge an external Showdown bot (e.g. foul-play-doubles) already logged in on `server`."""
     config = ServerConfiguration(server, "https://play.pokemonshowdown.com/action.php?")
     tag = secrets.token_hex(3)
     common = {"battle_format": battle_format, "server_configuration": config, "max_concurrent_battles": concurrent,
-              "accept_open_team_sheet": True, "log_level": log_level}
+              "accept_open_team_sheet": accept_open_team_sheet, "log_level": log_level}
     uses_json = False
     if paired:
         ours_packed, _, uses_json = _build_paired_showdown_teams(teams_spec, battles, seed, rng, team_pool)
@@ -853,8 +873,11 @@ def main() -> None:
                                       bring_temp=args.bring_temp, cts=args.cts)
         name = Path(args.checkpoint).parent.name
     out.mkdir(parents=True, exist_ok=True)
+    cts_active = bool(info.get("_cts_active", False)) or bool(args.cts)
+    accept_ots = not cts_active
     config = {"checkpoint": args.checkpoint, "opponent": opp_label, "teams": args.teams, "paired": args.paired,
-              "battles": args.battles, "greedy": args.greedy, "search": args.search, "cts": bool(info.get("_cts_active", False)),
+              "battles": args.battles, "greedy": args.greedy, "search": args.search, "cts": cts_active,
+              "accept_open_team_sheet": accept_ots,
               "bring_checkpoint": args.bring_ckpt, "bring_mode": args.bring_mode, "bring_temp": args.bring_temp,
               "seed": args.seed, "server": args.server, "engine_commit": engine_commit(), "trained_on": info.get("engine_commit")}
     if search_cfg is not None:
@@ -890,7 +913,8 @@ def main() -> None:
                                            team_pool=team_pool, username=args.username,
                                            battle_format=args.format, save_replays=args.save_replays,
                                            paired=args.paired, teams_spec=args.teams, seed=args.seed,
-                                           cts_ingest=cts_ingest, cts_cleanup=cts_cleanup))
+                                           cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
+                                           accept_open_team_sheet=accept_ots))
         opponent = None
     else:
         player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
@@ -898,7 +922,8 @@ def main() -> None:
                                             team_pool=team_pool, username=args.username,
                                             battle_format=args.format, save_replays=args.save_replays,
                                             paired=args.paired, teams_spec=args.teams, seed=args.seed,
-                                            cts_ingest=cts_ingest, cts_cleanup=cts_cleanup))
+                                            cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
+                                            accept_open_team_sheet=accept_ots))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:

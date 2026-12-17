@@ -345,3 +345,78 @@ def test_showdown_parallel_helpers(tmp_path: Path):
     assert merged["avg_search_leaves"] == pytest.approx(600.0)
     assert merged["poke_env_parse_errors"] == {"ours": 1}
     assert len((tmp_path / "battles.jsonl").read_text(encoding="utf-8").splitlines()) == 4
+
+
+def test_mirror_player_ots_rejection_before_teampreview_does_not_stall(tmp_path: Path):
+    """Regression test: if opponent rejects OTS before teamPreview |request| arrives,
+    MirrorPlayer must still send exactly one teampreview order instead of deadlocking."""
+    pytest.importorskip("poke_env")
+    import asyncio
+    from types import SimpleNamespace
+    from ppokemon_rl.showdown_bench import MirrorPlayer
+
+    sent: list[tuple[str, str]] = []
+
+    class DummyClient:
+        async def send_message(self, msg: str, room: str = "") -> None:
+            sent.append((room, msg))
+
+    class DummyBattle:
+        def __init__(self, tag: str):
+            self.battle_tag = tag
+            self.teampreview = False
+            self.finished = False
+            self._wait = False
+            self.player_role = "p1"
+            self.last_request = {"teamPreview": True}
+
+        def parse_request(self, req: dict, _strict: bool = False) -> None:
+            self.teampreview = bool(req.get("teamPreview"))
+            self.last_request = req
+
+        def parse_message(self, _msg: list[str]) -> None:
+            pass
+
+    player = object.__new__(MirrorPlayer)
+    player.accept_open_team_sheet = True
+    player.format_is_bestof = False
+    player._strict_battle_tracking = False
+    player.MESSAGES_TO_IGNORE = set()
+    player.parse_errors = 0
+    player.out = tmp_path
+    player.save_replays = "none"
+    player.cts_ingest = None
+    player.cts_cleanup = None
+    player.mirrors = {}
+    player.failures = {}
+    player.sent = {}
+    player._pending_lines = {}
+    player._ots_rejected = set()
+    player._preview_sent = set()
+    player.results = []
+    player.ps_client = DummyClient()
+    player.logger = SimpleNamespace(debug=lambda *a, **k: None, warning=lambda *a, **k: None,
+                                    log=lambda *a, **k: None, critical=lambda *a, **k: None)
+
+    tag = "battle-gen9championsvgc2026regmd-999"
+    battle = DummyBattle(tag)
+    player._battles = {tag: battle}
+
+    async def _get_battle(_room: str):
+        return battle
+
+    player._get_battle = _get_battle
+    player._order = lambda _b: SimpleNamespace(message="/choose team 1234")
+
+    async def _run():
+        # Message 1: opponent rejects OTS BEFORE |request| sets battle.teampreview=True
+        await player._handle_battle_message([[f">{tag}"], ["hibiki4 rejected open team sheets."]])
+        assert sent == []
+        # Message 2: |request|{"teamPreview": true} arrives — must trigger teampreview once!
+        await player._handle_battle_message([[f">{tag}"], ["", "request", '{"teamPreview": true}']])
+        assert sent == [(tag, "/choose team 1234")]
+        # Duplicate rejection line later must NOT send a second teampreview order
+        await player._handle_battle_message([[f">{tag}"], ["hibiki4 rejected open team sheets."]])
+        assert len(sent) == 1
+
+    asyncio.run(_run())
