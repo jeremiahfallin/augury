@@ -358,6 +358,9 @@ def test_mirror_player_ots_rejection_before_teampreview_does_not_stall(tmp_path:
     sent: list[tuple[str, str]] = []
 
     class DummyClient:
+        logger = SimpleNamespace(debug=lambda *a, **k: None, warning=lambda *a, **k: None,
+                                 log=lambda *a, **k: None, critical=lambda *a, **k: None)
+
         async def send_message(self, msg: str, room: str = "") -> None:
             sent.append((room, msg))
 
@@ -395,8 +398,6 @@ def test_mirror_player_ots_rejection_before_teampreview_does_not_stall(tmp_path:
     player._preview_sent = set()
     player.results = []
     player.ps_client = DummyClient()
-    player.logger = SimpleNamespace(debug=lambda *a, **k: None, warning=lambda *a, **k: None,
-                                    log=lambda *a, **k: None, critical=lambda *a, **k: None)
 
     tag = "battle-gen9championsvgc2026regmd-999"
     battle = DummyBattle(tag)
