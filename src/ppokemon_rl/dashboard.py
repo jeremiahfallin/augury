@@ -21,7 +21,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .move_style import STYLE_SERIES_KEYS
+# Keep dashboard.py 100% stdlib-only (runs in lightweight container without numpy/torch).
+STYLE_SERIES_KEYS: tuple[str, ...] = (
+    "style_attack",
+    "style_protect",
+    "style_boost",
+    "style_support",
+    "style_switch",
+    "style_protect_avail",
+    "style_boost_avail",
+    "style_support_avail",
+    "style_switch_avail",
+    "style_mega_avail",
+    "style_spread",
+    "style_focus_fire",
+    "style_double_protect",
+    "style_double_switch",
+    "style_fake_out_avail",
+    "style_pivot_avail",
+)
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 DOCS_DIR = PROJECT_DIR / "docs"

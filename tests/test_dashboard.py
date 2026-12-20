@@ -132,6 +132,7 @@ def test_http_endpoints_serve_strict_json_and_html(tmp_path):
         server.server_close()
 
 
+
 def test_dashboard_serves_tournament_json(tmp_path):
     _write_run(
         tmp_path,
@@ -312,6 +313,7 @@ def test_dashboard_serves_discord_docs(tmp_path):
         server.server_close()
 
 
+
 def test_dashboard_default_docs_dir_finds_repo_discord_docs(tmp_path):
     server = create_server(tmp_path, host="127.0.0.1", port=0)
     port = server.server_address[1]
@@ -331,6 +333,7 @@ def test_dashboard_default_docs_dir_finds_repo_discord_docs(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
 
 
 def test_dashboard_serves_species_report(tmp_path):
@@ -396,3 +399,10 @@ def test_dashboard_serves_species_report(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_dashboard_style_keys_match_move_style_without_numpy_import():
+    from ppokemon_rl import dashboard, move_style
+
+    assert dashboard.STYLE_SERIES_KEYS == move_style.STYLE_SERIES_KEYS
+
