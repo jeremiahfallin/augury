@@ -64,6 +64,12 @@ from .structured import (
     inject_world_stats,
     observe_env_structured,
 )
+from .value_loss import (
+    VALID_VALUE_LOSSES,
+    compute_static_bce,
+    compute_value_loss,
+    value_mode_for_loss,
+)
 from .teams import build_team_pool
 
 SRC_OFFPOLICY = 0
@@ -1165,6 +1171,8 @@ def evaluate_dataset(
         "evar_target": _explained_variance(tgts, preds),
         "mse_z": float(np.mean(sq_z)),
         "evar_z": _explained_variance(zs, preds),
+        "bce_z": compute_static_bce(torch.from_numpy(preds), torch.from_numpy(zs)),
+        "bce_target": compute_static_bce(torch.from_numpy(preds), torch.from_numpy(tgts)),
         "sym_err": float(np.mean(sym)),
         "oob_frac": float(np.mean(np.abs(preds) > 1.0)),
         "pol_mse": float(np.mean(pol_mses)) if pol_mses else 0.0,
@@ -1208,10 +1216,18 @@ def train_value_ft(
     world_stats: bool = False,
     world_stat_jitter: float = 0.0,
     huber_delta: float = 0.0,
+    value_loss: str = "auto",
+    value_bins: int = 51,
+    hl_gauss_sigma: float = 0.75,
 ) -> dict[str, Any]:
     """Fine-tune `V_hat` on `data` in mode `'head'`, `'trunk-kl'`, or `'critic-only'`."""
     if mode not in ("head", "trunk-kl", "critic-only"):
         raise ValueError(f"unknown mode {mode!r}; expected 'head', 'trunk-kl', or 'critic-only'")
+    eff_vloss = ("huber" if huber_delta > 0.0 else "mse") if value_loss == "auto" else str(value_loss).lower().strip()
+    if eff_vloss not in VALID_VALUE_LOSSES:
+        raise ValueError(f"unknown value_loss {value_loss!r}; expected 'auto' or one of {VALID_VALUE_LOSSES}")
+    target_vmode = value_mode_for_loss(eff_vloss)
+    eff_huber_delta = float(huber_delta) if huber_delta > 0.0 else 0.5
     dev = torch.device(device)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -1231,14 +1247,32 @@ def train_value_ft(
         p.requires_grad_(False)
 
     # Upgrade a blind checkpoint with the zero-init `world_stat_proj` residual adapter for V_world
-    if world_stats and not getattr(agent.config, "world_stats", False):
+    # and/or switch value_mode (e.g., scalar -> bce or hl_gauss) cleanly without disturbing the trunk.
+    need_world_up = bool(world_stats and not getattr(agent.config, "world_stats", False))
+    need_vmode_up = bool(
+        getattr(agent.config, "value_mode", "scalar") != target_vmode
+        or (target_vmode == "hl_gauss" and int(getattr(agent.config, "value_bins", 51)) != int(value_bins))
+    )
+    if need_world_up or need_vmode_up:
         new_cfg = copy.deepcopy(agent.config)
-        new_cfg.world_stats = True
+        if need_world_up:
+            new_cfg.world_stats = True
+        if need_vmode_up:
+            new_cfg.value_mode = target_vmode
+            new_cfg.value_bins = int(value_bins)
+            new_cfg.hl_gauss_sigma = float(hl_gauss_sigma)
         upgraded = make_agent(new_cfg).to(dev)
-        missing, unexpected = upgraded.load_state_dict(agent.state_dict(), strict=False)
-        if unexpected or not all(k.startswith("world_stat_proj.") for k in missing):
-            raise RuntimeError(f"unexpected state_dict diff upgrading to V_world: missing={missing}, unexpected={unexpected}")
-        upgraded.world_stats = True
+        src_sd = dict(agent.state_dict())
+        dst_sd = upgraded.state_dict()
+        for k in list(src_sd.keys()):
+            if k in dst_sd and src_sd[k].shape != dst_sd[k].shape and k.startswith("value_head."):
+                src_sd.pop(k)
+        missing, unexpected = upgraded.load_state_dict(src_sd, strict=False)
+        ok_miss = lambda k: k.startswith("world_stat_proj.") or k.startswith("value_head.")
+        if unexpected or not all(ok_miss(k) for k in missing):
+            raise RuntimeError(f"unexpected state_dict diff upgrading checkpoint: missing={missing}, unexpected={unexpected}")
+        upgraded.world_stats = bool(new_cfg.world_stats)
+        upgraded.cts = bool(getattr(agent, "cts", False))
         agent = upgraded
 
     # Configure trainable parameter groups by mode (world_stat_proj trains with head_params!)
@@ -1358,21 +1392,21 @@ def train_value_ft(
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if need_aux:
-                    logits, vals, pair, aux_out = agent(obs_in, aux=True, loops=loops)
+                    logits, vals, pair, aux_out, v_raw = agent(obs_in, aux=True, loops=loops, return_v_logits=True)
                     with torch.no_grad():
                         ref_logits, _, ref_pair, ref_aux = ref_agent(obs_t, aux=True, loops=loops)
                 else:
-                    logits, vals, pair = agent(obs_in, aux=False, loops=loops)
+                    logits, vals, pair, v_raw = agent(obs_in, aux=False, loops=loops, return_v_logits=True)
                     if eff_pol_coef > 0.0:
                         with torch.no_grad():
                             ref_logits, _, ref_pair = ref_agent(obs_t, aux=False, loops=loops)
 
                 v_f = vals.float()
-                if huber_delta > 0.0:
-                    # MIRAS/Yaad robust Huber regression (2x scaled so |err|<=delta matches MSE curvature)
-                    err_elem = 2.0 * F.huber_loss(v_f, y_t, reduction="none", delta=float(huber_delta))
-                else:
-                    err_elem = (v_f - y_t) ** 2
+                err_elem = compute_value_loss(
+                    v_raw.float(), y_t,
+                    loss_type=eff_vloss, value_mode=target_vmode,
+                    huber_delta=eff_huber_delta, sigma_ratio=hl_gauss_sigma,
+                )
                 val_loss = torch.sum(w_t * err_elem) / torch.clamp(torch.sum(w_t), min=1e-6)
                 sym_loss = torch.mean((v_f[0::2] + v_f[1::2]) ** 2)
                 loss = val_loss + sym_coef * sym_loss
@@ -1504,6 +1538,10 @@ def main() -> None:
     ap.add_argument("--sym-coef", type=float, default=0.25)
     ap.add_argument("--huber-delta", type=float, default=0.0,
                     help="MIRAS/Yaad robust Huber delta on value targets (0.0 = MSE; e.g. 0.5–1.0 reduces crit/RNG outlier variance)")
+    ap.add_argument("--value-loss", choices=("auto", "mse", "huber", "bce", "hl_gauss"), default="auto",
+                    help="value head loss ('auto' uses huber if --huber-delta>0 else mse; 'bce'/'hl_gauss' upgrade the value head)")
+    ap.add_argument("--value-bins", type=int, default=51, help="distributional value bins when --value-loss hl_gauss")
+    ap.add_argument("--hl-gauss-sigma", type=float, default=0.75, help="HL-Gauss std in bin widths")
     ap.add_argument("--pol-anchor", type=float, default=1.0)
     ap.add_argument("--source-weights", type=float, nargs=3, default=None,
                     help="override loss weights for (offpol, search_traj, child_mc)")
@@ -1672,6 +1710,9 @@ def main() -> None:
         world_stats=args.world_stats,
         world_stat_jitter=args.world_stat_jitter,
         huber_delta=args.huber_delta,
+        value_loss=args.value_loss,
+        value_bins=args.value_bins,
+        hl_gauss_sigma=args.hl_gauss_sigma,
     )
 
 

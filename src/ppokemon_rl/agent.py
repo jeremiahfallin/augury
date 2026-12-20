@@ -28,6 +28,7 @@ from torch import nn
 from .actions import COMPONENTS, N_LOGITS, NULL
 from .engine import active_dex_vocab, infer_checkpoint_vocab
 from .features import TEAM_SIZE, ObsEncoder
+from .value_loss import VALID_VALUE_MODES, expected_value_from_logits, hl_gauss_bin_centers
 
 
 @dataclass
@@ -51,6 +52,12 @@ class AgentConfig:
     loop_rank: int = 0  # Ekbote et al. Loop Matrix adapter rank inside core blocks (0 disables)
     world_stats: bool = False  # zero-init foe world-stat residual adapter for V_world critics
     cts: bool = False  # Closed Team Sheet (CTS) mode: opponent items/abilities/moves masked until revealed
+    species_mode: str = "legacy"  # "legacy" (species_emb+species_feat), "none" (weight only), or "movepool" (CTS legal movepool/ability/mega bag, zero species ID)
+    hide_species: bool = False  # legacy shorthand: when True & species_mode="legacy", zeroes species_emb & static species_feat
+    species_dropout: float = 0.0  # training-time dropout prob on species_emb & static species_feat (legacy mode)
+    value_mode: str = "scalar"  # "scalar" (MSE/Huber), "bce" (sigmoid logit), or "hl_gauss" (K-bin dist)
+    value_bins: int = 51  # number of bins when value_mode="hl_gauss"
+    hl_gauss_sigma: float = 0.75  # Gaussian std in bin widths for value_mode="hl_gauss"
 
 
 def _mlp(*dims: int) -> nn.Sequential:
@@ -73,8 +80,15 @@ class Agent(nn.Module):
         self.own = _mlp(own, c.pokemon_dim, c.pokemon_dim)
         self.foe = _mlp(foe, c.pokemon_dim, c.pokemon_dim)
         self.trunk = _mlp(c.hidden + 2 * TEAM_SIZE * c.pokemon_dim, c.hidden, c.hidden)
+        if c.value_mode not in VALID_VALUE_MODES:
+            raise ValueError(f"Unknown value_mode {c.value_mode!r}; expected one of {VALID_VALUE_MODES}")
+        val_out_dim = int(c.value_bins) if c.value_mode == "hl_gauss" else 1
         self.policy = nn.Linear(c.hidden, N_LOGITS - 1)  # NULL's logit is fixed at 0
-        self.value = nn.Linear(c.hidden, 1)
+        self.value = nn.Linear(c.hidden, val_out_dim)
+        if c.value_mode == "hl_gauss":
+            self.register_buffer("value_bin_centers", hl_gauss_bin_centers(c.value_bins), persistent=False)
+        else:
+            self.value_bin_centers = None
         self.pair_gate = nn.Linear(c.hidden, c.pair_dim) if c.pair_dim > 0 else None
         self.pair_emb = nn.Embedding(N_LOGITS, c.pair_dim, padding_idx=NULL) if c.pair_dim > 0 else None
         self.aux = nn.ModuleDict({name: nn.Linear(c.hidden, width) for name, width in c.aux.items()})
@@ -92,18 +106,24 @@ class Agent(nn.Module):
         for head in self.aux.values():
             nn.init.orthogonal_(head.weight, 1.0)
 
-    def forward(self, obs: torch.Tensor, aux: bool = False):
+    def forward(self, obs: torch.Tensor, aux: bool = False, *, return_v_logits: bool = False):
         """obs [B, OBS_LEN] → (logits [B, N_LOGITS], value [B], pair_gate [B, pair_dim]),
         plus each auxiliary head's output {name: [B, width]} with `aux`."""
         g, own, foe = self.encoder(obs)
         h = torch.cat([self.glob(g), self.own(own).flatten(1), self.foe(foe).flatten(1)], 1)
         h = self.trunk(h)
         logits = nn.functional.pad(self.policy(h), (0, 1))
-        value = self.value(h).squeeze(-1)
+        v_raw = self.value(h)
+        value = expected_value_from_logits(v_raw, self.config.value_mode, self.value_bin_centers)
         pair = self.pair_gate(h) if self.pair_gate is not None else h.new_empty(h.shape[0], 0)
         if not aux:
+            if return_v_logits:
+                return logits, value, pair, v_raw
             return logits, value, pair
-        return logits, value, pair, {name: head(h) for name, head in self.aux.items()}
+        aux_out = {name: head(h) for name, head in self.aux.items()}
+        if return_v_logits:
+            return logits, value, pair, aux_out, v_raw
+        return logits, value, pair, aux_out
 
 
 def choice_logits(
@@ -340,6 +360,12 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg.setdefault("loop_rank", 0)  # pre-Gen-5 checkpoints used strict weight sharing across loops
     cfg.setdefault("world_stats", False)  # pre-V_world checkpoints have no foe stat adapter
     cfg.setdefault("cts", False)  # pre-CTS checkpoints were trained under Open Team Sheets
+    cfg.setdefault("species_mode", "legacy")
+    cfg.setdefault("hide_species", False)
+    cfg.setdefault("species_dropout", 0.0)
+    cfg.setdefault("value_mode", "scalar")
+    cfg.setdefault("value_bins", 51)
+    cfg.setdefault("hl_gauss_sigma", 0.75)
     if "aux" in cfg and cfg["aux"]:
         cfg["aux"] = sync_cts_aux_widths(cfg["aux"])
     agent = make_agent(AgentConfig(**cfg)).to(device)

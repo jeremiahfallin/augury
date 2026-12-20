@@ -21,9 +21,28 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from .move_style import STYLE_SERIES_KEYS
+
 PROJECT_DIR = Path(__file__).resolve().parents[2]
+DOCS_DIR = PROJECT_DIR / "docs"
 HTML_PATH = Path(__file__).with_name("dashboard.html")
 RUNNING_WINDOW_S = 180.0  # consider a run active if metrics.jsonl updated within 3 minutes
+
+DISCORD_DOCS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "backlog",
+        "Unimplemented Backlog",
+        "DISCORD_BACKLOG.md",
+        "20 remaining prioritized ideas from the pkmn.ai Discord logs",
+    ),
+    (
+        "ideas",
+        "Original Discord Ideas",
+        "DISCORD_IDEAS.md",
+        "Initial Dec 7 synthesis of the pkmn.ai Discord logs",
+    ),
+)
+DISCORD_DOC_MAP = {doc_id: (title, filename, subtitle) for doc_id, title, filename, subtitle in DISCORD_DOCS}
 
 SERIES_KEYS = (
     "update",
@@ -41,9 +60,18 @@ SERIES_KEYS = (
     "epochs",
     "policy_loss",
     "value_loss",
+    "val_bce",
+    "priv_vloss",
+    "priv_evar",
+    "priv_val_bce",
     "entropy",
+    "preview_entropy",
+    "battle_entropy",
     "approx_kl",
+    "preview_approx_kl",
     "magnet_kl",
+    "preview_magnet_kl",
+    "battle_magnet_kl",
     "magnet_coef",
     "spec_kl",
     "spec_kl_coef",
@@ -95,6 +123,7 @@ SERIES_KEYS = (
     "exploiter_s",
     "tourney_s",
     "panics",
+    *STYLE_SERIES_KEYS,
 )
 
 # Metrics where we compute peak (best) and recent trend for quick health assessment.
@@ -688,6 +717,7 @@ class RunStore:
         runs: list[dict[str, Any]] = []
         showdown: list[dict[str, Any]] = []
         tournaments: list[dict[str, Any]] = []
+        species_reports: list[dict[str, Any]] = []
         if self.runs_dir.is_dir():
             for child in sorted(self.runs_dir.iterdir()):
                 if not child.is_dir() or child.name.startswith("."):
@@ -709,6 +739,22 @@ class RunStore:
                         "top_elo": _clean_num(top.get("elo")),
                         "has_history": len(tdata.get("history") or []) >= 2,
                     })
+                species_path = child / "species.json"
+                if species_path.is_file():
+                    sdata = _read_json(species_path)
+                    ssum = sdata.get("summary") if isinstance(sdata.get("summary"), dict) else {}
+                    species_reports.append({
+                        "name": child.name,
+                        "mtime": species_path.stat().st_mtime,
+                        "checkpoint": sdata.get("checkpoint", ""),
+                        "opponent": sdata.get("opponent", ""),
+                        "teams": sdata.get("teams", ""),
+                        "cts": bool(sdata.get("cts", False)),
+                        "species_mode": sdata.get("species_mode", ""),
+                        "battles": int(sdata.get("battles") or 0),
+                        "species_count": int(ssum.get("species_count") or len(sdata.get("species") or [])),
+                        "corr_impact": _clean_num(ssum.get("corr_impact")),
+                    })
                 if has_summary and not has_metrics:
                     cfg = _read_json(child / "config.json")
                     summary = _read_json(child / "summary.json")
@@ -722,16 +768,19 @@ class RunStore:
                 elif has_metrics or has_config:
                     summary_obj = self._run_summary(child, now)
                     summary_obj["has_tournament"] = tourney_path.is_file()
+                    summary_obj["has_species"] = species_path.is_file()
                     runs.append(summary_obj)
 
         # Running first, then newest mtime first.
         runs.sort(key=lambda r: (0 if r["status"] == "running" else 1, -r["mtime"]))
         showdown.sort(key=lambda s: -s["mtime"])
         tournaments.sort(key=lambda t: -t["mtime"])
+        species_reports.sort(key=lambda s: -s["mtime"])
         return {
             "runs": runs,
             "showdown": showdown,
             "tournaments": tournaments,
+            "species_reports": species_reports,
             "server_time": now,
             "runs_dir": str(self.runs_dir),
         }
@@ -755,6 +804,15 @@ class RunStore:
         if not name or name != Path(name).name or name.startswith("."):
             return None
         path = self.runs_dir / name / "tournament.json"
+        if not path.is_file():
+            return None
+        data = _read_json(path)
+        return data if data else None
+
+    def get_species_report(self, name: str) -> dict[str, Any] | None:
+        if not name or name != Path(name).name or name.startswith("."):
+            return None
+        path = self.runs_dir / name / "species.json"
         if not path.is_file():
             return None
         data = _read_json(path)
@@ -801,7 +859,50 @@ def query_system() -> dict[str, Any]:
     return {"gpu": gpu, "server_time": time.time()}
 
 
-def make_handler(store: RunStore, html_bytes: bytes):
+def list_discord_docs(docs_dir: Path = DOCS_DIR) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for doc_id, title, filename, subtitle in DISCORD_DOCS:
+        p = docs_dir / filename
+        try:
+            st = p.stat()
+            exists, mtime, size = True, st.st_mtime, st.st_size
+        except OSError:
+            exists, mtime, size = False, None, 0
+        items.append({
+            "id": doc_id,
+            "title": title,
+            "subtitle": subtitle,
+            "filename": filename,
+            "exists": exists,
+            "mtime": mtime,
+            "size": size,
+        })
+    return items
+
+
+def read_discord_doc(docs_dir: Path, doc_id: str) -> dict[str, Any] | None:
+    meta = DISCORD_DOC_MAP.get(doc_id)
+    if meta is None:
+        return None
+    title, filename, subtitle = meta
+    p = docs_dir / filename
+    try:
+        st = p.stat()
+        markdown = p.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return {
+        "id": doc_id,
+        "title": title,
+        "subtitle": subtitle,
+        "filename": filename,
+        "mtime": st.st_mtime,
+        "size": st.st_size,
+        "markdown": markdown,
+    }
+
+
+def make_handler(store: RunStore, html_bytes: bytes, docs_dir: Path = DOCS_DIR):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # quiet stdout
             return
@@ -838,6 +939,22 @@ def make_handler(store: RunStore, html_bytes: bytes):
                     self._send_json({"error": f"tournament {name!r} not found"}, HTTPStatus.NOT_FOUND)
                 else:
                     self._send_json(data)
+            elif path.startswith("/api/species/"):
+                name = unquote(path.removeprefix("/api/species/"))
+                data = store.get_species_report(name)
+                if data is None:
+                    self._send_json({"error": f"species report {name!r} not found"}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_json(data)
+            elif path == "/api/docs":
+                self._send_json({"docs": list_discord_docs(docs_dir)})
+            elif path.startswith("/api/doc/"):
+                doc_id = unquote(path.removeprefix("/api/doc/"))
+                data = read_discord_doc(docs_dir, doc_id)
+                if data is None:
+                    self._send_json({"error": f"doc {doc_id!r} not found"}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_json(data)
             elif path == "/api/system":
                 self._send_json(query_system())
             elif path == "/health":
@@ -852,10 +969,16 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def create_server(runs_dir: Path, host: str = "127.0.0.1", port: int = 8019) -> ReusableThreadingHTTPServer:
+def create_server(
+    runs_dir: Path,
+    host: str = "127.0.0.1",
+    port: int = 8019,
+    docs_dir: Path | None = None,
+) -> ReusableThreadingHTTPServer:
     store = RunStore(runs_dir)
     html = HTML_PATH.read_bytes()
-    return ReusableThreadingHTTPServer((host, port), make_handler(store, html))
+    resolved_docs = DOCS_DIR if docs_dir is None else docs_dir
+    return ReusableThreadingHTTPServer((host, port), make_handler(store, html, resolved_docs))
 
 
 def main() -> None:

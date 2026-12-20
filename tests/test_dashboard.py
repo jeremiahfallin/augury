@@ -264,3 +264,135 @@ def test_dashboard_supports_distill_and_specialist_runs(tmp_path):
     assert spec["health"]["level"] == "good"
     assert spec["health"]["primary_metric"] == "vs_base"
     assert spec["latest"]["vs_base"] == pytest.approx(0.59)
+
+
+def test_dashboard_serves_discord_docs(tmp_path):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "DISCORD_BACKLOG.md").write_text("# Backlog\n\n## Tier 1\n- Idea A\n", encoding="utf-8")
+    (docs_dir / "DISCORD_IDEAS.md").write_text("# Original Ideas\n\n| # | Idea |\n|---|---|\n| 1 | Foo |\n", encoding="utf-8")
+    (docs_dir / "SECRET.md").write_text("do not serve", encoding="utf-8")
+
+    server = create_server(runs_dir, host="127.0.0.1", port=0, docs_dir=docs_dir)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{base}/") as r:
+            html = r.read().decode("utf-8")
+        assert 'data-tab="ideas"' in html
+        assert "Discord Ideas" in html
+
+        with opener.open(f"{base}/api/docs") as r:
+            docs_list = json.loads(r.read())
+        ids = [d["id"] for d in docs_list["docs"]]
+        assert ids == ["backlog", "ideas"]
+        assert all(d["exists"] for d in docs_list["docs"])
+
+        with opener.open(f"{base}/api/doc/backlog") as r:
+            backlog = json.loads(r.read())
+        assert backlog["filename"] == "DISCORD_BACKLOG.md"
+        assert "# Backlog" in backlog["markdown"]
+
+        with opener.open(f"{base}/api/doc/ideas") as r:
+            ideas = json.loads(r.read())
+        assert ideas["filename"] == "DISCORD_IDEAS.md"
+        assert "| 1 | Foo |" in ideas["markdown"]
+
+        for bad in ("secret", "..%2FSECRET.md", "unknown"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                opener.open(f"{base}/api/doc/{bad}")
+            assert exc.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_default_docs_dir_finds_repo_discord_docs(tmp_path):
+    server = create_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{base}/api/docs") as r:
+            docs = json.loads(r.read())["docs"]
+        assert [d["id"] for d in docs] == ["backlog", "ideas"]
+        assert all(d["exists"] and d["size"] > 1000 for d in docs)
+        for doc_id in ("backlog", "ideas"):
+            with opener.open(f"{base}/api/doc/{doc_id}") as r:
+                payload = json.loads(r.read())
+            assert len(payload["markdown"]) > 1000
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_serves_species_report(tmp_path):
+    sp_dir = tmp_path / "species-xformer-self-meta"
+    sp_dir.mkdir(parents=True)
+    report = {
+        "version": 1,
+        "generated_at": "2026-12-18 10:50:00",
+        "checkpoint": "runs/xformer-md-cts-007/latest.pt",
+        "opponent": "self",
+        "teams": "meta",
+        "cts": True,
+        "species_mode": "movepool",
+        "battles": 500,
+        "summary": {
+            "samples": 1000,
+            "species_count": 2,
+            "overall_wr": 0.5,
+            "overall_pred_wr": 0.502,
+            "corr_pred_actual": 0.78,
+            "corr_impact": 0.81,
+        },
+        "species": [
+            {
+                "species_id": 1, "id": "incineroar", "name": "Incineroar", "types": ["Fire", "Dark"],
+                "bst": 530, "games": 200, "usage_pct": 20.0, "non_mirror_games": 160,
+                "wins": 92, "losses": 68, "ties": 0, "win_rate": 0.575, "ci95": 0.076,
+                "model_pred_wr": 0.56, "t1_pred_wr": 0.565, "model_impact_pp": 3.4,
+                "actual_impact_pp": 4.1, "val_gap_pp": -1.5, "impact_gap_pp": -0.7,
+                "bring_rate": 0.82, "lead_rate": 0.45, "brought_games": 130,
+                "brought_wr": 0.59, "benched_wr": 0.50, "lead_games": 72, "lead_wr": 0.61,
+                "vs_games": 160, "vs_win_rate": 0.425, "model_vs_pred_wr": 0.44,
+            },
+        ],
+    }
+    (sp_dir / "species.json").write_text(json.dumps(report), encoding="utf-8")
+
+    server = create_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{base}/") as r:
+            html = r.read().decode("utf-8")
+        assert 'data-tab="species"' in html
+        assert "Species Meta" in html
+
+        with opener.open(f"{base}/api/runs") as r:
+            listing = json.loads(r.read())
+        assert [s["name"] for s in listing["species_reports"]] == ["species-xformer-self-meta"]
+        assert listing["species_reports"][0]["species_mode"] == "movepool"
+
+        with opener.open(f"{base}/api/species/species-xformer-self-meta") as r:
+            loaded = json.loads(r.read())
+        assert loaded["species"][0]["name"] == "Incineroar"
+        assert loaded["summary"]["corr_impact"] == pytest.approx(0.81)
+
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            opener.open(f"{base}/api/species/..%2Fescape")
+        assert exc.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -39,6 +39,7 @@ from .arena import (
 )
 from .engine import engine_commit, random_seed
 from .features import check_engine
+from .move_style import MoveStyleCounter, format_style_table
 from .samples import SampleWriter
 from .search import MatrixSearcher, SearchConfig, eval_search_match
 from .teams import build_species_overrides_list, build_team_pool
@@ -90,6 +91,7 @@ def play_match(
     paired: bool = True,
     cts: bool = False,
     opp_cts: bool | None = None,
+    track_style: bool = False,
 ) -> dict:
     """`a` against `b` (a `Player` or a built-in Rust policy name: `random`, `max_base_power`,
     `simple_heuristics`) over `battles` battles; returns `a`'s results.
@@ -145,8 +147,15 @@ def play_match(
         )
     wins = losses = draws = panics = 0
     pair_scores: dict[int, list[float]] = {}
+    style_a = MoveStyleCounter() if track_style else None
+    style_b = MoveStyleCounter() if (track_style and builtin is None) else None
     while arena.running:
-        for f in arena.round()[1]:
+        acted, finished = arena.round()
+        if style_a is not None and a in acted:
+            style_a.record_round_decisions(acted[a])
+        if style_b is not None and not isinstance(b, str) and b in acted:
+            style_b.record_round_decisions(acted[b])
+        for f in finished:
             if f.reason == "panic":
                 panics += 1
             a_side = 0 if f.players[0] is a else 1
@@ -161,7 +170,14 @@ def play_match(
                 score = 0.0
             if paired and f.pair_id is not None:
                 pair_scores.setdefault(f.pair_id, []).append(score)
-    return summarize_match(wins, losses, draws, panics, pair_scores if paired else None, paired=paired)
+    out = summarize_match(wins, losses, draws, panics, pair_scores if paired else None, paired=paired)
+    if style_a is not None and style_a.turns > 0:
+        out["move_style"] = (
+            {"ours": style_a.to_dict(), "opponent": style_b.to_dict()}
+            if style_b is not None and style_b.turns > 0
+            else {"ours": style_a.to_dict()}
+        )
+    return out
 
 
 def _format_result(label: str, r: dict, secs: float) -> str:
@@ -266,6 +282,13 @@ def _run_parallel_search_eval(args: argparse.Namespace, shards: list[int], raw_a
                 + f"{len(payloads)} workers]",
                 flush=True,
             )
+            ms = merged.get("move_style")
+            if args.style and isinstance(ms, dict) and ms.get("ours"):
+                ours_lbl = Path(args.checkpoint).parent.name or args.checkpoint
+                opp_lbl = Path(label).parent.name if Path(label).is_file() else label
+                tbl = format_style_table(ms["ours"], ms.get("opponent"), ours_label=ours_lbl, opp_label=opp_lbl)
+                if tbl:
+                    print(tbl, flush=True)
 
 
 def main() -> None:
@@ -333,6 +356,8 @@ def main() -> None:
     ap.add_argument("--opp-bring-mode", choices=("marginal", "nash"), default="marginal")
     ap.add_argument("--opp-bring-temp", type=float, default=0.25)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--style", action=argparse.BooleanOptionalAction, default=True,
+                    help="compute and print move-style breakdown (attack/protect/boost/support/switch)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--_worker-json", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -446,10 +471,20 @@ def main() -> None:
                 searcher, opp, args.battles, match_rng,
                 team_pool=team_pool, paired=args.paired, opp_cts=use_opp_cts,
                 verbose=True, return_pair_means=bool(args._worker_json),
+                track_style=args.style,
             )
             worker_entries.append({"label": label, "result": r})
             print(_format_result(f"{args.checkpoint}[{tag}] vs {label} ({args.teams})", r, time.perf_counter() - t0)
                   + f"  [{r['avg_ms_per_decision']:.1f} ms/dec, {r['avg_leaves_per_decision']:.0f} leaves]")
+            if not args._worker_json and args.style and isinstance(r.get("move_style"), dict) and r["move_style"].get("ours"):
+                ours_lbl = Path(args.checkpoint).parent.name or args.checkpoint
+                opp_lbl = Path(label).parent.name if Path(label).is_file() else label
+                tbl = format_style_table(
+                    r["move_style"]["ours"], r["move_style"].get("opponent"),
+                    ours_label=ours_lbl, opp_label=opp_lbl,
+                )
+                if tbl:
+                    print(tbl)
         if args._worker_json:
             Path(args._worker_json).write_text(
                 json.dumps({"tag": tag, "results": worker_entries}),
@@ -469,9 +504,18 @@ def main() -> None:
                        team_pool=team_pool, opp_team_pool=opp_team_pool,
                        species_overrides=species_overrides,
                        threads=args.threads, paired=args.paired,
-                       cts=use_cts, opp_cts=use_opp_cts)
+                       cts=use_cts, opp_cts=use_opp_cts, track_style=args.style)
         tag = "[CTS]" if use_cts else ""
         print(_format_result(f"{args.checkpoint}{tag} vs {label} ({teams_label})", r, time.perf_counter() - t0))
+        if args.style and isinstance(r.get("move_style"), dict) and r["move_style"].get("ours"):
+            ours_lbl = Path(args.checkpoint).parent.name or args.checkpoint
+            opp_lbl = Path(label).parent.name if Path(label).is_file() else label
+            tbl = format_style_table(
+                r["move_style"]["ours"], r["move_style"].get("opponent"),
+                ours_label=ours_lbl, opp_label=opp_lbl,
+            )
+            if tbl:
+                print(tbl)
 
 
 if __name__ == "__main__":

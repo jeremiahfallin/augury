@@ -285,6 +285,201 @@
   .hm-table th.hm-col { font-size: 10.5px; text-align: center; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
   .hm-cell { text-align: center; font-weight: 600; font-size: 11px; padding: 6px 8px; }
   .hm-diag { background: var(--surface-2); color: var(--muted); }
+
+  /* Discord Ideas reader */
+  .doc-toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; margin-bottom: 14px;
+  }
+  .doc-pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .doc-pill {
+    display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px;
+    padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--text-soft); cursor: pointer; text-align: left;
+  }
+  .doc-pill:hover { border-color: #6e7681; color: var(--text); }
+  .doc-pill.active {
+    background: rgba(88,166,255,0.14); border-color: var(--accent); color: var(--text);
+  }
+  .doc-pill-title { font-size: 12.5px; font-weight: 600; }
+  .doc-pill-file { font-size: 10.5px; font-family: var(--mono); color: var(--muted); }
+  .doc-pill.active .doc-pill-file { color: #79c0ff; }
+  .doc-tools-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .doc-search-wrap { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+  .doc-search { width: 240px; }
+  .doc-match-count { font-family: var(--mono); font-size: 11px; color: var(--muted); min-width: 58px; }
+  .doc-meta {
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+    margin: -4px 2px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .doc-layout {
+    display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start;
+  }
+  .doc-toc {
+    position: sticky; top: 12px; max-height: calc(100vh - 180px); overflow-y: auto;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 10px 12px;
+  }
+  .doc-toc-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--muted); padding: 2px 6px 8px; border-bottom: 1px solid var(--border-soft); margin-bottom: 6px;
+  }
+  .doc-toc-link {
+    display: block; padding: 4px 7px; border-radius: 5px; font-size: 12px; line-height: 1.35;
+    color: var(--text-soft); text-decoration: none; cursor: pointer;
+    border-left: 2px solid transparent; margin: 1px 0;
+  }
+  .doc-toc-link:hover { background: var(--surface-2); color: var(--text); }
+  .doc-toc-link.lvl-2 { font-weight: 600; color: var(--text); margin-top: 4px; }
+  .doc-toc-link.lvl-3 { padding-left: 16px; font-size: 11.5px; color: var(--muted); }
+  .doc-toc-link.lvl-3:hover { color: var(--accent); }
+  .doc-body {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 24px 28px 36px; line-height: 1.65; font-size: 14px; color: var(--text-soft);
+    min-width: 0; overflow-wrap: anywhere;
+  }
+  .doc-body > :first-child { margin-top: 0; }
+  .doc-body h1 {
+    font-size: 22px; color: var(--text); margin: 0 0 14px; padding-bottom: 10px;
+    border-bottom: 1px solid var(--border); line-height: 1.3;
+  }
+  .doc-body h2 {
+    font-size: 17px; color: var(--text); margin: 28px 0 12px; padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-soft); line-height: 1.35; scroll-margin-top: 16px;
+  }
+  .doc-body h3 {
+    font-size: 14.5px; color: #79c0ff; margin: 22px 0 8px; line-height: 1.35; scroll-margin-top: 16px;
+  }
+  .doc-body h4 { font-size: 13.5px; color: var(--text); margin: 16px 0 6px; }
+  .doc-body p { margin: 0 0 11px; }
+  .doc-body strong { color: var(--text); }
+  .doc-body a { color: var(--accent); text-decoration: none; }
+  .doc-body a:hover { text-decoration: underline; }
+  .doc-body .doc-local-ref {
+    font-family: var(--mono); font-size: 12px; color: #a5d6ff;
+    background: rgba(88,166,255,0.1); border: 1px solid rgba(88,166,255,0.25);
+    border-radius: 4px; padding: 0 5px;
+  }
+  .doc-body ul, .doc-body ol { margin: 0 0 12px; padding-left: 22px; }
+  .doc-body li { margin: 4px 0; }
+  .doc-body li > ul, .doc-body li > ol { margin: 4px 0 4px; }
+  .doc-body code {
+    font-family: var(--mono); font-size: 12px; color: #e6edf3;
+    background: var(--surface-2); border: 1px solid var(--border-soft);
+    border-radius: 4px; padding: 1px 5px;
+  }
+  .doc-body pre.md-code {
+    background: #090c10; border: 1px solid var(--border); border-radius: 7px;
+    padding: 12px 14px; overflow-x: auto; margin: 10px 0 14px; line-height: 1.5;
+  }
+  .doc-body pre.md-code code {
+    background: transparent; border: none; padding: 0; font-size: 12px; color: var(--text-soft);
+  }
+  .doc-body blockquote.md-quote {
+    margin: 10px 0 14px; padding: 8px 14px; border-left: 3px solid var(--accent);
+    background: rgba(88,166,255,0.06); color: var(--text-soft); border-radius: 0 6px 6px 0;
+  }
+  .doc-body blockquote.md-quote p:last-child { margin-bottom: 0; }
+  .doc-body hr { border: none; border-top: 1px solid var(--border-soft); margin: 22px 0; }
+  .doc-body .md-table-wrap {
+    overflow-x: auto; margin: 12px 0 16px; border: 1px solid var(--border); border-radius: 7px;
+  }
+  .doc-body table.md-table { width: 100%; border-collapse: collapse; font-family: var(--sans); font-size: 12.5px; }
+  .doc-body table.md-table th, .doc-body table.md-table td {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-soft); white-space: normal;
+    vertical-align: top; text-transform: none; letter-spacing: 0; cursor: default;
+  }
+  .doc-body table.md-table th { background: var(--surface-2); color: var(--text); font-weight: 600; font-size: 12px; }
+  .doc-body table.md-table tr:last-child td { border-bottom: none; }
+  .doc-body mark.doc-hit {
+    background: rgba(210,153,34,0.38); color: var(--text); border-radius: 2px; padding: 0 1px;
+  }
+  @media (max-width: 1100px) {
+    .doc-layout { grid-template-columns: 1fr; }
+    .doc-toc { position: static; max-height: 220px; }
+  }
+
+  /* Species Meta & Model Valuation */
+  .sp-meta-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-bottom: 12px;
+  }
+  .sp-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text-soft); font-size: 11px;
+  }
+  .sp-badge.accent { border-color: rgba(88,166,255,0.45); color: #79c0ff; background: rgba(88,166,255,0.10); }
+  .sp-badge.good { border-color: rgba(63,185,80,0.45); color: #56d364; background: rgba(63,185,80,0.10); }
+  .sp-highlights {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
+  }
+  @media (max-width: 1150px) { .sp-highlights { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .sp-highlights { grid-template-columns: 1fr; } }
+  .sp-hi-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .sp-hi-title {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--muted); margin-bottom: 7px; display: flex; justify-content: space-between;
+  }
+  .sp-hi-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; padding: 3px 0; border-bottom: 1px solid var(--border-soft);
+  }
+  .sp-hi-row:last-child { border-bottom: none; }
+  .sp-hi-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sp-hi-val { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+  .sp-scatter-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .sp-scatter-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .sp-scatter-legend {
+    display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap;
+  }
+  .sp-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .sp-controls {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .sp-controls-left, .sp-controls-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sp-preset.active {
+    background: rgba(88,166,255,0.16); border-color: var(--accent); color: var(--text);
+  }
+  .sp-name-cell { display: flex; align-items: center; gap: 6px; font-family: var(--sans); }
+  .sp-mon-name { font-weight: 600; color: var(--text); }
+  .type-pill {
+    display: inline-block; font-size: 9.5px; font-family: var(--mono); font-weight: 600;
+    padding: 1px 5px; border-radius: 4px; color: #fff; text-shadow: 0 1px 1px rgba(0,0,0,0.45);
+    letter-spacing: 0.02em;
+  }
+  .sp-bar-cell { display: inline-flex; align-items: center; gap: 6px; }
+  .sp-bar-track {
+    width: 48px; height: 6px; border-radius: 3px; background: var(--surface-2);
+    border: 1px solid var(--border-soft); overflow: hidden; display: inline-block; position: relative;
+  }
+  .sp-bar-fill { height: 100%; display: block; border-radius: 2px; }
+  .sp-div-track {
+    width: 58px; height: 7px; border-radius: 3px; background: var(--surface-2);
+    border: 1px solid var(--border-soft); position: relative; display: inline-block; overflow: hidden;
+  }
+  .sp-div-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: #484f58; }
+  .sp-div-fill { position: absolute; top: 0; bottom: 0; }
+  .sp-gap-pill {
+    display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  }
+  .sp-gap-over { color: #ffa657; background: rgba(240,136,62,0.14); border: 1px solid rgba(240,136,62,0.38); }
+  .sp-gap-under { color: #56d364; background: rgba(63,185,80,0.14); border: 1px solid rgba(63,185,80,0.38); }
+  .sp-gap-ok { color: var(--muted); background: var(--surface-2); border: 1px solid var(--border-soft); }
+  .sp-empty-cmd {
+    display: inline-block; margin-top: 10px; padding: 8px 12px; border-radius: 6px;
+    background: #090c10; border: 1px solid var(--border); font-family: var(--mono);
+    font-size: 12px; color: #79c0ff; user-select: all;
+  }
 </style>
 </head>
 <body>
@@ -325,7 +520,9 @@
         <button class="tab-btn" data-tab="compare">Leaderboard &amp; Diff</button>
         <button class="tab-btn" data-tab="tourney">Tournament &amp; Elo</button>
         <button class="tab-btn" data-tab="showdown">Showdown Bench</button>
+        <button class="tab-btn" data-tab="species">Species Meta</button>
         <button class="tab-btn" data-tab="logs">Live Log</button>
+        <button class="tab-btn" data-tab="ideas">Discord Ideas</button>
       </div>
       <div class="controls" id="chartControls">
         <label class="ctrl-label">X-Axis
@@ -392,12 +589,90 @@
         <div class="table-wrap"><table id="showdownTable"></table></div>
       </div>
 
+      <div id="tab-species" class="hidden">
+        <div class="section-head">
+          <span class="section-title">Species Win Rates &amp; Model Valuation</span>
+          <select id="speciesSelect"></select>
+        </div>
+        <div id="speciesMetaBar" class="sp-meta-bar"></div>
+        <div id="speciesEmpty" class="empty hidden">
+          <div>No species reports (<code>runs/*/species.json</code>) found yet.</div>
+          <div style="margin-top:6px;font-size:12px">Generate one from any checkpoint (works with or without species embeddings):</div>
+          <div class="sp-empty-cmd">uv run ppk-species runs/&lt;run&gt;/latest.pt --teams meta --battles 2000</div>
+        </div>
+        <div id="speciesContent" class="hidden">
+          <div id="speciesHighlights" class="sp-highlights"></div>
+          <div class="sp-scatter-card">
+            <div class="sp-scatter-head">
+              <div>
+                <span class="section-title" style="font-size:13px">What the Model Thinks vs Actual Win Rate</span>
+                <span style="color:var(--muted);font-size:11.5px;margin-left:8px">Above diagonal = underrated · Below diagonal = overrated</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button id="btnSpModeWr" class="sp-preset active" title="Team Preview predicted WR vs Actual WR">Raw WR %</button>
+                <button id="btnSpModeImp" class="sp-preset" title="Ridge team-controlled Team Preview value impact vs actual win impact">Team-Controlled Impact (pp)</button>
+              </div>
+            </div>
+            <div class="sp-scatter-legend">
+              <span><span class="sp-dot" style="background:#3fb950"></span>Underrated (actual &gt; model +2pp)</span>
+              <span><span class="sp-dot" style="background:#58a6ff"></span>Well calibrated (±2pp)</span>
+              <span><span class="sp-dot" style="background:#f0883e"></span>Overrated (model &gt; actual +2pp)</span>
+              <span style="margin-left:auto">Bubble size = non-mirror games · Hover any dot for full breakdown</span>
+            </div>
+            <div class="canvas-wrap" style="height:310px;margin-top:8px"><canvas id="speciesScatterCanvas"></canvas></div>
+          </div>
+
+          <div class="sp-controls">
+            <div class="sp-controls-left">
+              <input type="text" id="speciesSearch" placeholder="Filter Pokémon or type..." style="width:210px" />
+              <label class="ctrl-label">Min games
+                <select id="speciesMinGames">
+                  <option value="0">All</option>
+                  <option value="5">≥ 5</option>
+                  <option value="15" selected>≥ 15</option>
+                  <option value="30">≥ 30</option>
+                  <option value="50">≥ 50</option>
+                </select>
+              </label>
+              <span id="speciesCountLabel" style="color:var(--muted);font-family:var(--mono);font-size:11.5px"></span>
+            </div>
+            <div class="sp-controls-right" id="speciesPresets">
+              <button class="sp-preset active" data-sp-preset="all">All</button>
+              <button class="sp-preset" data-sp-preset="favorites">Model Favorites</button>
+              <button class="sp-preset" data-sp-preset="actual">Top Actual WR</button>
+              <button class="sp-preset" data-sp-preset="overrated">Overrated</button>
+              <button class="sp-preset" data-sp-preset="underrated">Underrated</button>
+              <button class="sp-preset" data-sp-preset="brought">Most Brought</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table id="speciesTable"></table></div>
+        </div>
+      </div>
+
       <div id="tab-logs" class="hidden">
         <div class="section-head">
           <span class="section-title">train.log (latest 40 lines)</span>
           <select id="logRunSelect"></select>
         </div>
         <div id="logBox" class="log-box">Select a run to inspect its log.</div>
+      </div>
+
+      <div id="tab-ideas" class="hidden">
+        <div class="doc-toolbar">
+          <div id="docPills" class="doc-pills"></div>
+          <div class="doc-tools-right">
+            <div class="doc-search-wrap">
+              <input type="text" id="docSearch" class="doc-search" placeholder="Search headings &amp; text..." />
+              <span id="docMatchCount" class="doc-match-count"></span>
+            </div>
+            <button id="btnReloadDoc" title="Re-read Markdown file from disk">Reload doc</button>
+          </div>
+        </div>
+        <div id="docMeta" class="doc-meta"></div>
+        <div class="doc-layout">
+          <nav id="docToc" class="doc-toc" aria-label="Document sections"></nav>
+          <article id="docBody" class="doc-body"><div class="empty">Loading Discord ideas...</div></article>
+        </div>
       </div>
     </div>
   </main>
@@ -484,6 +759,28 @@ const CHART_GROUPS = [
     ]
   },
   {
+    id: "style", label: "Move Style", title: "Play-Style & Move Distribution",
+    subtitle: "How often does the bot attack, protect, boost, support, or switch?",
+    charts: [
+      { key: "style_attack", title: "Attack Share (slot actions)", pct: true, yRange: [0, 1] },
+      { key: "style_protect", title: "Protect Share (slot actions)", pct: true, yRange: [0, 1] },
+      { key: "style_protect_avail", title: "Protect Rate (when legal)", pct: true, yRange: [0, 1] },
+      { key: "style_boost", title: "Boost / Setup Share", pct: true, yRange: [0, 1] },
+      { key: "style_boost_avail", title: "Boost Rate (when legal)", pct: true, yRange: [0, 1] },
+      { key: "style_support", title: "Support / Status Share", pct: true, yRange: [0, 1] },
+      { key: "style_support_avail", title: "Support Rate (when legal)", pct: true, yRange: [0, 1] },
+      { key: "style_switch", title: "Voluntary Switch Share", pct: true, yRange: [0, 1] },
+      { key: "style_switch_avail", title: "Switch Rate (when legal)", pct: true, yRange: [0, 1] },
+      { key: "style_mega_avail", title: "Mega Evolution Rate (when legal)", pct: true, yRange: [0, 1] },
+      { key: "style_spread", title: "Spread Share of Attacks", pct: true, yRange: [0, 1] },
+      { key: "style_focus_fire", title: "Doubles Focus-Fire Rate", pct: true, yRange: [0, 1] },
+      { key: "style_double_protect", title: "Double-Protect Rate (when 2x legal)", pct: true, yRange: [0, 1] },
+      { key: "style_double_switch", title: "Double-Switch Rate (when 2x legal)", pct: true, yRange: [0, 1] },
+      { key: "style_fake_out_avail", title: "Fake Out Rate (when legal)", pct: true, yRange: [0, 1] },
+      { key: "style_pivot_avail", title: "Pivot Move Rate (when legal)", pct: true, yRange: [0, 1] },
+    ]
+  },
+  {
     id: "perf", label: "Throughput", title: "Throughput & Battle Shape",
     subtitle: "Runtime speed, learning rate schedule, and battle pacing",
     charts: [
@@ -514,6 +811,16 @@ const state = {
   tournaments: [],
   tourneyCache: new Map(),
   tourneyName: null,
+  speciesReports: [],
+  speciesCache: new Map(),
+  speciesName: null,
+  speciesSearch: "",
+  speciesMinGames: 15,
+  speciesPreset: "all",
+  speciesSortCol: "model_impact_pp",
+  speciesSortDir: -1,
+  speciesScatterMode: "wr",
+  speciesPoints: [],
   details: new Map(),
   selected: new Set(),
   focusRun: localStorage.getItem("ppk_focus") || null,
@@ -531,6 +838,11 @@ const state = {
   sortDir: -1,
   logRun: null,
   chartMeta: new Map(),
+  docsMeta: [],
+  docCache: new Map(),
+  docId: localStorage.getItem("ppk_doc_id") || "backlog",
+  docSearch: "",
+  lastDocRenderKey: "",
 };
 
 function esc(s) {
@@ -657,7 +969,9 @@ async function fetchAll() {
     state.runs = runsData.runs || [];
     state.showdown = runsData.showdown || [];
     state.tournaments = runsData.tournaments || [];
+    state.speciesReports = runsData.species_reports || [];
     if (!state.tourneyName && state.tournaments.length) state.tourneyName = state.tournaments[0].name;
+    if (!state.speciesName && state.speciesReports.length) state.speciesName = state.speciesReports[0].name;
 
     for (const r of state.runs) colorFor(r.name);
 
@@ -697,6 +1011,11 @@ async function fetchAll() {
         const r = await fetch(`/api/tournament/${encodeURIComponent(state.tourneyName)}`);
         if (r.ok) state.tourneyCache.set(state.tourneyName, await r.json());
       })()] : []),
+      ...(state.speciesName && state.speciesReports.some(s => s.name === state.speciesName) ? [(async () => {
+        const r = await fetch(`/api/species/${encodeURIComponent(state.speciesName)}`);
+        if (r.ok) state.speciesCache.set(state.speciesName, await r.json());
+      })()] : []),
+      ...(state.tab === "ideas" ? [fetchDocs(false)] : []),
     ]);
 
     renderGpu(sysData.gpu);
@@ -820,14 +1139,16 @@ function renderSidebar() {
 
 function renderCurrentTab() {
   document.getElementById("chartControls").classList.toggle("hidden", state.tab !== "charts");
-  ["charts", "compare", "tourney", "showdown", "logs"].forEach(t => {
+  ["charts", "compare", "tourney", "showdown", "species", "logs", "ideas"].forEach(t => {
     document.getElementById(`tab-${t}`).classList.toggle("hidden", state.tab !== t);
   });
   if (state.tab === "charts") renderCharts();
   else if (state.tab === "compare") renderCompare();
   else if (state.tab === "tourney") renderTourney();
   else if (state.tab === "showdown") renderShowdown();
+  else if (state.tab === "species") renderSpecies();
   else if (state.tab === "logs") renderLogs();
+  else if (state.tab === "ideas") renderIdeas();
 }
 
 function selectedDetails() {
@@ -1705,6 +2026,14 @@ function renderTourney() {
     `).join("")}</tbody>`;
 }
 
+function fmtStyleLine(label, rates) {
+  if (!rates) return "";
+  const p = v => v == null ? "—" : `${(v * 100).toFixed(0)}%`;
+  const prot = rates.protect_avail != null ? `${p(rates.protect)} (${p(rates.protect_avail)} av)` : p(rates.protect);
+  const bst = rates.boost_avail != null ? `${p(rates.boost)} (${p(rates.boost_avail)} av)` : p(rates.boost);
+  return `<div><span style="color:var(--muted)">${esc(label)}:</span> Atk ${p(rates.attack)} · Prot ${prot} · Bst ${bst} · Sup ${p(rates.support)} · Sw ${p(rates.switch)}</div>`;
+}
+
 function renderShowdown() {
   const tb = document.getElementById("showdownTable");
   if (!state.showdown.length) {
@@ -1712,10 +2041,14 @@ function renderShowdown() {
     return;
   }
   tb.innerHTML = `
-    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Teams</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
+    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Teams</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Move Style (Ours vs Opp)</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
     <tbody>${state.showdown.map(b => {
       const s = b.summary || {}, c = b.config || {};
       const wr = s.win_rate != null ? `${(s.win_rate*100).toFixed(1)}% ± ${((s.ci95||0)*100).toFixed(1)}%` : "—";
+      const ms = s.move_style || null;
+      const styleCell = ms && ms.ours
+        ? `<div style="font-size:11px;line-height:1.4;white-space:nowrap">${fmtStyleLine("Ours", ms.ours.rates)}${ms.opponent ? fmtStyleLine("Opp", ms.opponent.rates) : ""}</div>`
+        : "—";
       return `<tr>
         <td>${esc(b.name)}</td>
         <td>${esc(c.checkpoint || "—")}</td>
@@ -1723,6 +2056,7 @@ function renderShowdown() {
         <td>${esc(c.teams || "—")}</td>
         <td style="font-weight:600">${wr}</td>
         <td>${s.wins ?? 0}-${s.losses ?? 0}-${s.ties ?? 0}</td>
+        <td>${styleCell}</td>
         <td style="color:${s.desyncs ? "var(--red)" : "var(--green)"}">${s.desyncs ?? 0}</td>
         <td>${s.seconds != null ? s.seconds + "s" : "—"}</td>
         <td>${esc((c.engine_commit || "—").slice(0, 7))}</td>
@@ -1740,6 +2074,731 @@ function renderLogs() {
   if (!detail) { box.textContent = "Loading log..."; return; }
   box.textContent = (detail.tail_log && detail.tail_log.length) ? detail.tail_log.join("\n") : "(train.log is empty)";
   box.scrollTop = box.scrollHeight;
+}
+
+// ---------------- Species Meta & Model Valuation ----------------
+
+const TYPE_COLORS = {
+  Normal: "#8b8f82", Fire: "#d95b26", Water: "#2f7ad6", Electric: "#c49a16",
+  Grass: "#3f9c42", Ice: "#3ea6b8", Fighting: "#b5362b", Poison: "#933ea3",
+  Ground: "#b88a3b", Flying: "#6e7ee6", Psychic: "#d4467c", Bug: "#7c9422",
+  Rock: "#9b8342", Ghost: "#634c91", Dragon: "#5c45d6", Dark: "#59483d",
+  Steel: "#728296", Fairy: "#c96a9e",
+};
+
+function typePills(types) {
+  return (types || []).map(t => {
+    const bg = TYPE_COLORS[t] || "#484f58";
+    return `<span class="type-pill" style="background:${bg}">${esc(t.slice(0, 3).toUpperCase())}</span>`;
+  }).join("");
+}
+
+function fmtPct1(v) {
+  return v == null || Number.isNaN(v) ? "—" : `${(v * 100).toFixed(1)}%`;
+}
+
+function fmtPp1(v) {
+  return v == null || Number.isNaN(v) ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(1)}pp`;
+}
+
+function speciesGapColor(gap) {
+  if (gap == null || Number.isNaN(gap)) return "#58a6ff";
+  if (gap >= 2.0) return "#f0883e";   // model overrates
+  if (gap <= -2.0) return "#3fb950";  // model underrates (outperforms model)
+  return "#58a6ff";
+}
+
+function drawSpeciesScatter(rows, mode) {
+  const canvas = document.getElementById("speciesScatterCanvas");
+  if (!canvas) return;
+  const wrap = canvas.parentElement;
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(320, wrap.clientWidth);
+  const H = Math.max(240, wrap.clientHeight);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const isImp = mode === "impact";
+  const pts = rows.filter(r =>
+    isImp
+      ? (r.model_impact_pp != null && r.actual_impact_pp != null && r.non_mirror_games > 0)
+      : (r.model_pred_wr != null && r.win_rate != null && r.non_mirror_games > 0)
+  );
+  if (!pts.length) {
+    state.speciesPoints = [];
+    ctx.fillStyle = "#8b949e";
+    ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No species meet the current filter.", W / 2, H / 2);
+    return;
+  }
+
+  const xs = pts.map(r => isImp ? r.model_impact_pp : r.model_pred_wr * 100);
+  const ys = pts.map(r => isImp ? r.actual_impact_pp : r.win_rate * 100);
+  let lo = Math.min(...xs, ...ys);
+  let hi = Math.max(...xs, ...ys);
+  if (isImp) {
+    const m = Math.max(2.5, Math.abs(lo), Math.abs(hi)) * 1.12;
+    lo = -m; hi = m;
+  } else {
+    const pad = Math.max(2.5, (hi - lo) * 0.12);
+    lo = Math.max(0, Math.floor((lo - pad) / 2) * 2);
+    hi = Math.min(100, Math.ceil((hi + pad) / 2) * 2);
+    if (hi - lo < 8) { lo = Math.max(0, lo - 4); hi = Math.min(100, hi + 4); }
+  }
+
+  const padL = 50, padR = 20, padT = 16, padB = 34;
+  const pw = W - padL - padR;
+  const ph = H - padT - padB;
+  const xPos = v => padL + ((v - lo) / Math.max(hi - lo, 1e-6)) * pw;
+  const yPos = v => padT + (1 - (v - lo) / Math.max(hi - lo, 1e-6)) * ph;
+
+  // Grid lines
+  ctx.strokeStyle = "#21262d";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const ticks = 5;
+  for (let i = 0; i <= ticks; i++) {
+    const v = lo + ((hi - lo) * i) / ticks;
+    const x = xPos(v), y = yPos(v);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+    const lbl = isImp ? `${v >= 0 ? "+" : ""}${v.toFixed(1)}` : `${v.toFixed(0)}%`;
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(lbl, padL - 6, y);
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    ctx.fillText(lbl, x, H - padB + 6);
+  }
+
+  // Reference crosshairs (50% or 0pp)
+  const refVal = isImp ? 0 : 50;
+  if (refVal >= lo && refVal <= hi) {
+    ctx.save();
+    ctx.strokeStyle = "#30363d";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(padL, yPos(refVal)); ctx.lineTo(W - padR, yPos(refVal)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(xPos(refVal), padT); ctx.lineTo(xPos(refVal), H - padB); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Calibration diagonal y = x
+  ctx.save();
+  ctx.strokeStyle = "rgba(88,166,255,0.45)";
+  ctx.lineWidth = 1.25;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath();
+  ctx.moveTo(xPos(lo), yPos(lo));
+  ctx.lineTo(xPos(hi), yPos(hi));
+  ctx.stroke();
+  ctx.restore();
+
+  // Axis titles
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+  ctx.fillText(isImp ? "Model Team-Preview Impact (pp) →" : "Model Predicted Win Rate (%) →", padL + pw / 2, H - 2);
+  ctx.save();
+  ctx.translate(13, padT + ph / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.fillText(isImp ? "Actual Impact (pp)" : "Actual Win Rate (%)", 0, 0);
+  ctx.restore();
+
+  const maxGames = Math.max(...pts.map(r => r.non_mirror_games), 1);
+  const rendered = pts.map((r, idx) => {
+    const xv = xs[idx], yv = ys[idx];
+    const px = xPos(xv), py = yPos(yv);
+    const rad = 4.0 + 7.5 * Math.sqrt(r.non_mirror_games / maxGames);
+    const gap = isImp ? r.impact_gap_pp : r.val_gap_pp;
+    return { r, px, py, rad, color: speciesGapColor(gap), xv, yv };
+  });
+  // Draw smaller dots first so high-usage Pokémon remain crisp on top
+  rendered.sort((a, b) => a.rad - b.rad);
+
+  for (const p of rendered) {
+    ctx.beginPath();
+    ctx.arc(p.px, p.py, p.rad, 0, Math.PI * 2);
+    ctx.fillStyle = p.color + "aa";
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = p.color;
+    ctx.stroke();
+  }
+
+  // Pick standout points to auto-label without overlap
+  const pickSet = new Set();
+  const addTop = (arr, n) => arr.slice(0, n).forEach(p => pickSet.add(p));
+  addTop([...rendered].sort((a, b) => b.xv - a.xv), 4);
+  addTop([...rendered].sort((a, b) => a.xv - b.xv), 3);
+  addTop([...rendered].sort((a, b) => b.yv - a.yv), 4);
+  addTop([...rendered].sort((a, b) => a.yv - b.yv), 3);
+  addTop([...rendered].sort((a, b) => Math.abs(b.xv - b.yv) - Math.abs(a.xv - a.yv)), 4);
+  addTop([...rendered].sort((a, b) => b.r.non_mirror_games - a.r.non_mirror_games), 5);
+
+  const placed = [];
+  ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textBaseline = "middle";
+  for (const p of [...pickSet].sort((a, b) => b.r.non_mirror_games - a.r.non_mirror_games)) {
+    const txt = p.r.name;
+    const tw = ctx.measureText(txt).width;
+    const rightSide = p.px + p.rad + 4 + tw < W - padR;
+    const lx = rightSide ? p.px + p.rad + 4 : p.px - p.rad - 4 - tw;
+    const ly = p.py;
+    const box = { x0: lx - 2, x1: lx + tw + 2, y0: ly - 7, y1: ly + 7 };
+    if (placed.some(b => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1))) continue;
+    placed.push(box);
+    ctx.fillStyle = "#e6edf3";
+    ctx.textAlign = "left";
+    ctx.fillText(txt, lx, ly);
+  }
+
+  state.speciesPoints = rendered;
+}
+
+function renderSpecies() {
+  const sel = document.getElementById("speciesSelect");
+  const metaEl = document.getElementById("speciesMetaBar");
+  const emptyEl = document.getElementById("speciesEmpty");
+  const contentEl = document.getElementById("speciesContent");
+
+  if (!state.speciesReports.length) {
+    sel.innerHTML = `<option value="">(no species reports)</option>`;
+    metaEl.innerHTML = "";
+    emptyEl.classList.remove("hidden");
+    contentEl.classList.add("hidden");
+    return;
+  }
+  emptyEl.classList.add("hidden");
+  if (!state.speciesName || !state.speciesReports.some(s => s.name === state.speciesName)) {
+    state.speciesName = state.speciesReports[0].name;
+  }
+  sel.innerHTML = state.speciesReports.map(s =>
+    `<option value="${esc(s.name)}" ${s.name === state.speciesName ? "selected" : ""}>${esc(s.name)} (${s.battles} battles · ${esc(s.teams || "meta")})</option>`
+  ).join("");
+
+  const report = state.speciesCache.get(state.speciesName);
+  if (!report) {
+    metaEl.innerHTML = `<span>Loading species report...</span>`;
+    contentEl.classList.add("hidden");
+    return;
+  }
+  contentEl.classList.remove("hidden");
+
+  const sum = report.summary || {};
+  const corrTxt = sum.corr_impact != null ? `r(impact)=${sum.corr_impact.toFixed(2)}` : (sum.corr_pred_actual != null ? `r(pred,wr)=${sum.corr_pred_actual.toFixed(2)}` : "r=—");
+  metaEl.innerHTML = `
+    <span class="sp-badge accent">${esc(report.checkpoint || "—")}</span>
+    <span class="sp-badge">vs ${esc(report.opponent || "self")}</span>
+    <span class="sp-badge">teams: ${esc(report.teams || "—")}</span>
+    <span class="sp-badge">${report.cts ? "CTS" : "OTS"}</span>
+    <span class="sp-badge">species_mode: ${esc(report.species_mode || "id")}</span>
+    <span class="sp-badge">${report.battles ?? 0} battles (${sum.samples ?? 0} side samples)</span>
+    <span class="sp-badge good">${corrTxt}</span>
+    ${report.generated_at ? `<span>· ${esc(report.generated_at)}</span>` : ""}
+  `;
+
+  const allRows = report.species || [];
+  const minG = Number(state.speciesMinGames) || 0;
+  const eligible = allRows.filter(r => r.non_mirror_games >= minG);
+  const hiBase = eligible.length >= 3 ? eligible : allRows.filter(r => r.non_mirror_games > 0);
+
+  // 1. Highlight cards
+  const hiCard = (title, hint, items, valFn, colorFn) => `
+    <div class="sp-hi-card">
+      <div class="sp-hi-title"><span>${title}</span><span style="font-weight:400;text-transform:none">${hint}</span></div>
+      ${items.length ? items.map(r => `
+        <div class="sp-hi-row">
+          <span class="sp-hi-name" title="${esc(r.name)} (${r.non_mirror_games}g)">${esc(r.name)}</span>
+          <span class="sp-hi-val" style="color:${colorFn(r)}">${valFn(r)}</span>
+        </div>
+      `).join("") : `<div style="color:var(--muted);font-size:11.5px">Need more games</div>`}
+    </div>
+  `;
+  const topActual = [...hiBase].filter(r => r.win_rate != null).sort((a, b) => b.win_rate - a.win_rate).slice(0, 3);
+  const topModel = [...hiBase].sort((a, b) => b.model_impact_pp - a.model_impact_pp).slice(0, 3);
+  const topOver = [...hiBase].filter(r => r.val_gap_pp != null).sort((a, b) => b.val_gap_pp - a.val_gap_pp).slice(0, 3);
+  const topUnder = [...hiBase].filter(r => r.val_gap_pp != null).sort((a, b) => a.val_gap_pp - b.val_gap_pp).slice(0, 3);
+  document.getElementById("speciesHighlights").innerHTML = [
+    hiCard("Top Actual WR", `≥${minG}g`, topActual, r => `${fmtPct1(r.win_rate)} (${r.non_mirror_games}g)`, () => "var(--green)"),
+    hiCard("Model's Favorites", "TP Impact", topModel, r => `${fmtPp1(r.model_impact_pp)} · ${fmtPct1(r.bring_rate)} brg`, () => "var(--accent)"),
+    hiCard("Most Overrated", "Model − Actual", topOver, r => `${fmtPp1(r.val_gap_pp)} (${fmtPct1(r.model_pred_wr)} vs ${fmtPct1(r.win_rate)})`, () => "#ffa657"),
+    hiCard("Most Underrated", "Model − Actual", topUnder, r => `${fmtPp1(r.val_gap_pp)} (${fmtPct1(r.model_pred_wr)} vs ${fmtPct1(r.win_rate)})`, () => "#56d364"),
+  ].join("");
+
+  // 2. Search + preset filtering
+  const q = state.speciesSearch.trim().toLowerCase();
+  let rows = eligible.filter(r => {
+    if (!q) return true;
+    if ((r.name || "").toLowerCase().includes(q) || (r.id || "").toLowerCase().includes(q)) return true;
+    return (r.types || []).some(t => t.toLowerCase().includes(q));
+  });
+  if (state.speciesPreset === "overrated") {
+    rows = rows.filter(r => (r.val_gap_pp ?? 0) > 0);
+  } else if (state.speciesPreset === "underrated") {
+    rows = rows.filter(r => (r.val_gap_pp ?? 0) < 0);
+  }
+
+  document.getElementById("speciesCountLabel").textContent = `${rows.length} / ${allRows.length} Pokémon`;
+
+  // 3. Scatter plot
+  drawSpeciesScatter(rows, state.speciesScatterMode);
+
+  // 4. Sort table
+  const col = state.speciesSortCol;
+  const dir = state.speciesSortDir;
+  rows.sort((a, b) => {
+    const va = a[col], vb = b[col];
+    if (va == null && vb == null) return 0;
+    if (va == null) return 1;
+    if (vb == null) return -1;
+    if (typeof va === "string") return dir * va.localeCompare(vb);
+    return dir * (va - vb);
+  });
+
+  const maxImp = Math.max(3.0, ...rows.map(r => Math.abs(r.model_impact_pp || 0)));
+  const cols = [
+    ["name", "Pokémon", "Species name & types"],
+    ["non_mirror_games", "Games", "Non-mirror games (and % of teams)"],
+    ["win_rate", "Actual WR", "Non-mirror win rate ± 95% CI when on our team"],
+    ["model_pred_wr", "Model Thinks", "Model's mean Team Preview predicted win rate"],
+    ["model_impact_pp", "Model Impact", "Ridge-adjusted Team Preview value impact (pp), controlling for teammates & foes"],
+    ["val_gap_pp", "Gap (M−A)", "Model Pred WR minus Actual WR (+ overrated, − underrated)"],
+    ["bring_rate", "Bring %", "Team Preview bring rate (66.7% = neutral 4/6)"],
+    ["lead_rate", "Lead %", "Team Preview lead rate (33.3% = neutral 2/6)"],
+    ["brought_wr", "Brought WR", "Actual non-mirror win rate when brought into the 4"],
+    ["vs_win_rate", "vs WR", "Our win rate against this Pokémon on the foe's team (lower = scarier)"],
+  ];
+
+  const tb = document.getElementById("speciesTable");
+  tb.innerHTML = `
+    <thead><tr>${cols.map(([k, lbl, tip]) => {
+      const arrow = col === k ? (dir < 0 ? " ▼" : " ▲") : "";
+      return `<th data-sp-sort="${k}" title="${esc(tip)}">${lbl}${arrow}</th>`;
+    }).join("")}</tr></thead>
+    <tbody>${rows.length ? rows.map(r => {
+      const wr = r.win_rate;
+      const wrPct = wr != null ? wr * 100 : null;
+      const wrColor = wr == null ? "var(--muted)" : wr >= 0.54 ? "var(--green)" : wr <= 0.46 ? "var(--red)" : "var(--accent)";
+      const pred = r.model_pred_wr;
+      const imp = r.model_impact_pp ?? 0;
+      const impPct = Math.min(50, (Math.abs(imp) / maxImp) * 50);
+      const impLeft = imp >= 0 ? 50 : 50 - impPct;
+      const impColor = imp >= 0.5 ? "#58a6ff" : imp <= -0.5 ? "#ff7b72" : "#8b949e";
+      const gap = r.val_gap_pp;
+      const gapCls = gap == null ? "sp-gap-ok" : gap >= 2.0 ? "sp-gap-over" : gap <= -2.0 ? "sp-gap-under" : "sp-gap-ok";
+      const brg = r.bring_rate;
+      const brgColor = brg == null ? "var(--muted)" : brg >= 0.72 ? "var(--green)" : brg <= 0.55 ? "#ffa657" : "var(--text-soft)";
+      const vsWr = r.vs_win_rate;
+      const vsColor = vsWr == null ? "var(--muted)" : vsWr <= 0.46 ? "#ff7b72" : vsWr >= 0.54 ? "#56d364" : "var(--text-soft)";
+      return `<tr>
+        <td><div class="sp-name-cell"><span class="sp-mon-name">${esc(r.name)}</span>${typePills(r.types)}</div></td>
+        <td>${r.non_mirror_games} <span style="color:var(--muted);font-size:10.5px">(${(r.usage_pct || 0).toFixed(1)}%)</span></td>
+        <td>
+          <span class="sp-bar-cell">
+            <span style="color:${wrColor};font-weight:600;min-width:42px">${fmtPct1(wr)}</span>
+            <span class="sp-bar-track"><span class="sp-bar-fill" style="width:${wrPct != null ? Math.min(100, Math.max(0, wrPct)).toFixed(1) : 0}%;background:${wrColor}"></span></span>
+            <span style="color:var(--muted);font-size:10.5px">${r.ci95 != null ? `±${(r.ci95 * 100).toFixed(1)}` : ""}</span>
+          </span>
+        </td>
+        <td style="font-weight:600;color:#79c0ff">${fmtPct1(pred)}</td>
+        <td>
+          <span class="sp-bar-cell">
+            <span style="color:${impColor};font-weight:600;min-width:54px">${fmtPp1(imp)}</span>
+            <span class="sp-div-track"><span class="sp-div-mid"></span><span class="sp-div-fill" style="left:${impLeft.toFixed(1)}%;width:${impPct.toFixed(1)}%;background:${impColor}"></span></span>
+          </span>
+        </td>
+        <td><span class="sp-gap-pill ${gapCls}">${fmtPp1(gap)}</span></td>
+        <td style="color:${brgColor};font-weight:600">${fmtPct1(brg)}</td>
+        <td>${fmtPct1(r.lead_rate)}</td>
+        <td>${fmtPct1(r.brought_wr)}</td>
+        <td style="color:${vsColor}">${fmtPct1(vsWr)}</td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="10" class="empty">No Pokémon match your filter.</td></tr>`}</tbody>
+  `;
+  tb.querySelectorAll("th[data-sp-sort]").forEach(th => {
+    th.addEventListener("click", () => {
+      const k = th.dataset.spSort;
+      if (state.speciesSortCol === k) state.speciesSortDir *= -1;
+      else { state.speciesSortCol = k; state.speciesSortDir = k === "name" ? 1 : -1; }
+      renderSpecies();
+    });
+  });
+}
+
+// ---------------- Discord Ideas Markdown Reader ----------------
+
+async function fetchDocs(force = false) {
+  try {
+    const res = await fetch("/api/docs");
+    if (res.ok) {
+      const data = await res.json();
+      state.docsMeta = data.docs || [];
+      if (!state.docsMeta.some(d => d.id === state.docId) && state.docsMeta.length) {
+        state.docId = state.docsMeta[0].id;
+      }
+    }
+    const meta = state.docsMeta.find(d => d.id === state.docId);
+    const cached = state.docCache.get(state.docId);
+    const needsFetch = force || !cached || (meta && meta.mtime && cached.mtime !== meta.mtime);
+    if (needsFetch && state.docId) {
+      const r = await fetch(`/api/doc/${encodeURIComponent(state.docId)}`);
+      if (r.ok) {
+        state.docCache.set(state.docId, await r.json());
+      } else {
+        state.docCache.set(state.docId, { error: `Document '${state.docId}' not found on disk.` });
+      }
+    }
+  } catch (err) {
+    console.error("Failed to fetch Discord docs:", err);
+  }
+}
+
+function slugifyHeading(text, used) {
+  const base = text.toLowerCase().replace(/`[^`]*`/g, s => s.slice(1, -1))
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "section";
+  let slug = `doc-${base}`, n = 2;
+  while (used.has(slug)) { slug = `doc-${base}-${n++}`; }
+  used.add(slug);
+  return slug;
+}
+
+function renderInlineMarkdown(raw) {
+  const tokens = [];
+  const stash = html => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000T${idx}\u0000`;
+  };
+  // 1. Protect inline code spans first so *, _, and [] inside code aren't parsed.
+  let s = String(raw).replace(/`([^`]+)`/g, (_, code) => stash(`<code>${esc(code)}</code>`));
+  // 2. Escape remaining raw HTML.
+  s = esc(s);
+  // 3. Markdown links [label](url)
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    const cleanUrl = url.replace(/&amp;/g, "&");
+    if (/^https?:\/\//i.test(cleanUrl)) {
+      return stash(`<a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    }
+    if (/DISCORD_IDEAS\.md$/i.test(cleanUrl)) {
+      return stash(`<a href="#doc-ideas" data-switch-doc="ideas">${label}</a>`);
+    }
+    if (/DISCORD_BACKLOG\.md$/i.test(cleanUrl)) {
+      return stash(`<a href="#doc-backlog" data-switch-doc="backlog">${label}</a>`);
+    }
+    return stash(`<span class="doc-local-ref" title="Repo file: ${esc(cleanUrl)}">${label}</span>`);
+  });
+  // 4. Bold and italic
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  // 5. Restore protected tokens
+  return s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
+}
+
+function splitTableRow(line) {
+  let t = line.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|")) t = t.slice(0, -1);
+  return t.split("|").map(c => c.trim());
+}
+
+function isTableSeparator(line) {
+  const t = line.trim();
+  return /^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(t);
+}
+
+function renderMarkdown(md) {
+  const lines = String(md || "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  const toc = [];
+  const usedSlugs = new Set();
+  let i = 0;
+
+  const isBlockStart = idx => {
+    const l = lines[idx];
+    if (l === undefined) return true;
+    const t = l.trim();
+    if (!t) return true;
+    if (/^```/.test(t)) return true;
+    if (/^#{1,4}\s+/.test(t)) return true;
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) return true;
+    if (/^>\s?/.test(t)) return true;
+    if (/^\s*([-*+]|\d+\.)\s+/.test(l)) return true;
+    if (l.includes("|") && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) return true;
+    return false;
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { i++; continue; }
+
+    // Fenced code block
+    const fence = trimmed.match(/^```(\S*)/);
+    if (fence) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      out.push(`<pre class="md-code"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // Heading
+    const heading = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) {
+      const lvl = heading[1].length;
+      const rawText = heading[2].replace(/\s+#+\s*$/, "").trim();
+      const id = slugifyHeading(rawText, usedSlugs);
+      if (lvl === 2 || lvl === 3) {
+        toc.push({ id, level: lvl, text: rawText.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1") });
+      }
+      out.push(`<h${lvl} id="${esc(id)}">${renderInlineMarkdown(rawText)}</h${lvl}>`);
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      out.push("<hr>");
+      i++;
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const sepCells = splitTableRow(lines[i + 1]);
+      const aligns = sepCells.map(c => {
+        if (c.startsWith(":") && c.endsWith(":")) return "center";
+        if (c.endsWith(":")) return "right";
+        return "left";
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((h, ci) =>
+        `<th style="text-align:${aligns[ci] || "left"}">${renderInlineMarkdown(h)}</th>`
+      ).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows.map(r => `<tr>${headers.map((_, ci) =>
+        `<td style="text-align:${aligns[ci] || "left"}">${renderInlineMarkdown(r[ci] ?? "")}</td>`
+      ).join("")}</tr>`).join("")}</tbody>`;
+      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const qLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i++;
+      }
+      out.push(`<blockquote class="md-quote"><p>${renderInlineMarkdown(qLines.join(" "))}</p></blockquote>`);
+      continue;
+    }
+
+    // Lists (unordered & ordered, supporting 1 level of nesting)
+    const listMatch = line.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+    if (listMatch) {
+      const rootIndent = listMatch[1].length;
+      const rootOrdered = /\d+\./.test(listMatch[2]);
+      const rootTag = rootOrdered ? "ol" : "ul";
+      const items = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (!cur.trim()) {
+          // Peek ahead: if next non-empty line continues the same list, skip blank line.
+          let next = i + 1;
+          while (next < lines.length && !lines[next].trim()) next++;
+          if (next < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[next])) {
+            const mNext = lines[next].match(/^(\s*)([-*+]|\d+\.)\s+/);
+            const sameOrder = /\d+\./.test(mNext[2]) === rootOrdered;
+            if (mNext[1].length > rootIndent || (mNext[1].length === rootIndent && sameOrder)) {
+              i = next;
+              continue;
+            }
+          }
+          break;
+        }
+        const m = cur.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+        if (m) {
+          const indent = m[1].length;
+          const ordered = /\d+\./.test(m[2]);
+          if (indent === rootIndent && ordered === rootOrdered) {
+            items.push({ text: [m[3]], sub: [] });
+            i++;
+          } else if (indent > rootIndent && items.length) {
+            items[items.length - 1].sub.push({ ordered, text: m[3] });
+            i++;
+          } else {
+            break;
+          }
+        } else if (/^\s{2,}\S/.test(cur) && items.length) {
+          const last = items[items.length - 1];
+          if (last.sub.length) last.sub[last.sub.length - 1].text += " " + cur.trim();
+          else last.text.push(cur.trim());
+          i++;
+        } else {
+          break;
+        }
+      }
+      const listHtml = items.map(it => {
+        let subHtml = "";
+        if (it.sub.length) {
+          const subTag = it.sub[0].ordered ? "ol" : "ul";
+          subHtml = `<${subTag}>${it.sub.map(s => `<li>${renderInlineMarkdown(s.text)}</li>`).join("")}</${subTag}>`;
+        }
+        return `<li>${renderInlineMarkdown(it.text.join(" "))}${subHtml}</li>`;
+      }).join("");
+      out.push(`<${rootTag}>${listHtml}</${rootTag}>`);
+      continue;
+    }
+
+    // Paragraph (join soft-wrapped lines)
+    const para = [trimmed];
+    i++;
+    while (i < lines.length && !isBlockStart(i)) {
+      para.push(lines[i].trim());
+      i++;
+    }
+    out.push(`<p>${renderInlineMarkdown(para.join(" "))}</p>`);
+  }
+
+  return { html: out.join("\n"), toc };
+}
+
+function highlightDocText(container, query) {
+  if (!query) return 0;
+  const qLower = query.toLowerCase();
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.nodeValue && node.nodeValue.toLowerCase().includes(qLower)) {
+      textNodes.push(node);
+    }
+  }
+  let count = 0;
+  for (const tn of textNodes) {
+    const text = tn.nodeValue;
+    const lower = text.toLowerCase();
+    const frag = document.createDocumentFragment();
+    let pos = 0, idx;
+    while ((idx = lower.indexOf(qLower, pos)) !== -1) {
+      if (idx > pos) frag.appendChild(document.createTextNode(text.slice(pos, idx)));
+      const mark = document.createElement("mark");
+      mark.className = "doc-hit";
+      mark.textContent = text.slice(idx, idx + query.length);
+      frag.appendChild(mark);
+      count++;
+      pos = idx + query.length;
+    }
+    if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+    tn.parentNode.replaceChild(frag, tn);
+  }
+  return count;
+}
+
+function renderIdeas() {
+  const pillsEl = document.getElementById("docPills");
+  const metaEl = document.getElementById("docMeta");
+  const tocEl = document.getElementById("docToc");
+  const bodyEl = document.getElementById("docBody");
+  const countEl = document.getElementById("docMatchCount");
+
+  pillsEl.innerHTML = state.docsMeta.map(d => `
+    <button class="doc-pill ${d.id === state.docId ? "active" : ""}" data-doc-id="${esc(d.id)}" title="${esc(d.subtitle || "")}">
+      <span class="doc-pill-title">${esc(d.title)}</span>
+      <span class="doc-pill-file">docs/${esc(d.filename)}${d.exists ? "" : " (missing)"}</span>
+    </button>
+  `).join("");
+  pillsEl.querySelectorAll(".doc-pill").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const nextId = btn.dataset.docId;
+      if (!nextId) return;
+      state.docId = nextId;
+      localStorage.setItem("ppk_doc_id", nextId);
+      state.lastDocRenderKey = "";
+      await fetchDocs(false);
+      renderIdeas();
+      bodyEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+
+  const doc = state.docCache.get(state.docId);
+  if (!doc) {
+    metaEl.innerHTML = "";
+    tocEl.innerHTML = `<div class="doc-toc-title">Contents</div><div style="color:var(--muted);font-size:12px;padding:6px">Loading...</div>`;
+    bodyEl.innerHTML = `<div class="empty">Loading document...</div>`;
+    countEl.textContent = "";
+    return;
+  }
+  if (doc.error) {
+    metaEl.innerHTML = "";
+    tocEl.innerHTML = `<div class="doc-toc-title">Contents</div>`;
+    bodyEl.innerHTML = `<div class="empty">${esc(doc.error)}</div>`;
+    countEl.textContent = "";
+    return;
+  }
+
+  const q = state.docSearch.trim();
+  const renderKey = `${doc.id}|${doc.mtime}|${q}`;
+  if (renderKey === state.lastDocRenderKey) return;
+  state.lastDocRenderKey = renderKey;
+
+  const updated = doc.mtime ? new Date(doc.mtime * 1000).toLocaleString() : "—";
+  const kb = doc.size ? `${(doc.size / 1024).toFixed(1)} KB` : "";
+  metaEl.innerHTML = `
+    <span>docs/${esc(doc.filename)}${doc.subtitle ? ` — ${esc(doc.subtitle)}` : ""}</span>
+    <span>${kb}${kb ? " · " : ""}Updated ${esc(updated)}</span>
+  `;
+
+  const { html, toc } = renderMarkdown(doc.markdown);
+  bodyEl.innerHTML = html;
+
+  // Wire internal links that switch between the two Discord docs
+  bodyEl.querySelectorAll("a[data-switch-doc]").forEach(a => {
+    a.addEventListener("click", async e => {
+      e.preventDefault();
+      state.docId = a.dataset.switchDoc;
+      localStorage.setItem("ppk_doc_id", state.docId);
+      state.lastDocRenderKey = "";
+      await fetchDocs(false);
+      renderIdeas();
+    });
+  });
+
+  const hits = highlightDocText(bodyEl, q);
+  countEl.textContent = q ? `${hits} match${hits === 1 ? "" : "es"}` : "";
+
+  const qLower = q.toLowerCase();
+  const visibleToc = q ? toc.filter(t => t.text.toLowerCase().includes(qLower)) : toc;
+  tocEl.innerHTML = `
+    <div class="doc-toc-title">Contents (${visibleToc.length})</div>
+    ${visibleToc.length
+      ? visibleToc.map(t => `<a class="doc-toc-link lvl-${t.level}" href="#${esc(t.id)}" data-jump="${esc(t.id)}">${esc(t.text)}</a>`).join("")
+      : `<div style="color:var(--muted);font-size:12px;padding:6px">No matching sections</div>`
+    }
+  `;
+  tocEl.querySelectorAll("a[data-jump]").forEach(a => {
+    a.addEventListener("click", e => {
+      e.preventDefault();
+      const target = document.getElementById(a.dataset.jump);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
 }
 
 // Event wiring
@@ -1815,6 +2874,78 @@ document.getElementById("tourneySelect").addEventListener("change", async e => {
   }
   renderTourney();
 });
+document.getElementById("speciesSelect").addEventListener("change", async e => {
+  state.speciesName = e.target.value;
+  if (state.speciesName) {
+    const res = await fetch(`/api/species/${encodeURIComponent(state.speciesName)}`);
+    if (res.ok) state.speciesCache.set(state.speciesName, await res.json());
+  }
+  renderSpecies();
+});
+document.getElementById("speciesSearch").addEventListener("input", e => {
+  state.speciesSearch = e.target.value;
+  renderSpecies();
+});
+document.getElementById("speciesMinGames").addEventListener("change", e => {
+  state.speciesMinGames = Number(e.target.value) || 0;
+  renderSpecies();
+});
+document.getElementById("btnSpModeWr").addEventListener("click", () => {
+  state.speciesScatterMode = "wr";
+  document.getElementById("btnSpModeWr").classList.add("active");
+  document.getElementById("btnSpModeImp").classList.remove("active");
+  renderSpecies();
+});
+document.getElementById("btnSpModeImp").addEventListener("click", () => {
+  state.speciesScatterMode = "impact";
+  document.getElementById("btnSpModeImp").classList.add("active");
+  document.getElementById("btnSpModeWr").classList.remove("active");
+  renderSpecies();
+});
+document.querySelectorAll("#speciesPresets .sp-preset").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const preset = btn.dataset.spPreset;
+    state.speciesPreset = preset;
+    document.querySelectorAll("#speciesPresets .sp-preset").forEach(b => b.classList.toggle("active", b === btn));
+    if (preset === "favorites") { state.speciesSortCol = "model_impact_pp"; state.speciesSortDir = -1; }
+    else if (preset === "actual") { state.speciesSortCol = "win_rate"; state.speciesSortDir = -1; }
+    else if (preset === "overrated") { state.speciesSortCol = "val_gap_pp"; state.speciesSortDir = -1; }
+    else if (preset === "underrated") { state.speciesSortCol = "val_gap_pp"; state.speciesSortDir = 1; }
+    else if (preset === "brought") { state.speciesSortCol = "bring_rate"; state.speciesSortDir = -1; }
+    else { state.speciesSortCol = "model_impact_pp"; state.speciesSortDir = -1; }
+    renderSpecies();
+  });
+});
+(() => {
+  const sc = document.getElementById("speciesScatterCanvas");
+  const tt = document.getElementById("tooltip");
+  if (!sc || !tt) return;
+  sc.addEventListener("mousemove", e => {
+    const rect = sc.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let best = null, bestD = 18;
+    for (const p of state.speciesPoints) {
+      const d = Math.hypot(p.px - mx, p.py - my);
+      if (d <= Math.max(bestD, p.rad + 5) && d < bestD + p.rad) { best = p; bestD = d; }
+    }
+    if (!best) { tt.style.display = "none"; return; }
+    const r = best.r;
+    tt.innerHTML = `
+      <div class="tt-x" style="color:var(--text);font-weight:700">${esc(r.name)} ${(r.types || []).join("/")}</div>
+      <div class="tt-row"><span style="color:var(--muted)">Non-mirror games</span><span>${r.non_mirror_games} (${(r.usage_pct || 0).toFixed(1)}%)</span></div>
+      <div class="tt-row"><span style="color:var(--muted)">Actual WR</span><span>${fmtPct1(r.win_rate)}${r.ci95 != null ? ` ± ${(r.ci95 * 100).toFixed(1)}%` : ""}</span></div>
+      <div class="tt-row"><span style="color:var(--muted)">Model Pred WR</span><span style="color:#79c0ff">${fmtPct1(r.model_pred_wr)}</span></div>
+      <div class="tt-row"><span style="color:var(--muted)">Model Impact</span><span>${fmtPp1(r.model_impact_pp)} (actual ${fmtPp1(r.actual_impact_pp)})</span></div>
+      <div class="tt-row"><span style="color:var(--muted)">Gap (Model − Actual)</span><span>${fmtPp1(r.val_gap_pp)}</span></div>
+      <div class="tt-row"><span style="color:var(--muted)">Bring / Lead</span><span>${fmtPct1(r.bring_rate)} / ${fmtPct1(r.lead_rate)}</span></div>
+      <div class="tt-row"><span style="color:var(--muted)">Brought WR / vs WR</span><span>${fmtPct1(r.brought_wr)} / ${fmtPct1(r.vs_win_rate)}</span></div>
+    `;
+    tt.style.display = "block";
+    tt.style.left = Math.min(window.innerWidth - tt.offsetWidth - 12, e.clientX + 14) + "px";
+    tt.style.top = Math.min(window.innerHeight - tt.offsetHeight - 12, e.clientY + 14) + "px";
+  });
+  sc.addEventListener("mouseleave", () => { tt.style.display = "none"; });
+})();
 document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", async () => {
     state.tab = btn.dataset.tab;
@@ -1826,8 +2957,24 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
       const res = await fetch(`/api/tournament/${encodeURIComponent(state.tourneyName)}`);
       if (res.ok) state.tourneyCache.set(state.tourneyName, await res.json());
     }
+    if (state.tab === "species" && state.speciesName && !state.speciesCache.has(state.speciesName)) {
+      const res = await fetch(`/api/species/${encodeURIComponent(state.speciesName)}`);
+      if (res.ok) state.speciesCache.set(state.speciesName, await res.json());
+    }
+    if (state.tab === "ideas") {
+      await fetchDocs(false);
+    }
     renderCurrentTab();
   });
+});
+document.getElementById("docSearch").addEventListener("input", e => {
+  state.docSearch = e.target.value;
+  renderIdeas();
+});
+document.getElementById("btnReloadDoc").addEventListener("click", async () => {
+  state.lastDocRenderKey = "";
+  await fetchDocs(true);
+  renderIdeas();
 });
 document.getElementById("btnRefresh").addEventListener("click", fetchAll);
 document.getElementById("btnAuto").addEventListener("click", () => {
@@ -1839,6 +2986,7 @@ document.getElementById("btnAuto").addEventListener("click", () => {
 window.addEventListener("resize", () => {
   if (state.tab === "charts") renderCharts();
   else if (state.tab === "tourney") renderTourney();
+  else if (state.tab === "species") renderSpecies();
 });
 
 fetchAll();

@@ -38,7 +38,7 @@ import torch.nn.functional as F
 
 from . import auxiliary
 from .actions import COMPONENTS, NULL, TEAM_PREVIEW, encode_env_actions
-from .agent import choice_logits, load_agent, pad_choices, save_agent
+from .agent import choice_logits, load_agent, make_agent, pad_choices, save_agent
 from .arena import Arena, PolicyPlayer, normalize_builtin_opponent
 from .cts import SingleEnvCTSTracker
 from .cts_belief import load_belief_model
@@ -60,6 +60,12 @@ from .structured import (
 )
 from .teams import build_species_overrides_list, build_team_pool
 from .value_ft import _discover_checkpoints, _explained_variance, _td_lambda_returns
+from .value_loss import (
+    VALID_VALUE_LOSSES,
+    compute_static_bce,
+    compute_value_loss,
+    value_mode_for_loss,
+)
 
 SRC_SELF_SEARCH = 0
 SRC_VS_CKPT = 1
@@ -731,8 +737,16 @@ def train_exit_distill(
     seed: int = 1,
     amp: bool = True,
     loops: int | None = None,
+    value_loss: str = "mse",
+    value_bins: int = 51,
+    hl_gauss_sigma: float = 0.75,
+    huber_delta: float = 0.5,
 ) -> dict[str, Any]:
     """KL-anchored Expert Iteration distillation from Search-Nash targets into `checkpoint`."""
+    eff_vloss = str(value_loss).lower().strip()
+    if eff_vloss not in VALID_VALUE_LOSSES:
+        raise ValueError(f"unknown value_loss {value_loss!r}; expected one of {VALID_VALUE_LOSSES}")
+    target_vmode = value_mode_for_loss(eff_vloss)
     dev = torch.device(device)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -744,6 +758,24 @@ def train_exit_distill(
     teacher = copy.deepcopy(student).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
+    if (
+        getattr(student.config, "value_mode", "scalar") != target_vmode
+        or (target_vmode == "hl_gauss" and int(getattr(student.config, "value_bins", 51)) != int(value_bins))
+    ):
+        new_cfg = copy.deepcopy(student.config)
+        new_cfg.value_mode = target_vmode
+        new_cfg.value_bins = int(value_bins)
+        new_cfg.hl_gauss_sigma = float(hl_gauss_sigma)
+        upgraded = make_agent(new_cfg).to(dev)
+        src_sd = dict(student.state_dict())
+        dst_sd = upgraded.state_dict()
+        for k in list(src_sd.keys()):
+            if k in dst_sd and src_sd[k].shape != dst_sd[k].shape and k.startswith("value_head."):
+                src_sd.pop(k)
+        upgraded.load_state_dict(src_sd, strict=False)
+        upgraded.cts = bool(getattr(student, "cts", False))
+        upgraded.world_stats = bool(getattr(student, "world_stats", False))
+        student = upgraded
 
     train_idx, val_idx = _split_by_battle(data["battle_id"], val_frac=val_frac, seed=seed)
     if len(train_idx) == 0:
@@ -845,9 +877,9 @@ def train_exit_distill(
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 want_opp = bool(opp_coef > 0.0 and getattr(student, "aux", None) and "opp" in student.aux and b["opp"] is not None)
                 if want_opp:
-                    s_logits, s_val, s_pair, s_aux = student(b["obs"], aux=True, loops=loops)
+                    s_logits, s_val, s_pair, s_aux, s_vraw = student(b["obs"], aux=True, loops=loops, return_v_logits=True)
                 else:
-                    s_logits, s_val, s_pair = student(b["obs"], aux=False, loops=loops)
+                    s_logits, s_val, s_pair, s_vraw = student(b["obs"], aux=False, loops=loops, return_v_logits=True)
                     s_aux = None
 
             s_scores = choice_logits(s_logits.float(), b["comps"], b["n_legal"], s_pair.float(), student.pair_emb)
@@ -864,7 +896,12 @@ def train_exit_distill(
             kl_loss = (kl_row * sw).sum() / sw_sum
             vw_sum = vw.sum()
             if float(vw_sum.item()) > 1e-6:
-                val_loss = (((s_val.float() - b["y_val"]) ** 2) * vw).sum() / vw_sum
+                v_elem = compute_value_loss(
+                    s_vraw.float(), b["y_val"],
+                    loss_type=eff_vloss, value_mode=target_vmode,
+                    huber_delta=huber_delta, sigma_ratio=hl_gauss_sigma,
+                )
+                val_loss = (v_elem * vw).sum() / vw_sum
             else:
                 val_loss = s_val.float().sum() * 0.0
             loss = pol_loss + kl_coef * kl_loss + vf_coef * val_loss
@@ -1042,6 +1079,11 @@ def main() -> None:
                     help="optional student entropy penalty (>0 sharpens policy to counter distillation entropy creep)")
     ap.add_argument("--value-key", choices=("v_target", "v_search", "z_outcome"), default="v_target",
                     help="which value column in the dataset to distill ('v_search' uses pure unbiased SearchResult.raw_value)")
+    ap.add_argument("--value-loss", choices=("mse", "huber", "bce", "hl_gauss"), default="mse",
+                    help="value head loss ('bce'/'hl_gauss' upgrade the value head)")
+    ap.add_argument("--value-bins", type=int, default=51, help="distributional value bins when --value-loss hl_gauss")
+    ap.add_argument("--hl-gauss-sigma", type=float, default=0.75, help="HL-Gauss std in bin widths")
+    ap.add_argument("--huber-delta", type=float, default=0.5, help="Huber delta when --value-loss huber")
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--opp-coef", type=float, default=0.3)
     ap.add_argument("--anchor-coef", type=float, default=0.5)
@@ -1172,6 +1214,8 @@ def main() -> None:
         replay_data=replay_data, replay_weight=args.replay_weight, replay_val_weight=args.replay_val_weight,
         val_frac=args.val_frac,
         seed=args.seed, amp=args.amp, loops=loops,
+        value_loss=args.value_loss, value_bins=args.value_bins,
+        hl_gauss_sigma=args.hl_gauss_sigma, huber_delta=args.huber_delta,
     )
 
 

@@ -28,6 +28,7 @@ from pathlib import Path
 import ppk_py
 
 from .engine import greninja_bond_legal
+from .move_style import MoveStyleCounter, merge_move_style_dicts
 
 DEFAULT_SHOWDOWN_BATTLES = 1000
 DEFAULT_SHOWDOWN_WORKERS = 4
@@ -314,6 +315,13 @@ def merge_showdown_worker_outputs(
         s["search_decisions"] = total_search_dec
         s["avg_search_ms"] = round(total_search_ms / total_search_dec, 2)
         s["avg_search_leaves"] = round(total_search_leaves / total_search_dec, 1)
+    merged_style = merge_move_style_dicts([
+        json.loads((w_dir / "summary.json").read_text(encoding="utf-8")).get("move_style")
+        if (w_dir / "summary.json").is_file() else None
+        for w_dir in worker_dirs
+    ])
+    if merged_style is not None:
+        s["move_style"] = merged_style
     if has_opp_defaults:
         s["opponent_defaults_replaced"] = total_opp_defaults
     s["poke_env_parse_errors"] = (
@@ -360,6 +368,7 @@ class Mirror:
         self.start = start
         self.env = ppk_py.Env(start["seed"], start["p1"]["team"], start["p2"]["team"])
         self.commits = self.checks = self.raw_commits = 0
+        self.style = (MoveStyleCounter(), MoveStyleCounter())
 
     def commit(self, choices: dict) -> None:
         """The server committed these choices (`None` for a side that waited).
@@ -372,6 +381,10 @@ class Mirror:
         p1, p2 = choices.get("p1"), choices.get("p2")
         raw = choices.get("raw") or {}
         raw1, raw2 = (raw.get("p1") if p1 else None), (raw.get("p2") if p2 else None)
+        if p1:
+            self.style[0].record_env_choice(self.env, 0, p1)
+        if p2:
+            self.style[1].record_env_choice(self.env, 1, p2)
         try:
             self.env.step(p1, p2)
         except Exception as e:  # ValueError for a refused choice, PanicException for a panic

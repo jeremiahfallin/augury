@@ -42,6 +42,7 @@ from .belief import SpreadBeliefTracker
 from .cts import SingleEnvCTSTracker, VecCTSTracker, sample_cts_world_sets
 from .engine import random_seed
 from .features import FOE_BASE, FOE_STRIDE, OBS_LEN, REQUEST_STATE, TEAM_SIZE
+from .move_style import MoveStyleCounter
 from .structured import (
     MON_KNOWN_COL,
     StructuredBuffers,
@@ -211,6 +212,7 @@ class SearchConfig:
     diverse_candidates: bool = True  # reserve candidate slots for switch/protect/support/non-Mega lines
     determinize: bool = True  # re-sample unrevealed opponent brought reserves from public OTS roster
     determinize_spreads: bool = True  # re-roll opponent hidden EV spreads / nature per world
+    determinize_counters: bool = True  # re-randomize hidden sleep & confusion counters per world
     belief_tracking: bool = True  # Bayesian OTS prior + move-order & damage belief updates for spreads
     resolve_switches: bool = True  # resolve mid-turn KO forceSwitch sub-steps before leaf eval
     sym_value: bool = True  # zero-sum symmetrize leaf values: 0.5 * (V_me - V_opp)
@@ -237,6 +239,7 @@ class SearchConfig:
     cts: bool = False  # Closed Team Sheet (CTS) mode: strict reveal masking + honest neural CTS world sampling
     cts_belief_temp: float = 1.0  # temperature for neural CTS set-inference world sampling
     cts_prior: str = "meta"  # CTS set prior: "meta" (Reg M-C), "none" (zero prior for unseen formats), or JSON path
+    map_world0_weight: float = 0.0  # optional explicit weight in (0, 1) for MAP World 0 (0 = uniform 1/W)
 
 
 @dataclass
@@ -252,6 +255,21 @@ class SearchResult:
     leaves: int
     nash_probs: np.ndarray | None = None  # [K_me] unpruned RM+ Bayesian Nash mixed strategy (before _clean_probs)
     raw_value: float | None = None  # unpenalized Nash payoff p^T M q in [-1, 1] (no PiKL log-prior shift)
+    world_weights: np.ndarray | None = None  # [W] normalized world probabilities used in Bayesian Nash solve
+
+
+def _normalize_world_weights(world_weights: np.ndarray | None, w_cnt: int) -> np.ndarray:
+    """Return a validated `[w_cnt]` float64 probability vector summing to 1."""
+    if world_weights is None:
+        return np.full(w_cnt, 1.0 / max(w_cnt, 1), dtype=np.float64)
+    ww = np.asarray(world_weights, dtype=np.float64).reshape(-1)
+    if ww.shape[0] != w_cnt:
+        raise ValueError(f"world_weights length {ww.shape[0]} != n_worlds {w_cnt}")
+    ww = np.maximum(ww, 0.0)
+    s = float(ww.sum())
+    if s <= 1e-12:
+        return np.full(w_cnt, 1.0 / max(w_cnt, 1), dtype=np.float64)
+    return ww / s
 
 
 def solve_bayesian_nash_rm_plus(
@@ -260,6 +278,7 @@ def solve_bayesian_nash_rm_plus(
     iters: int = 300,
     opp_priors: np.ndarray | None = None,
     opp_prior_weight: float = 0.0,
+    world_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Solve the 1-turn incomplete-information zero-sum Bayesian game via Regret Matching+.
 
@@ -270,6 +289,7 @@ def solve_bayesian_nash_rm_plus(
         opp_prior_weight: in `[0, 1]`; when `> 0` and `opp_priors` is given, constrains opponent
             in each world to play `(1 - alpha) * q_w + alpha * opp_prior_w` (bounded-rationality
             / Quantal-Nash blend that smoothly interpolates from pure Nash at 0 to pure EV at 1).
+        world_weights: optional `[W]` non-negative world posterior weights (defaults to uniform `1/W`).
 
     Returns:
         `(p_avg [K_me], q_avg [W, K_opp], game_value, exploitability)`.
@@ -278,14 +298,15 @@ def solve_bayesian_nash_rm_plus(
     if M.ndim == 2:
         M = M[None, :, :]
     w_cnt, k_me, k_opp = M.shape
+    ww = _normalize_world_weights(world_weights, w_cnt)
 
     if k_me == 1:
         q = np.full((w_cnt, k_opp), 1.0 / max(k_opp, 1), dtype=np.float64)
-        val = float(np.mean(np.min(M[:, 0, :], axis=1))) if k_opp > 0 else 0.0
+        val = float(ww @ np.min(M[:, 0, :], axis=1)) if k_opp > 0 else 0.0
         return np.array([1.0], dtype=np.float64), q, val, 0.0
 
     if k_opp == 1:
-        col = M[:, :, 0].mean(axis=0)  # [K_me]
+        col = np.einsum("w,wi->i", ww, M[:, :, 0])  # [K_me]
         best = int(np.argmax(col))
         p = np.zeros(k_me, dtype=np.float64)
         p[best] = 1.0
@@ -295,7 +316,7 @@ def solve_bayesian_nash_rm_plus(
     alpha = float(min(1.0, max(0.0, opp_prior_weight)))
     if opp_priors is not None and alpha >= 0.999:
         qp = np.asarray(opp_priors, dtype=np.float64)
-        ev = np.einsum("wij,wj->i", M, qp) / w_cnt
+        ev = np.einsum("w,wij,wj->i", ww, M, qp)
         best = int(np.argmax(ev))
         p = np.zeros(k_me, dtype=np.float64)
         p[best] = 1.0
@@ -320,8 +341,8 @@ def solve_bayesian_nash_rm_plus(
     w_total = 0.0
 
     for t in range(1, iters + 1):
-        # Payoff vector for `me` across worlds: mean_w (M_eff[w] @ q[w])
-        u_me = np.einsum("wij,wj->i", M_eff, q) / w_cnt  # [K_me]
+        # Payoff vector for `me` across worlds: sum_w ww[w] * (M_eff[w] @ q[w])
+        u_me = np.einsum("w,wij,wj->i", ww, M_eff, q)  # [K_me]
         v_me = float(p @ u_me)
         np.maximum(0.0, r_me + (u_me - v_me), out=r_me)
         s_me = float(r_me.sum())
@@ -342,11 +363,11 @@ def solve_bayesian_nash_rm_plus(
     p_avg = p_sum / w_total
     q_avg = q_sum / w_total
     # Exact exploitability of the average strategy profile in M_eff
-    u_me_final = np.einsum("wij,wj->i", M_eff, q_avg) / w_cnt
+    u_me_final = np.einsum("w,wij,wj->i", ww, M_eff, q_avg)
     u_opp_final = np.einsum("wij,i->wj", M_eff, p_avg)
     val = float(p_avg @ u_me_final)
     br_me = float(np.max(u_me_final))
-    br_opp = float(np.mean(np.min(u_opp_final, axis=1)))
+    br_opp = float(ww @ np.min(u_opp_final, axis=1))
     exploitability = max(0.0, (br_me - val) + (val - br_opp))
     return p_avg, q_avg, val, exploitability
 
@@ -360,6 +381,7 @@ def _pick_closer_action(
     low_prior_thresh: float = 0.02,
     low_prior_margin: float = 0.08,
     ev_slack: float = 0.06,
+    world_weights: np.ndarray | None = None,
 ) -> int:
     """Risk-averse deterministic action selector for clearly winning endgames.
 
@@ -368,7 +390,8 @@ def _pick_closer_action(
     they beat the top-prior move by at least `low_prior_margin`.
     """
     n_worlds, k_me, _ = M.shape
-    ev = np.einsum("wij,wj->i", M, q_nash) / max(n_worlds, 1)
+    ww = _normalize_world_weights(world_weights, n_worlds)
+    ev = np.einsum("w,wij,wj->i", ww, M, q_nash)
     floors = np.full(k_me, np.inf, dtype=np.float64)
     for w in range(n_worlds):
         active = q_nash[w] >= 0.05
@@ -472,6 +495,101 @@ def _sample_plausible_spread(mon: dict[str, Any], rng: random.Random) -> dict[st
     return {"evs": evs, "plus": splus, "minus": sminus}
 
 
+def _obs_has_hidden_counters(env: ppk_py.Env, side: int) -> bool:
+    """Fast public check for any alive Pokémon with hidden sleep or confusion counters."""
+    obs = env.observation(side)
+    for key in ("self", "foe"):
+        for m in obs.get(key, {}).get("pokemon", ()):
+            if m.get("fainted"):
+                continue
+            if m.get("status") == "slp":
+                return True
+            vols = m.get("volatiles")
+            if isinstance(vols, dict) and "confusion" in vols:
+                return True
+            if isinstance(vols, (list, tuple)) and any(
+                (v == "confusion" if isinstance(v, str) else isinstance(v, dict) and v.get("id") == "confusion")
+                for v in vols
+            ):
+                return True
+    return False
+
+
+def _state_has_hidden_counters(st: dict[str, Any]) -> bool:
+    """Check whether any alive Pokémon in `omniscient_state()` carries a hidden sleep or confusion counter."""
+    for s_obj in st.get("sides", ()):
+        for m in s_obj.get("mons", ()):
+            if m.get("fainted"):
+                continue
+            if m.get("status") == "slp" and m.get("lastMove") != "rest" and isinstance(m.get("statusState"), dict):
+                return True
+            for v in m.get("volatiles") or ():
+                if isinstance(v, dict) and v.get("id") == "confusion" and isinstance(v.get("state"), dict):
+                    return True
+    return False
+
+
+def _resample_hidden_counters(st_mod: dict[str, Any], rng: random.Random) -> None:
+    """Re-randomize hidden sleep (`slp`, excluding deterministic Rest) and `confusion` timers on
+    BOTH sides of `st_mod` without mutating any shared nested dicts/lists from the parent state.
+
+    Pops the Rust `packed` blob on modified entries so `Env.from_state` honors the resampled
+    `startTime` / `time` fields instead of restoring the packed true timer.
+    """
+    new_sides = []
+    for s_obj in st_mod["sides"]:
+        new_mons = []
+        side_changed = False
+        for m in s_obj["mons"]:
+            m_new = m
+            if not m.get("fainted"):
+                # 1. Regular sleep: Gen 9 / Champions starts in {2, 3, 4}; elapsed = startTime - time is public.
+                if (
+                    m.get("status") == "slp"
+                    and m.get("lastMove") != "rest"
+                    and isinstance(m.get("statusState"), dict)
+                ):
+                    ss = dict(m["statusState"])
+                    orig_start = int(ss.get("startTime", 3))
+                    orig_time = int(ss.get("time", orig_start))
+                    elapsed = max(0, orig_start - orig_time)
+                    valid_starts = [s for s in (2, 3, 4) if s > elapsed] or [elapsed + 1]
+                    new_start = int(rng.choice(valid_starts))
+                    new_time = max(1, new_start - elapsed)
+                    ss.pop("packed", None)
+                    ss["startTime"] = new_start
+                    ss["time"] = new_time
+                    m_new = dict(m_new)
+                    m_new["statusState"] = ss
+                    side_changed = True
+                # 2. Confusion: Gen 7+ / Champions lasts 1-4 attacking turns (time in {1, 2, 3, 4}).
+                vols = m_new.get("volatiles")
+                if vols:
+                    new_vols = None
+                    for vi, v in enumerate(vols):
+                        if isinstance(v, dict) and v.get("id") == "confusion" and isinstance(v.get("state"), dict):
+                            if new_vols is None:
+                                new_vols = list(vols)
+                            v_copy = dict(v)
+                            v_st = dict(v["state"])
+                            v_st.pop("packed", None)
+                            v_st["time"] = int(rng.choice((1, 2, 3, 4)))
+                            v_copy["state"] = v_st
+                            new_vols[vi] = v_copy
+                    if new_vols is not None:
+                        m_new = dict(m_new)
+                        m_new["volatiles"] = new_vols
+                        side_changed = True
+            new_mons.append(m_new)
+        if side_changed:
+            s_copy = dict(s_obj)
+            s_copy["mons"] = new_mons
+            new_sides.append(s_copy)
+        else:
+            new_sides.append(s_obj)
+    st_mod["sides"] = new_sides
+
+
 @dataclass
 class _VecPool:
     """Reusable `ppk_py.VecEnv` + pre-bound zero-copy numpy/structured buffers."""
@@ -505,6 +623,7 @@ class MatrixSearcher:
         self.value_agent = value_agent.eval() if value_agent is not None else self.agent
         self.belief_model = belief_model.eval() if belief_model is not None else None
         self.bring_model = bring_model.eval() if bring_model is not None else None
+        self._last_world_weights: np.ndarray | None = None
         self.device = torch.device(device)
         self.cfg = cfg or SearchConfig()
         self.rng = rng or random.Random(1)
@@ -801,11 +920,14 @@ class MatrixSearcher:
         hb_set = set(env.hidden_bench(opp_side)) if (cfg.determinize and req != "teampreview") else set()
         need_spreads = bool(cfg.determinize_spreads)
         is_cts = bool(cfg.cts and cts_tracker is not None)
-        if not is_cts and not hb_set and not need_spreads:
+        need_counters = bool(cfg.determinize_counters and req != "teampreview" and _obs_has_hidden_counters(env, side))
+        if not is_cts and not hb_set and not need_spreads and not need_counters:
+            self._last_world_weights = np.array([1.0], dtype=np.float64)
             return [env.clone()]
 
-        # Fast path (OTS only): all brought opponent mons are already revealed -> skip `omniscient_state()`!
-        if not is_cts and not hb_set and need_spreads:
+        # Fast path (OTS only): all brought opponent mons are already revealed and no hidden
+        # sleep/confusion counters exist -> skip `omniscient_state()`!
+        if not is_cts and not hb_set and need_spreads and not need_counters:
             pub_foes = env.observation(side)["foe"]["pokemon"]
             n_mons = max(len(pub_foes), 6)
             if tracker is not None:
@@ -821,9 +943,12 @@ class MatrixSearcher:
                 w_env = env.clone()
                 w_env.set_spreads(opp_side, world_spreads[w])
                 world_envs.append(w_env)
+            self._last_world_weights = _normalize_world_weights(None, len(world_envs))
             return world_envs
 
         st = env.omniscient_state()
+        if cfg.determinize_counters and not need_counters:
+            need_counters = _state_has_hidden_counters(st)
         opp_st = st["sides"][opp_side]
         opp_mons = opp_st["mons"]
         brought = list(opp_st["pokemon"])
@@ -845,14 +970,15 @@ class MatrixSearcher:
         k_hidden = len(hidden_brought_pos)
         need_bench = k_hidden >= 1 and len(unrevealed) > k_hidden
 
-        if not is_cts and not need_bench and not need_spreads:
+        if not is_cts and not need_bench and not need_spreads and not need_counters:
+            self._last_world_weights = np.array([1.0], dtype=np.float64)
             return [env.clone()]
 
         sampled_combos: list[tuple[int, ...]] = []
         if need_bench:
             all_combos = list(itertools.combinations(unrevealed, k_hidden))
             self.rng.shuffle(all_combos)
-            if not is_cts and not need_spreads and len(all_combos) < n_worlds:
+            if not is_cts and not need_spreads and not need_counters and len(all_combos) < n_worlds:
                 n_worlds = len(all_combos)
             for w in range(n_worlds):
                 sampled_combos.append(all_combos[w % len(all_combos)])
@@ -905,7 +1031,7 @@ class MatrixSearcher:
 
         world_envs = []
         for w in range(n_worlds):
-            if is_cts or need_bench:
+            if is_cts or need_bench or need_counters:
                 opp_mons_mod = [dict(m) for m in opp_mons]
                 new_brought = list(brought)
                 if need_bench:
@@ -974,7 +1100,9 @@ class MatrixSearcher:
                 sides_mod[opp_side] = opp_st_mod
                 st_mod = dict(st)
                 st_mod["sides"] = sides_mod
-                if is_cts:
+                if need_counters:
+                    _resample_hidden_counters(st_mod, self.rng)
+                if is_cts or need_counters:
                     st_mod.pop("prng", None)
                     st_mod.pop("seed", None)
                 w_env = ppk_py.Env.from_state(random_seed(self.rng), t0_sets, t1_sets, st_mod)
@@ -983,6 +1111,18 @@ class MatrixSearcher:
             if world_spreads is not None:
                 w_env.set_spreads(opp_side, world_spreads[w])
             world_envs.append(w_env)
+
+        # Compute world posterior weights (supports explicit MAP World-0 weight when belief_model uses map_world0=True)
+        ww = np.full(len(world_envs), 1.0 / max(len(world_envs), 1), dtype=np.float64)
+        if (
+            len(world_envs) > 1
+            and cfg.map_world0_weight > 0.0
+            and batched_cts_worlds is not None
+        ):
+            w0 = float(min(0.95, max(0.0, cfg.map_world0_weight)))
+            ww[0] = w0
+            ww[1:] = (1.0 - w0) / float(len(world_envs) - 1)
+        self._last_world_weights = _normalize_world_weights(ww, len(world_envs))
         return world_envs
 
     @torch.no_grad()
@@ -1484,6 +1624,9 @@ class MatrixSearcher:
             root_struct=root_struct,
         )
         n_worlds = len(world_envs)
+        world_weights = getattr(self, "_last_world_weights", None)
+        if world_weights is None or len(world_weights) != n_worlds:
+            world_weights = _normalize_world_weights(None, n_worlds)
         seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))
 
         pikl_term: np.ndarray | float = (
@@ -1550,6 +1693,7 @@ class MatrixSearcher:
                 iters=150,
                 opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
                 opp_prior_weight=cfg.opp_prior_weight,
+                world_weights=world_weights,
             )
             d2_me = min(cfg.depth2_cells, k_me)
             d2_opp = min(cfg.depth2_cells, k_opp)
@@ -1583,6 +1727,7 @@ class MatrixSearcher:
             iters=cfg.rm_iters,
             opp_priors=opp_priors if cfg.opp_prior_weight > 0 else None,
             opp_prior_weight=cfg.opp_prior_weight,
+            world_weights=world_weights,
         )
         if isinstance(pikl_term, np.ndarray):
             raw_val = float(np.clip(game_val - float(p_nash @ pikl_term[0, :, 0]), -1.0, 1.0))
@@ -1590,7 +1735,7 @@ class MatrixSearcher:
             raw_val = float(np.clip(game_val, -1.0, 1.0))
         probs = _clean_probs(p_nash, min_prob=cfg.min_prob, temp=cfg.temp)
         if cfg.closer_val > 0.0 and raw_val >= cfg.closer_val:
-            pick_local = _pick_closer_action(M, q_nash, my_prior)
+            pick_local = _pick_closer_action(M, q_nash, my_prior, world_weights=world_weights)
             probs = np.zeros(k_me, dtype=np.float64)
             probs[pick_local] = 1.0
         elif cfg.greedy:
@@ -1611,6 +1756,7 @@ class MatrixSearcher:
             leaves=total_leaves,
             nash_probs=p_nash,
             raw_value=raw_val,
+            world_weights=world_weights,
         )
 
 
@@ -1626,6 +1772,7 @@ def eval_search_match(
     opp_cts: bool = False,
     verbose: bool = False,
     return_pair_means: bool = False,
+    track_style: bool = False,
 ) -> dict[str, Any]:
     """Play `battles` battles between `searcher` and `opponent` (a `PolicyPlayer` or a built-in
     Rust baseline name). When `paired=True` (default), each team matchup `(T1, T2)` is played
@@ -1637,6 +1784,8 @@ def eval_search_match(
     total_ms = 0.0
     total_decisions = 0
     total_leaves = 0
+    style_ours = MoveStyleCounter() if track_style else None
+    style_opp = MoveStyleCounter() if (track_style and builtin is None) else None
     t_match = time.perf_counter()
 
     if battles <= 0:
@@ -1721,6 +1870,8 @@ def eval_search_match(
                 my_choices = env.legal_choices(my_side)
                 if my_choices:
                     res = searcher.decide(env, my_side, my_choices)
+                    if style_ours is not None:
+                        style_ours.record_env_choice(env, my_side, res.choice)
                     act = np.array([res.index], dtype=np.int32)
                     if res.leaves > 0:
                         total_ms += res.elapsed_ms
@@ -1785,6 +1936,8 @@ def eval_search_match(
                 if my_choices:
                     res = searcher.decide(env, my_side, my_choices)
                     c_me = res.choice
+                    if style_ours is not None:
+                        style_ours.record_env_choice(env, my_side, c_me)
                     if res.leaves > 0:
                         total_ms += res.elapsed_ms
                         total_decisions += 1
@@ -1802,6 +1955,8 @@ def eval_search_match(
                         o_in = o_flat
                     oidx, _, _ = opponent.act_single(o_in, o_comps)
                     c_opp = opp_choices[oidx]
+                    if style_opp is not None:
+                        style_opp.record_env_choice(env, opp_side, c_opp)
                 try:
                     env.step(c_me, c_opp) if my_side == 0 else env.step(c_opp, c_me)
                 except Exception:
@@ -1837,6 +1992,12 @@ def eval_search_match(
         "decisions": total_decisions,
         "seconds": round(time.perf_counter() - t_match, 1),
     }
+    if style_ours is not None and style_ours.turns > 0:
+        out["move_style"] = (
+            {"ours": style_ours.to_dict(), "opponent": style_opp.to_dict()}
+            if style_opp is not None and style_opp.turns > 0
+            else {"ours": style_ours.to_dict()}
+        )
     if return_pair_means and paired:
         out["_pair_means"] = [0.5 * (sc[0] + sc[1]) for sc in pair_scores.values() if len(sc) == 2]
     return out

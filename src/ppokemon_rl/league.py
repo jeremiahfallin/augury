@@ -21,6 +21,7 @@ import numpy as np
 import torch
 from torch.func import functional_call, stack_module_state
 
+from .actions import is_preview_mask
 from .agent import Agent, choice_logits, pad_flat_choices
 from .features import OBS_LEN
 from .structured import StructuredObs
@@ -35,7 +36,10 @@ def _arch_key(agent: torch.nn.Module) -> tuple:
     loops = int(getattr(cfg, "loops", 0)) if cfg is not None else 0
     inj_mode = str(getattr(cfg, "inj_mode", "legacy")) if cfg is not None else "legacy"
     loop_rank = int(getattr(cfg, "loop_rank", 0)) if cfg is not None else 0
-    return (type(agent).__name__, loops, inj_mode, loop_rank, shapes)
+    value_mode = str(getattr(cfg, "value_mode", "scalar")) if cfg is not None else "scalar"
+    species_mode = str(getattr(cfg, "species_mode", "legacy")) if cfg is not None else "legacy"
+    hide_species = bool(getattr(cfg, "hide_species", False)) if cfg is not None else False
+    return (type(agent).__name__, loops, inj_mode, loop_rank, value_mode, species_mode, hide_species, shapes)
 
 
 @dataclass
@@ -99,12 +103,16 @@ class League:
         specialist_size: int = 16,
         gpu_size: int = 0,
         exploiter_gpu_size: int = 0,
+        preview_temp: float = 1.0,
     ):
+        if preview_temp <= 0.0:
+            raise ValueError(f"preview_temp must be > 0, got {preview_temp}")
         self.device, self.size, self.power = torch.device(device), size, power
         self.exploiter_size = exploiter_size
         self.specialist_size = specialist_size
         self.gpu_size = max(0, int(gpu_size))
         self.exploiter_gpu_size = max(0, int(exploiter_gpu_size))
+        self.preview_temp = float(preview_temp)
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.needs_structured = False
         self.members: list[Snapshot] = []
@@ -371,14 +379,24 @@ class League:
                     torch.arange(len(snaps), device=self.device),
                     torch.tensor(counts, device=self.device),
                 )
+            comps_t = torch.from_numpy(comps).to(self.device)
+            n_t = torch.from_numpy(n).to(self.device)
             scores = choice_logits(
                 logits[valid],
-                torch.from_numpy(comps).to(self.device),
-                torch.from_numpy(n).to(self.device),
+                comps_t,
+                n_t,
                 pair[valid],
                 pair_embs,
                 snap_idx,
             )
+            if self.preview_temp != 1.0:
+                non_spec = torch.repeat_interleave(
+                    torch.tensor([s.role != "specialist" for s in snaps], device=self.device, dtype=torch.bool),
+                    torch.tensor(counts, device=self.device),
+                )
+                tp_mask = is_preview_mask(comps_t, n_t) & non_spec
+                if tp_mask.any():
+                    scores = torch.where(tp_mask.unsqueeze(1), scores / self.preview_temp, scores)
             idx = torch.multinomial(torch.softmax(scores, 1), 1).squeeze(1).cpu().numpy()
             bounds = np.cumsum([0] + counts)
             for i, s in enumerate(snaps):

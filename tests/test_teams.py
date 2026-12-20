@@ -77,8 +77,8 @@ def test_generate_vgc_team_champions_legality():
 def test_regmd_meta_pool_loads_and_plays():
     assert REGMD_META_POOL_PATH.is_file()
     teams, weights = load_teams_json(REGMD_META_POOL_PATH)
-    assert len(teams) == 20
-    assert len(weights) == 20 and all(w > 0 for w in weights)
+    assert len(teams) >= 500
+    assert len(weights) == len(teams) and all(w > 0 for w in weights)
     assert active_meta_pool_path() == REGMD_META_POOL_PATH
     for team in teams:
         assert len(team) == 6
@@ -87,8 +87,10 @@ def test_regmd_meta_pool_loads_and_plays():
             assert all(m["ivs"].get(s) == 31 for s in STATS)
             ev_vals = [m["evs"].get(s, 0) for s in STATS]
             assert all(0 <= v <= 32 for v in ev_vals) and sum(ev_vals) <= 66
-    # Verify engine constructs battles across all 20 teams cleanly
-    for i in range(0, len(teams), 2):
+    # Verify TeamPool loads every team and engine constructs battles across sampled pairs cleanly
+    full_tp = ppk_py.TeamPool(teams)
+    assert len(full_tp) == len(teams)
+    for i in range(0, min(len(teams), 40), 2):
         env = ppk_py.Env(f"fast,{i + 1:02x}", teams[i], teams[i + 1])
         assert env.request_state(0) == "teampreview"
     pool, species = build_team_pool("vgc_mix", random.Random(7), mutate_frac=0.35, pool_size=128, meta_frac=0.55)

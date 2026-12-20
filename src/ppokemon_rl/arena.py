@@ -23,8 +23,9 @@ from .auxiliary import FieldNames
 from .cts import CTSTargets, VecCTSTracker
 from .engine import random_seed
 from .features import OBS_LEN
+from .move_style import merge_move_style_dicts
 from .samples import SampleWriter
-from .structured import StructuredBuffers, StructuredObs
+from .structured import StructuredBuffers, StructuredObs, inject_world_stats
 
 SIDES = (0, 1)
 MAX_ROWS_PER_SIDE = 600  # team preview max is 360; 600 leaves margin for wide move turns
@@ -199,6 +200,7 @@ class RoundDecisions:
     struct: StructuredObs | None = None  # R17 structured observations when player.needs_structured
     cts_gt: CTSTargets | None = None  # unmasked CTS ground-truth targets aligned with `struct`
     team_arch: list[str | None] | None = None  # pre-step team archetype per decision when tracked
+    priv_struct: StructuredObs | None = None  # omniscient (unmasked + foe live stats) obs for asymmetric critic
 
 
 @dataclass
@@ -365,6 +367,9 @@ def merge_match_results(results: list[dict], *, wall_seconds: float | None = Non
             "avg_ms_per_decision": round(total_ms / max(total_dec, 1), 2),
             "avg_leaves_per_decision": round(total_leaves / max(total_dec, 1), 1),
         }
+    merged_style = merge_move_style_dicts([r.get("move_style") for r in results])
+    if merged_style is not None:
+        out["move_style"] = merged_style
     if wall_seconds is not None:
         out["seconds"] = round(wall_seconds, 1)
     elif any("seconds" in r for r in results):
@@ -415,6 +420,7 @@ class Arena:
         paired_asymmetric: bool = False,
         builtin_archetype: str | None = None,
         player_archetypes: dict | None = None,
+        capture_omniscient: bool = False,
     ):
         if builtin_opponent is not None and learner is None:
             raise ValueError("Arena with builtin_opponent requires learner=")
@@ -665,6 +671,8 @@ class Arena:
 
         self._struct_bufs: StructuredBuffers | None = None
         self._struct_obs: StructuredObs | None = None
+        self._priv_struct_obs: StructuredObs | None = None
+        self._capture_omniscient = bool(capture_omniscient)
         self._cts_all = bool(cts)
         self._cts_players: set = set(cts_players) if cts_players else set()
         self._cts_tracker: VecCTSTracker | None = (
@@ -702,6 +710,18 @@ class Arena:
         if self._struct_bufs is None:
             self._struct_bufs = StructuredBuffers(self.n)
         raw = self._struct_bufs.observe(self.venv, self.obs)
+        if self._capture_omniscient:
+            if self.builtin_opponent is None:
+                opp_idx = np.arange(2 * self.n, dtype=np.int64) ^ 1
+                raw_opp = StructuredObs(
+                    raw.field[opp_idx], raw.mon_ids[opp_idx], raw.mon_feats[opp_idx],
+                    raw.history[opp_idx], raw.extra[opp_idx],
+                )
+                self._priv_struct_obs = inject_world_stats(raw, raw_opp)
+            else:
+                self._priv_struct_obs = raw
+        else:
+            self._priv_struct_obs = None
         if self._cts_tracker is not None:
             self._sync_cts_side_mask()
             masked, targets = self._cts_tracker.update_and_mask(raw, self.obs)
@@ -764,6 +784,14 @@ class Arena:
         slots = np.array([2 * b + s for b, s in keys], dtype=np.int64)
         return self._ensure_structured().slice_rows(slots)
 
+    def observe_priv_structured(self, keys: list[tuple[int, int]]) -> StructuredObs | None:
+        """Current omniscient R17 structured observations when `capture_omniscient=True`."""
+        self._ensure_structured()
+        if self._priv_struct_obs is None:
+            return None
+        slots = np.array([2 * b + s for b, s in keys], dtype=np.int64)
+        return self._priv_struct_obs.slice_rows(slots)
+
     def round(self) -> tuple[dict[Player, RoundDecisions], list[Finished]]:
         """Run one parallel decision round across all active battles."""
         counts = self.offsets[1:] - self.offsets[:-1]
@@ -792,10 +820,16 @@ class Arena:
             if self.builtin_opponent is not None:
                 if getattr(self.learner, "needs_structured", False):
                     s_snap = self._ensure_structured().slice_rows(live_slots)
+                    p_snap = (
+                        self._priv_struct_obs.slice_rows(live_slots)
+                        if self._priv_struct_obs is not None
+                        else None
+                    )
                     c_snap = self._cts_targets.slice_rows(live_slots) if self._cts_targets is not None else None
                     idx, extra = self.learner.act_vec(s_snap, flat_comps, self.offsets, live_slots)
                 else:
                     s_snap = None
+                    p_snap = None
                     c_snap = None
                     idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
                 self.actions[live_slots // 2] = idx
@@ -806,7 +840,7 @@ class Arena:
                     else None
                 )
                 acted[self.learner] = RoundDecisions(
-                    live_slots, obs_snap, comps, idx, extra, s_snap, c_snap, team_arch=t_arch,
+                    live_slots, obs_snap, comps, idx, extra, s_snap, c_snap, team_arch=t_arch, priv_struct=p_snap,
                 )
             else:
                 # Group live slots by player (usually just 1 group in self-play, or learner + snapshots in league).
@@ -823,10 +857,16 @@ class Arena:
                     if pool is None:
                         if getattr(player, "needs_structured", False):
                             s_slice = self._ensure_structured().slice_rows(sl)
+                            p_slice = (
+                                self._priv_struct_obs.slice_rows(sl)
+                                if self._priv_struct_obs is not None
+                                else None
+                            )
                             c_slice = self._cts_targets.slice_rows(sl) if self._cts_targets is not None else None
                             idx, extra = player.act_vec(s_slice, flat_comps, self.offsets, sl)
                         else:
                             s_slice = None
+                            p_slice = None
                             c_slice = None
                             idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
                         self.actions[sl] = idx
@@ -837,7 +877,8 @@ class Arena:
                             else None
                         )
                         acted[player] = RoundDecisions(
-                            sl, obs_snap[pos_arr], comps, idx, extra, s_slice, c_slice, team_arch=t_arch,
+                            sl, obs_snap[pos_arr], comps, idx, extra, s_slice, c_slice,
+                            team_arch=t_arch, priv_struct=p_slice,
                         )
                     else:
                         pools.setdefault(pool, {})[player] = (pos_arr, sl)

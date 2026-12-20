@@ -39,6 +39,8 @@ MON_KNOWN_COL = 1
 MON_ACTIVE_A_COL = 2
 MON_ACTIVE_B_COL = 3
 MON_FAINTED_COL = 4
+MON_MEGA_COL = 20
+MON_ITEM_GONE_COL = 23
 MON_VOLATILE_START = 24
 MON_ANNOUNCED_N = 68
 MON_PERISH_VOL_IDX = 41
@@ -131,6 +133,79 @@ def dex_tables_arrays() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     raw_s[:, 0:6] /= 100.0
     raw_s[:, 25] /= 7.0
     return move_num, move_target, move_cond, raw_s.astype(np.float32)
+
+
+@lru_cache(maxsize=1)
+def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached Pokédex legal lookup masks aligned with Rust R17 `+1` vocab IDs.
+
+    Returns:
+        legal_mv_mask: `[SPECIES_VOCAB, MOVE_VOCAB]` bool (learnset per species; Mega/alt formes
+            inherit their `baseSpecies` learnset)
+        legal_ab_mask: `[SPECIES_VOCAB, ABILITY_VOCAB]` bool (legal abilities per species)
+        legal_mega_mask: `[SPECIES_VOCAB, ITEM_VOCAB]` bool (legal Mega stones per base species)
+    """
+    import json
+    import re
+    from .cts import cts_dex_maps
+    from .engine import active_regulation_dir
+
+    n_sp = int(ppk_py.SPECIES_VOCAB)
+    n_mv = int(ppk_py.MOVE_VOCAB)
+    n_ab = int(ppk_py.ABILITY_VOCAB)
+    n_it = int(ppk_py.ITEM_VOCAB)
+
+    mv_mask = np.zeros((n_sp, n_mv), dtype=bool)
+    ab_mask = np.zeros((n_sp, n_ab), dtype=bool)
+    mega_mask = np.zeros((n_sp, n_it), dtype=bool)
+
+    maps = cts_dex_maps("none")
+    norm = lambda s: re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+
+    # Resolve baseSpecies map from active regulation species.json so Mega/alt formes inherit learnsets.
+    base_by_sp: dict[str, str] = {}
+    all_sp_names: set[str] = set(maps.species_to_id.keys())
+    reg_dir = active_regulation_dir()
+    if reg_dir is not None and (reg_dir / "species.json").is_file():
+        for entry in json.loads((reg_dir / "species.json").read_text(encoding="utf-8")):
+            sp_n = norm(entry.get("id") or entry.get("name"))
+            if not sp_n:
+                continue
+            all_sp_names.add(sp_n)
+            bs_n = norm(entry.get("baseSpecies") or sp_n)
+            if bs_n:
+                base_by_sp[sp_n] = bs_n
+
+    for sp_n in sorted(all_sp_names):
+        sp_id = maps.species_to_id.get(sp_n)
+        if sp_id is None:
+            looked = ppk_py.dex_lookup("species", sp_n)
+            if looked is not None and 0 < int(looked) < n_sp:
+                sp_id = int(looked)
+        if sp_id is None or sp_id <= 0 or sp_id >= n_sp:
+            continue
+
+        base_n = base_by_sp.get(sp_n, sp_n)
+
+        mvs = maps.legal_moves_by_species.get(sp_n) or maps.legal_moves_by_species.get(base_n) or ()
+        for m in mvs:
+            mid = maps.move_to_id.get(m)
+            if mid is not None and 0 < mid < n_mv:
+                mv_mask[sp_id, mid] = True
+
+        abs_t = maps.legal_abilities_by_species.get(sp_n) or maps.legal_abilities_by_species.get(base_n) or ()
+        for a in abs_t:
+            aid = maps.ability_to_id.get(a)
+            if aid is not None and 0 < aid < n_ab:
+                ab_mask[sp_id, aid] = True
+
+        megas = maps.mega_stones_by_species.get(sp_n) or ()
+        for it in megas:
+            iid = maps.item_to_id.get(it)
+            if iid is not None and 0 < iid < n_it:
+                mega_mask[sp_id, iid] = True
+
+    return mv_mask, ab_mask, mega_mask
 
 
 def extract_extra(flat_obs: np.ndarray) -> np.ndarray:

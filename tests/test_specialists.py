@@ -79,12 +79,15 @@ def test_perish_trap_and_trick_room_generation_legality():
         assert sum(m["nature"] in ("Brave", "Quiet", "Relaxed", "Sassy") for m in t) >= 2
         assert classify_team_archetype(t) == "trickroom"
 
-    # Real Reg M-D pool: only true Hard TR teams classify as trickroom (not fast anti-TR Farigiraf)
+    # Real Reg M-D pool: true Hard TR and real Perish Trap teams classify cleanly
     if REGMD_META_POOL_PATH.is_file():
         md_teams, _ = load_teams_json(REGMD_META_POOL_PATH)
         tags = [classify_team_archetype(t) for t in md_teams]
         assert tags.count("trickroom") >= 1
-        assert tags.count("perishtrap") == 0
+        assert tags[:20].count("perishtrap") == 0
+        for team, tag in zip(md_teams, tags):
+            if tag == "perishtrap":
+                assert any("Perish Song" in (m.get("moves") or ()) for m in team)
 
     # All 60 teams must load cleanly into Rust VecEnv with zero validation errors
     pool = ppk_py.TeamPool(pt_teams + tr_teams)

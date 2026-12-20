@@ -25,6 +25,7 @@ and CUDA BF16 autocast work reliably without SDPA vmap limitations.
 
 import math
 
+import numpy as np
 import ppk_py
 import torch
 from torch import nn
@@ -33,11 +34,16 @@ from torch.nn import functional as F
 from .actions import N_LOGITS, NULL
 from .agent import AgentConfig
 from .features import TEAM_SIZE, symlog
-from .structured import (FIELD_DIM, HISTORY_LEN, MON_FEATS, MON_ROWS, MON_STAT_SLICE,
-                         MOVE_NUM_DIM, SPECIES_FEAT_DIM, StructuredObs, dex_tables_arrays)
+from .structured import (FIELD_DIM, HISTORY_LEN, MON_FEATS, MON_ITEM_GONE_COL, MON_MEGA_COL,
+                         MON_ROWS, MON_STAT_SLICE, MOVE_NUM_DIM, SPECIES_FEAT_DIM, StructuredObs,
+                         dex_tables_arrays, legal_dex_tables)
+from .value_loss import VALID_VALUE_MODES, expected_value_from_logits, hl_gauss_bin_centers
 
 COND_VOCAB = 1024
 EVENT_KINDS = 16
+VALID_SPECIES_MODES = ("legacy", "none", "movepool")
+_MOVEPOOL_HEADS = 4
+_ABILITY_POOL_HEADS = 2
 
 
 class RMSNorm(nn.Module):
@@ -196,7 +202,7 @@ class LoopedEntityTransformer(nn.Module):
         mv_dim = 48
 
         _, _, _, species_feat = dex_tables_arrays()
-        self.register_buffer("species_feat", torch.from_numpy(species_feat), persistent=False)
+        self.register_buffer("species_feat", torch.from_numpy(species_feat).clone(), persistent=False)
         # Field continuous columns: all 42 except raw weather (col 1) and terrain (col 3) ids.
         field_num_cols = [i for i in range(FIELD_DIM) if i not in (1, 3)]
         self.register_buffer("field_num_cols", torch.tensor(field_num_cols, dtype=torch.long), persistent=False)
@@ -241,6 +247,50 @@ class LoopedEntityTransformer(nn.Module):
             if c.world_stats
             else None
         )
+
+        # Species representation mode:
+        #   - "legacy": learned species_emb + static species_feat (original behavior)
+        #   - "none": zero species_emb & static base stats/types (keep physical weight col 25 only)
+        #   - "movepool": zero species_emb & static base stats/types (keep weight col 25), and add a
+        #     shared attention-pooled legal movepool + legal ability + legal Mega bag on UNREVEALED foe slots!
+        sp_mode = str(getattr(c, "species_mode", "legacy"))
+        if sp_mode not in VALID_SPECIES_MODES:
+            raise ValueError(f"Unknown species_mode {sp_mode!r}; expected one of {VALID_SPECIES_MODES}")
+        w_mask = torch.zeros(SPECIES_FEAT_DIM, dtype=torch.float32)
+        w_mask[SPECIES_FEAT_DIM - 1] = 1.0  # col 25 = log(weight) / 7.0
+        self.register_buffer("weight_only_mask", w_mask, persistent=False)
+
+        if sp_mode == "movepool":
+            mv_mask_np, ab_mask_np, mega_mask_np = legal_dex_tables()
+            self.register_buffer("legal_mv_mask", torch.from_numpy(mv_mask_np), persistent=False)
+            self.register_buffer(
+                "has_legal_mv", torch.from_numpy(mv_mask_np.any(axis=1).astype(np.float32)), persistent=False
+            )
+            self.register_buffer("legal_ab_mask", torch.from_numpy(ab_mask_np), persistent=False)
+            self.register_buffer(
+                "has_legal_ab", torch.from_numpy(ab_mask_np.any(axis=1).astype(np.float32)), persistent=False
+            )
+            mega_f = mega_mask_np.astype(np.float32)
+            mega_cnt = mega_f.sum(axis=1, keepdims=True)
+            mega_norm = np.where(mega_cnt > 0.0, mega_f / np.maximum(mega_cnt, 1.0), 0.0).astype(np.float32)
+            self.register_buffer("legal_mega_norm", torch.from_numpy(mega_norm), persistent=False)
+            self.register_buffer(
+                "has_legal_mega", torch.from_numpy((mega_cnt > 0.0).astype(np.float32).copy()), persistent=False
+            )
+            # Shared across ALL species (zero per-species memorizable parameters!)
+            self.movepool_gate: nn.Linear | None = nn.Linear(mv_dim, _MOVEPOOL_HEADS, bias=False)
+            self.ability_gate: nn.Linear | None = nn.Linear(e_dim, _ABILITY_POOL_HEADS, bias=False)
+            mp_in = _MOVEPOOL_HEADS * mv_dim + _ABILITY_POOL_HEADS * e_dim + e_dim + 3
+            self.movepool_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(mp_in, d),
+                RMSNorm(d),
+                nn.SiLU(),
+                nn.Linear(d, d),
+            )
+        else:
+            self.movepool_gate = None
+            self.ability_gate = None
+            self.movepool_proj = None
 
         # 3. History event tokenizer (16 recent public battle events)
         self.event_kind_emb = nn.Embedding(EVENT_KINDS, e_dim, padding_idx=0)
@@ -321,11 +371,18 @@ class LoopedEntityTransformer(nn.Module):
         self.pair_emb = nn.Embedding(N_LOGITS, c.pair_dim, padding_idx=NULL) if c.pair_dim > 0 else None
 
         # Value head (conditioned on field + pooled own + pooled foe)
+        if c.value_mode not in VALID_VALUE_MODES:
+            raise ValueError(f"Unknown value_mode {c.value_mode!r}; expected one of {VALID_VALUE_MODES}")
+        val_out_dim = int(c.value_bins) if c.value_mode == "hl_gauss" else 1
         self.value_head = nn.Sequential(
             nn.Linear(3 * d, d),
             nn.SiLU(),
-            nn.Linear(d, 1),
+            nn.Linear(d, val_out_dim),
         )
+        if c.value_mode == "hl_gauss":
+            self.register_buffer("value_bin_centers", hl_gauss_bin_centers(c.value_bins), persistent=False)
+        else:
+            self.value_bin_centers = None
 
         # Auxiliary heads (hp & faint read off all 12 Pokémon tokens; CTS foe_* read off 6 foe tokens!)
         self.aux = nn.ModuleDict()
@@ -375,6 +432,10 @@ class LoopedEntityTransformer(nn.Module):
         if self.world_stat_proj is not None:
             nn.init.zeros_(self.world_stat_proj[-1].weight)
             nn.init.zeros_(self.world_stat_proj[-1].bias)
+        # Small init on movepool residual adapter -> smooth warm start while keeping gate gradients live at step 0
+        if self.movepool_proj is not None:
+            nn.init.trunc_normal_(self.movepool_proj[-1].weight, std=0.01)
+            nn.init.zeros_(self.movepool_proj[-1].bias)
         # Base-rate bias init for multi-label CTS move head (~4/533 ≈ sigmoid(-4.5)) avoids Epoch-0 spike
         if "foe_moves" in self.aux and self.aux["foe_moves"].bias is not None:
             nn.init.constant_(self.aux["foe_moves"].bias, -4.5)
@@ -421,17 +482,85 @@ class LoopedEntityTransformer(nn.Module):
             foe_world = has_world = None
             mf_scaled = symlog(mon_feats)
 
+        sp_mode = str(getattr(self.config, "species_mode", "legacy"))
+        hide_sp = bool(getattr(self.config, "hide_species", False))
+        sp_drop = float(getattr(self.config, "species_dropout", 0.0))
+        sp_keep_mask: torch.Tensor | None = None
+        if hide_sp:
+            sp_vec = torch.zeros((b, MON_ROWS, 32), device=dev, dtype=ty_vec.dtype)
+            sp_feat = torch.zeros((b, MON_ROWS, SPECIES_FEAT_DIM), device=dev, dtype=ty_vec.dtype)
+        elif sp_mode in ("none", "movepool"):
+            sp_vec = torch.zeros((b, MON_ROWS, 32), device=dev, dtype=ty_vec.dtype)
+            # Keep physical weight col 25 only; zero redundant static Pokédex base stats (0..5),
+            # static type one-hot (6..23), and static is_mega (24) so the net reads live r05_bs & ty_vec.
+            sp_feat = self.species_feat[sp_id] * self.weight_only_mask
+        else:
+            sp_vec = self.species_emb(sp_id)
+            sp_feat = self.species_feat[sp_id]
+            if self.training and sp_drop > 0.0:
+                sp_keep_mask = (torch.rand((b, 1, 1), device=dev) >= sp_drop).to(sp_vec.dtype)
+                sp_vec = sp_vec * sp_keep_mask
+                sp_feat = sp_feat * sp_keep_mask.to(sp_feat.dtype)
+
         mon_raw = torch.cat([
-            self.species_emb(sp_id),
+            sp_vec,
             self.item_emb(it_id),
             self.ability_emb(ab_id),
             ty_vec,
             mv_vecs,
-            self.species_feat[sp_id],
+            sp_feat,
             r05_bs,
             mf_scaled,
         ], dim=-1)
         m_tok = self.mon_proj(mon_raw)
+        if self.movepool_proj is not None and not hide_sp:
+            assert self.movepool_gate is not None and self.ability_gate is not None
+            n_sp_tbl = self.legal_mv_mask.shape[0]
+            # 1. Shared 4-head learned salience attention over each species' legal movepool
+            mv_scores = self.movepool_gate(mv_table).float()  # [MOVE_VOCAB, H_mv]
+            mv_logits = mv_scores.transpose(0, 1).unsqueeze(0).expand(n_sp_tbl, -1, -1)
+            mv_logits = mv_logits.masked_fill(~self.legal_mv_mask.unsqueeze(1), -1e4)
+            mv_w = F.softmax(mv_logits, dim=-1) * self.has_legal_mv[:, None, None]
+            sp_mv_bag = torch.einsum("shm,md->shd", mv_w.to(mv_table.dtype), mv_table).reshape(n_sp_tbl, -1)
+
+            # 2. Shared 2-head learned salience attention over each species' legal abilities
+            ab_tbl = self.ability_emb.weight
+            ab_scores = self.ability_gate(ab_tbl).float()  # [ABILITY_VOCAB, H_ab]
+            ab_logits = ab_scores.transpose(0, 1).unsqueeze(0).expand(n_sp_tbl, -1, -1)
+            ab_logits = ab_logits.masked_fill(~self.legal_ab_mask.unsqueeze(1), -1e4)
+            ab_w = F.softmax(ab_logits, dim=-1) * self.has_legal_ab[:, None, None]
+            sp_ab_bag = torch.einsum("sha,ad->shd", ab_w.to(ab_tbl.dtype), ab_tbl).reshape(n_sp_tbl, -1)
+
+            # 3. Mean legal Mega stone embedding + binary can_mega flag
+            it_tbl = self.item_emb.weight
+            sp_mega_bag = torch.matmul(self.legal_mega_norm.to(it_tbl.dtype), it_tbl)  # [S, e_dim]
+
+            # Gather strictly for FOE tokens 6..12 and gate by what is STILL UNREVEALED
+            foe_sp = sp_id[:, 6:12]  # [B, 6]
+            unrev_mv_frac = (mv_ids[:, 6:12] == 0).to(m_tok.dtype).mean(dim=-1, keepdim=True)  # [B, 6, 1]
+            unrev_ab = (ab_id[:, 6:12] == 0).to(m_tok.dtype).unsqueeze(-1)  # [B, 6, 1]
+            unrev_it = (
+                (it_id[:, 6:12] == 0)
+                & (mon_feats[:, 6:12, MON_MEGA_COL] < 0.5)
+                & (mon_feats[:, 6:12, MON_ITEM_GONE_COL] < 0.5)
+            ).to(m_tok.dtype).unsqueeze(-1)  # [B, 6, 1]
+
+            foe_mv_bag = sp_mv_bag[foe_sp].to(m_tok.dtype) * unrev_mv_frac
+            foe_ab_bag = sp_ab_bag[foe_sp].to(m_tok.dtype) * unrev_ab
+            foe_mega_bag = sp_mega_bag[foe_sp].to(m_tok.dtype) * unrev_it
+            foe_can_mega = self.has_legal_mega[foe_sp].to(m_tok.dtype) * unrev_it
+            has_any_unrev = ((unrev_mv_frac + unrev_ab + unrev_it) > 0.0).to(m_tok.dtype)
+
+            mp_in_t = torch.cat([
+                foe_mv_bag,
+                foe_ab_bag,
+                foe_mega_bag,
+                foe_can_mega,
+                unrev_mv_frac,
+                unrev_ab,
+            ], dim=-1)
+            mp_delta = self.movepool_proj(mp_in_t) * has_any_unrev
+            m_tok = torch.cat([m_tok[:, :6], m_tok[:, 6:12] + mp_delta], dim=1)
         if self.world_stat_proj is not None:
             assert foe_world is not None and has_world is not None
             foe_bs = torch.where(
@@ -469,7 +598,12 @@ class LoopedEntityTransformer(nn.Module):
         # Kind-specific arg encoding: move (1), mega species (4), condition (5..9), item (10), ability (11)
         arg_mv_id = torch.where(h_kind == 1, h_arg.clamp(0, ppk_py.MOVE_VOCAB - 1), 0)
         arg_mv = self.move_enc(arg_mv_id, mv_table)  # [B, 16, mv_dim]
-        arg_sp = self.species_emb(torch.where(h_kind == 4, h_arg.clamp(0, self.species_emb.num_embeddings - 1), 0))
+        if hide_sp or sp_mode in ("none", "movepool"):
+            arg_sp = torch.zeros((b, HISTORY_LEN, 32), device=dev, dtype=ty_vec.dtype)
+        else:
+            arg_sp = self.species_emb(torch.where(h_kind == 4, h_arg.clamp(0, self.species_emb.num_embeddings - 1), 0))
+            if sp_keep_mask is not None:
+                arg_sp = arg_sp * sp_keep_mask
         arg_it = self.item_emb(torch.where(h_kind == 10, h_arg.clamp(0, self.item_emb.num_embeddings - 1), 0))
         arg_ab = self.ability_emb(torch.where(h_kind == 11, h_arg.clamp(0, self.ability_emb.num_embeddings - 1), 0))
         is_cond = (h_kind >= 5) & (h_kind <= 9)
@@ -494,7 +628,14 @@ class LoopedEntityTransformer(nn.Module):
         foe_active = mon_feats[:, 6:12, 2:4] > 0.5  # [B, 6, 2]: (active_a / +1, active_b / +2)
         return tokens, valid, mon_valid, foe_active, extra, mv_table
 
-    def forward(self, obs: StructuredObs, aux: bool = False, loops: int | None = None):
+    def forward(
+        self,
+        obs: StructuredObs,
+        aux: bool = False,
+        loops: int | None = None,
+        *,
+        return_v_logits: bool = False,
+    ):
         """`obs` (`StructuredObs`) → `(logits [B, N_LOGITS], value [B], pair_gate [B, pair_dim])`
         plus `{name: [B, width]}` when `aux=True`."""
         tokens, valid, mon_valid, foe_active, extra, mv_table = self._tokenize(obs)
@@ -593,13 +734,16 @@ class LoopedEntityTransformer(nn.Module):
         foe_pool = (h_foe * foe_mask).sum(dim=1) / foe_mask.sum(dim=1).clamp(min=1.0)
         h_pool = torch.cat([h_field, own_pool, foe_pool], dim=-1)  # [B, 3*D]
 
-        value = self.value_head(h_pool).squeeze(-1)
+        v_raw = self.value_head(h_pool)
+        value = expected_value_from_logits(v_raw, self.config.value_mode, self.value_bin_centers)
         if self.pair_gate is not None:
             pair = self.pair_gate(torch.cat([h_field, h_act0, h_act1], dim=-1))
         else:
             pair = h.new_empty(b, 0)
 
         if not aux:
+            if return_v_logits:
+                return logits, value, pair, v_raw
             return logits, value, pair
 
         h_all_live = torch.cat([h_own_live, h_foe], dim=1)  # [B, 12, D]
@@ -611,4 +755,6 @@ class LoopedEntityTransformer(nn.Module):
                 aux_out[name] = head(h_foe)  # [B, 6, VOCAB]
             else:
                 aux_out[name] = head(h_pool)
+        if return_v_logits:
+            return logits, value, pair, aux_out, v_raw
         return logits, value, pair, aux_out

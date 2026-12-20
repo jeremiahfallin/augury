@@ -42,6 +42,8 @@ from .ppo import Rollout, collect, resolve_amp
 from .structured import StructuredObs, check_structured_engine
 from .teams import build_species_overrides_list, build_team_pool
 from .tournament import discover_run_checkpoints
+from .transformer import VALID_SPECIES_MODES
+from .value_loss import VALID_VALUE_LOSSES, compute_value_loss, value_mode_for_loss
 
 
 @dataclass
@@ -97,6 +99,11 @@ class DistillConfig:
     pokemon_dim: int = AgentConfig.pokemon_dim
     hidden: int = AgentConfig.hidden
     aux: str = "all"
+    species_mode: str = "legacy"  # "legacy", "none" (weight only), or "movepool" (CTS legal movepool/ability/mega bag)
+    value_loss: str = "mse"  # "mse", "huber", "bce", or "hl_gauss"
+    value_bins: int = 51
+    hl_gauss_sigma: float = 0.75
+    huber_delta: float = 0.5
 
 
 def distill_update(
@@ -120,6 +127,8 @@ def distill_update(
 
     student.train()
     teacher.eval()
+    v_mode = str(getattr(student.config, "value_mode", "scalar"))
+    v_loss_type = str(cfg.value_loss).lower().strip()
     stats: dict[str, list[float]] = {"kl": [], "val_mse": [], "top1_agree": [], "aux_loss": []}
     n = len(roll)
     chunks = max(1, round(n / cfg.minibatch))
@@ -145,9 +154,9 @@ def distill_update(
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is not None and student.aux:
-                    s_logits, s_val, s_pair, s_aux = student(s_obs, aux=True)
+                    s_logits, s_val, s_pair, s_aux, s_vraw = student(s_obs, aux=True, return_v_logits=True)
                 else:
-                    s_logits, s_val, s_pair = student(s_obs, aux=False)
+                    s_logits, s_val, s_pair, s_vraw = student(s_obs, aux=False, return_v_logits=True)
                     s_aux = None
             s_scores = choice_logits(s_logits.float(), comps_mb, n_mb, s_pair.float(), student.pair_emb)
             s_logp = F.log_softmax(s_scores * inv_t, dim=1)
@@ -156,7 +165,11 @@ def distill_update(
             # Exact masked KL(π_teacher || π_student) — safe against 0 * (-inf) padding cells!
             kl_terms = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(t_logp))
             kl_loss = kl_terms.sum(dim=1).mean() * (cfg.temp ** 2)
-            val_loss = F.mse_loss(s_val, t_val)
+            val_loss = compute_value_loss(
+                s_vraw.float(), t_val,
+                loss_type=v_loss_type, value_mode=v_mode,
+                huber_delta=cfg.huber_delta, sigma_ratio=cfg.hl_gauss_sigma,
+            ).mean()
             loss = kl_loss + cfg.vf_coef * val_loss
 
             aux_l_val = 0.0
@@ -259,6 +272,12 @@ def parse_args() -> DistillConfig:
         ap.error("--loop-rank must be >= 0")
     if cfg.cts and cfg.arch != "transformer":
         ap.error("--cts requires --arch transformer")
+    if cfg.species_mode not in VALID_SPECIES_MODES:
+        ap.error(f"--species-mode must be one of {', '.join(VALID_SPECIES_MODES)}")
+    if cfg.species_mode != "legacy" and cfg.arch != "transformer":
+        ap.error("--species-mode requires --arch transformer")
+    if cfg.value_loss not in VALID_VALUE_LOSSES:
+        ap.error(f"--value-loss must be one of {', '.join(VALID_VALUE_LOSSES)}")
     cfg.run = cfg.run or time.strftime("distill-%Y%m%d-%H%M%S")
     return cfg
 
@@ -305,6 +324,10 @@ def main() -> None:
         inj_gate_rank=cfg.inj_gate_rank,
         loop_rank=cfg.loop_rank,
         cts=cfg.cts,
+        species_mode=cfg.species_mode,
+        value_mode=value_mode_for_loss(cfg.value_loss),
+        value_bins=cfg.value_bins,
+        hl_gauss_sigma=cfg.hl_gauss_sigma,
     )).to(cfg.device).eval()
     opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5)
 

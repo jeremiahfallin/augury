@@ -53,6 +53,7 @@ from .cts import SingleEnvCTSTracker
 from .cts_belief import load_belief_model
 from .engine import active_format_id, engine_commit, random_seed
 from .features import check_engine
+from .move_style import MoveStyleCounter, format_style_table
 from .search import MatrixSearcher, SearchConfig
 from .showdown import (
     DEFAULT_SHOWDOWN_BATTLES,
@@ -222,6 +223,8 @@ class MirrorPlayer(TolerantParsing, Player):
         self._ots_rejected: set[str] = set()
         self._preview_sent: set[str] = set()
         self.results: list[dict] = []
+        self.style_ours = MoveStyleCounter()
+        self.style_opp = MoveStyleCounter()
 
     def fail(self, tag: str, why: str, request: dict | None = None, mirror: Mirror | None = None) -> None:
         if tag in self.failures:
@@ -328,17 +331,20 @@ class MirrorPlayer(TolerantParsing, Player):
                 result["failure"] = (f"end differs: server says won={battle.won}, engine done={mirror.env.done} "
                                      f"winner={winner!r}")
                 self.fail(tag, result["failure"], mirror=mirror)
-            elif self.save_replays == "all" or (self.save_replays == "losses" and battle.won is False):
-                rdir = self.out / "replays"
-                rdir.mkdir(parents=True, exist_ok=True)
-                try:
-                    rec = mirror.record()
-                except Exception as e:
-                    rec = {"error": str(e)}
-                (rdir / f"{tag}.json").write_text(json.dumps({
-                    "battle": tag, "our_side": side, "won": battle.won,
-                    "turns": battle.turn, "record": rec,
-                }, indent=1))
+            else:
+                self.style_ours.merge(mirror.style[side])
+                self.style_opp.merge(mirror.style[1 - side])
+                if self.save_replays == "all" or (self.save_replays == "losses" and battle.won is False):
+                    rdir = self.out / "replays"
+                    rdir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        rec = mirror.record()
+                    except Exception as e:
+                        rec = {"error": str(e)}
+                    (rdir / f"{tag}.json").write_text(json.dumps({
+                        "battle": tag, "our_side": side, "won": battle.won,
+                        "turns": battle.turn, "record": rec,
+                    }, indent=1))
         self.sent.pop(tag, None)
         self._pending_lines.pop(tag, None)
         self._ots_rejected.discard(tag)
@@ -735,6 +741,12 @@ def _run_parallel_showdown(
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
           f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; "
           f"{s['seconds']} s{search_info}{fail_note}", flush=True)
+    ms = s.get("move_style")
+    if isinstance(ms, dict) and ms.get("ours"):
+        ours_lbl = "random" if args.checkpoint == "random" else Path(args.checkpoint).parent.name
+        tbl = format_style_table(ms["ours"], ms.get("opponent"), ours_label=ours_lbl, opp_label=opp_label)
+        if tbl:
+            print(tbl, flush=True)
     if all(rc != 0 for rc in rcs) and s["counted"] == 0:
         raise SystemExit(1)
 
@@ -935,6 +947,11 @@ def main() -> None:
         s["search_decisions"] = ss["decisions"]
         s["avg_search_ms"] = round(ss["ms"] / ss["decisions"], 2)
         s["avg_search_leaves"] = round(ss["leaves"] / ss["decisions"], 1)
+    if player.style_ours.turns > 0 or player.style_opp.turns > 0:
+        s["move_style"] = {
+            "ours": player.style_ours.to_dict(),
+            "opponent": player.style_opp.to_dict(),
+        }
     if opponent is not None:
         s["opponent_defaults_replaced"] = opponent.substitutions
         s["poke_env_parse_errors"] = {"ours": player.parse_errors, "opponent": opponent.parse_errors}
@@ -949,6 +966,10 @@ def main() -> None:
           f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}{pair_info}; "
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
           f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; {s['seconds']} s{search_info}")
+    if player.style_ours.turns > 0:
+        tbl = format_style_table(player.style_ours, player.style_opp, ours_label=name, opp_label=opp_label)
+        if tbl:
+            print(tbl)
 
 
 if __name__ == "__main__":

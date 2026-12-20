@@ -39,6 +39,7 @@ import numpy as np
 import torch
 
 from . import auxiliary
+from .actions import is_preview_mask
 from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
                     masked_entropy, pad_choices, remap_state_dict_vocab, save_agent,
                     sync_cts_aux_widths)
@@ -48,11 +49,15 @@ from .evaluate import ALL_BASELINES, play_match
 from .exploiter import ExploiterManager
 from .features import check_engine
 from .league import League, Snapshot
+from .move_style import MoveStyleCounter
 from .samples import SampleWriter
 from .structured import StructuredObs, check_structured_engine
 from .teams import (VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list,
                     build_team_pool)
 from .tournament import Participant, TournamentLedger, discover_run_checkpoints, load_participant
+from .transformer import VALID_SPECIES_MODES
+from .value_loss import (VALID_VALUE_LOSSES, compute_static_bce, compute_value_loss,
+                         value_mode_for_loss)
 
 
 @dataclass
@@ -83,6 +88,15 @@ class Config:
     aux: str = "all"  # auxiliary heads: "all", "cts", "all,cts", "", or comma-separated list of auxiliary.ALL_HEADS
     aux_coef: float = 0.1  # the auxiliary losses' weight
     cts: bool = False  # Closed Team Sheet (CTS) mode: mask opponent items/abilities/moves until revealed
+    species_mode: str = "legacy"  # "legacy", "none" (weight only), or "movepool" (CTS legal movepool/ability/mega bag)
+    hide_species: bool = False  # zero species_emb & static species_feat (Nessie-style mutation generalization)
+    species_dropout: float = 0.0  # training-time dropout prob on species_emb & static species_feat
+    value_loss: str = "mse"  # value loss: "mse", "huber", "bce", or "hl_gauss"
+    value_bins: int = 51  # distributional value bins when --value-loss hl_gauss
+    hl_gauss_sigma: float = 0.75  # HL-Gauss std in bin widths
+    huber_delta: float = 0.5  # Huber delta when --value-loss huber
+    omniscient_critic: bool = False  # asymmetric actor-critic: privileged critic sees unmasked sets + foe stats for GAE
+    priv_critic_d_model: int = 0  # privileged critic width (0 = match --d-model)
     updates: int = 300
     envs: int = 256  # concurrent VecEnv battles
     rounds: int = 64  # decision rounds per update
@@ -103,6 +117,9 @@ class Config:
     magnet_coef: float = 0.0  # Ataraxos dynamic damping: initial KL weight toward EMA magnet policy (0 disables)
     magnet_coef_end: float = 0.004  # final magnet KL weight annealed linearly alongside --lr -> --lr-end
     magnet_tau: float = 0.98  # EMA decay for the moving magnet policy parameters per update
+    preview_ent_coef: float = 0.0  # Team Preview entropy weight override (0 = use --ent-coef); prevents lead collapse
+    preview_magnet_mult: float = 1.0  # multiplier on --magnet-coef for Team Preview rows (>1 counteracts ~1/15 share)
+    league_preview_temp: float = 1.0  # softmax temp (>0) on non-specialist League opponent Team Previews (>1 broadens leads)
     eval_every: int = 10
     eval_battles: int = 1000
     save_every: int = 25
@@ -150,6 +167,9 @@ class Rollout:
     def __init__(self) -> None:
         self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
         self.struct: list[StructuredObs] = []
+        self.priv_struct: list[StructuredObs] = []
+        self.priv_value: list[float] = []
+        self.priv_bootstrap: list[float] = []
         self.cts_gt: list[tuple[np.ndarray, ...]] = []
         self.team_arch: list[str | None] = []
         self.reward, self.done, self.next, self.bootstrap = [], [], [], []
@@ -167,11 +187,16 @@ class Rollout:
 
     def add(self, battle: int, side: int, obs, comps, action, logp, value, opp=None,
             struct: StructuredObs | None = None, cts_gt: tuple[np.ndarray, ...] | None = None,
-            team_arch: str | None = None) -> None:
+            team_arch: str | None = None, priv_struct: StructuredObs | None = None,
+            priv_value: float | None = None) -> None:
         t = len(self.obs)
         self.obs.append(obs)
         if struct is not None:
             self.struct.append(struct)
+        if priv_struct is not None:
+            self.priv_struct.append(priv_struct)
+            self.priv_value.append(float(value if priv_value is None else priv_value))
+            self.priv_bootstrap.append(0.0)
         if cts_gt is not None:
             self.cts_gt.append(cts_gt)
         self.team_arch.append(team_arch)
@@ -209,20 +234,35 @@ class Rollout:
         if end_turn is not None:
             self.end_turn[t] = end_turn
 
-    def advantages(self, gamma: float, lam: float) -> tuple[np.ndarray, np.ndarray]:
+    def advantages(self, gamma: float, lam: float, *, use_priv: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """GAE over each trajectory; a trajectory cut off by the end of the rollout
         bootstraps from the value of where its battle is now."""
+        vals = self.priv_value if (use_priv and len(self.priv_value) == len(self)) else self.value
+        boots = self.priv_bootstrap if (use_priv and len(self.priv_bootstrap) == len(self)) else self.bootstrap
         adv = np.zeros(len(self), dtype=np.float32)
         for t in reversed(range(len(self))):
             if self.done[t]:
                 next_value = next_adv = 0.0
             elif self.next[t] >= 0:
-                next_value, next_adv = self.value[self.next[t]], adv[self.next[t]]
+                next_value, next_adv = vals[self.next[t]], adv[self.next[t]]
             else:
-                next_value, next_adv = self.bootstrap[t], 0.0
-            delta = self.reward[t] + gamma * next_value - self.value[t]
+                next_value, next_adv = boots[t], 0.0
+            delta = self.reward[t] + gamma * next_value - vals[t]
             adv[t] = delta + gamma * lam * next_adv
-        return adv, adv + np.asarray(self.value, dtype=np.float32)
+        return adv, adv + np.asarray(vals, dtype=np.float32)
+
+
+@torch.no_grad()
+def _eval_priv_values(
+    priv_critic: torch.nn.Module,
+    priv_obs: StructuredObs,
+    device: str | torch.device,
+    use_amp: bool,
+) -> np.ndarray:
+    obs_t = priv_obs.to(device)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        _, vals, _ = priv_critic(obs_t)
+    return vals.float().cpu().numpy()
 
 
 def collect(
@@ -233,8 +273,11 @@ def collect(
     update_league_stats: bool = True,
     on_finish=None,
     shaping_tracker=None,
+    priv_critic: torch.nn.Module | None = None,
 ) -> tuple[Rollout, dict]:
     roll = Rollout()
+    style = MoveStyleCounter()
+    use_amp = resolve_amp(cfg.device, cfg.amp)
     battles = turns = wins = losses = draws = limits = panics = 0
     for _ in range(cfg.rounds):
         acted, finished = arena.round()
@@ -245,12 +288,18 @@ def collect(
                 for slot, c, k in zip(rd.slots, rd.comps, rd.actions)
             }
             rd = acted[learner]
+            style.record_round_decisions(rd)
+            priv_vals: np.ndarray | None = None
+            if priv_critic is not None and rd.priv_struct is not None and len(rd.slots):
+                priv_vals = _eval_priv_values(priv_critic, rd.priv_struct, cfg.device, use_amp)
             for i, (slot, o, c, a, logp, value) in enumerate(zip(
                 rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
             )):
                 s_int = int(slot)
                 battle, side = s_int >> 1, s_int & 1
                 s_row = rd.struct.row(i) if rd.struct is not None else None
+                p_row = rd.priv_struct.row(i) if (priv_critic is not None and rd.priv_struct is not None) else None
+                pv = float(priv_vals[i]) if priv_vals is not None else None
                 c_row = rd.cts_gt.row(i) if rd.cts_gt is not None else None
                 t_arch = rd.team_arch[i] if rd.team_arch is not None else None
                 if shaping_tracker is not None and s_row is not None:
@@ -258,7 +307,8 @@ def collect(
                     if delta != 0.0:
                         roll.add_shaping(battle, side, delta)
                 roll.add(battle, side, o, c, int(a), float(logp), float(value),
-                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch)
+                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch,
+                         priv_struct=p_row, priv_value=pv)
         for f in finished:
             battles += 1
             turns += f.turn if f.reason != "panic" else 0
@@ -289,15 +339,23 @@ def collect(
             values = learner.values(arena.observe_structured(keys))
         else:
             values = learner.values(np.stack(last))
-        for key, o, v in zip(keys, last, values):
+        p_boots: np.ndarray | None = None
+        if priv_critic is not None and roll.priv_struct:
+            p_last = arena.observe_priv_structured(keys)
+            if p_last is not None:
+                p_boots = _eval_priv_values(priv_critic, p_last, cfg.device, use_amp)
+        for idx_k, (key, o, v) in enumerate(zip(keys, last, values)):
             t = roll.open[key]
             roll.bootstrap[t], roll.last_obs[t] = float(v), o
+            if p_boots is not None and t < len(roll.priv_bootstrap):
+                roll.priv_bootstrap[t] = float(p_boots[idx_k])
     if learner.agent.aux and len(roll):
         roll.targets = auxiliary.targets(roll, arena.field)
     stats = {"battles": battles, "mean_turns": turns / max(battles - panics, 1), "decision_limit": limits,
              "panics": panics}
     if wins + losses + draws:
         stats["train_win_rate"] = (wins + 0.5 * draws) / (wins + losses + draws)
+    stats |= style.flat_metrics()
     return roll, stats
 
 
@@ -319,20 +377,29 @@ def ppo_update(
     magnet_coef: float = 0.0,
     specialist_teachers: dict[str, torch.nn.Module] | None = None,
     specialist_kl_coef: float = 0.0,
+    priv_critic: torch.nn.Module | None = None,
+    priv_opt: torch.optim.Optimizer | None = None,
+    apply_preview_reg: bool = True,
 ) -> dict:
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
-    adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda)
+    use_priv = bool(priv_critic is not None and priv_opt is not None and len(roll.priv_struct) == len(roll))
+    adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda, use_priv=use_priv)
     comps_np, n_np = pad_choices(roll.comps)
     if roll.struct:
         obs_dev: torch.Tensor | StructuredObs = StructuredObs.stack(roll.struct).to(dev)
     else:
         obs_dev = torch.from_numpy(np.stack(roll.obs)).to(dev)
+    priv_obs_dev = StructuredObs.stack(roll.priv_struct).to(dev) if use_priv else None
     comps, n_legal = torch.from_numpy(comps_np).to(dev), torch.from_numpy(n_np).to(dev)
+    is_tp_all = is_preview_mask(comps, n_legal)
     action = torch.tensor(roll.action, device=dev)
     old_logp = torch.tensor(roll.logp, device=dev)
     adv, ret = torch.from_numpy(adv_np).to(dev), torch.from_numpy(ret_np).to(dev)
     targets = roll.targets.to(dev) if roll.targets is not None else None
+    v_mode = str(getattr(agent.config, "value_mode", "scalar"))
+    v_loss_type = str(cfg.value_loss).lower().strip()
+    v_scale = 0.5 if v_loss_type in ("mse", "huber") else 1.0
 
     active_arch_masks: dict[str, torch.Tensor] = {}
     spec_guided_rows = 0
@@ -356,23 +423,34 @@ def ppo_update(
             obs_mb = obs_dev.index(mb) if isinstance(obs_dev, StructuredObs) else obs_dev[mb]
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is None:
-                    logits, value, pair = agent(obs_mb)
+                    logits, value, pair, v_raw = agent(obs_mb, return_v_logits=True)
                 else:
-                    logits, value, pair, aux_out = agent(obs_mb, aux=True)
-            logits, value, pair = logits.float(), value.float(), pair.float()
+                    logits, value, pair, aux_out, v_raw = agent(obs_mb, aux=True, return_v_logits=True)
+            logits, value, pair, v_raw = logits.float(), value.float(), pair.float(), v_raw.float()
             if targets is not None:
                 aux_out = {k: v.float() for k, v in aux_out.items()}
             scores = choice_logits(logits, comps[mb, :width], n_legal[mb], pair, agent.pair_emb)
             logp_all = torch.log_softmax(scores, 1)
             logp = logp_all.gather(1, action[mb].unsqueeze(1)).squeeze(1)
-            entropy = masked_entropy(logp_all).mean()
+            is_tp = is_tp_all[mb]
+            ent_row = masked_entropy(logp_all)
+            entropy = ent_row.mean()
             log_ratio = logp - old_logp[mb]
             ratio = log_ratio.exp()
             a = adv[mb]
             a = (a - a.mean()) / (a.std(correction=0) + 1e-8)  # correction=0: finite for 1 decision
             policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a).mean()
-            value_loss = 0.5 * (value - ret[mb]).pow(2).mean()
-            loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy
+            value_loss = v_scale * compute_value_loss(
+                v_raw, ret[mb],
+                loss_type=v_loss_type, value_mode=v_mode,
+                huber_delta=cfg.huber_delta, sigma_ratio=cfg.hl_gauss_sigma,
+            ).mean()
+            if apply_preview_reg and cfg.preview_ent_coef > 0.0:
+                ent_w = torch.where(is_tp, cfg.preview_ent_coef, cfg.ent_coef)
+                ent_bonus = (ent_w * ent_row).mean()
+            else:
+                ent_bonus = cfg.ent_coef * entropy
+            loss = policy_loss + cfg.vf_coef * value_loss - ent_bonus
             if magnet_agent is not None and magnet_coef > 0.0:
                 with torch.no_grad():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
@@ -384,9 +462,18 @@ def ppo_update(
                 legal_m = torch.isfinite(logp_all)
                 p_cur = torch.where(legal_m, logp_all.exp(), 0.0)
                 kl_diff = torch.where(legal_m, logp_all - m_logp, 0.0)
-                magnet_kl = (p_cur * kl_diff).sum(dim=1).mean()
-                loss = loss + magnet_coef * magnet_kl
+                kl_row = (p_cur * kl_diff).sum(dim=1)
+                magnet_kl = kl_row.mean()
+                if apply_preview_reg and cfg.preview_magnet_mult != 1.0:
+                    kl_w = torch.where(is_tp, cfg.preview_magnet_mult, 1.0)
+                    loss = loss + magnet_coef * (kl_w * kl_row).mean()
+                else:
+                    loss = loss + magnet_coef * magnet_kl
                 stats.setdefault("magnet_kl", []).append(magnet_kl.item())
+                if is_tp.any():
+                    stats.setdefault("preview_magnet_kl", []).append(kl_row[is_tp].mean().item())
+                if (~is_tp).any():
+                    stats.setdefault("battle_magnet_kl", []).append(kl_row[~is_tp].mean().item())
             if active_arch_masks and specialist_teachers is not None:
                 mb_len = max(len(mb), 1)
                 for arch, mask_all in active_arch_masks.items():
@@ -425,11 +512,33 @@ def ppo_update(
             torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.max_grad_norm)
             opt.step()
 
+            if use_priv and priv_critic is not None and priv_opt is not None and priv_obs_dev is not None:
+                priv_mb = priv_obs_dev.index(mb)
+                pv_mode = str(getattr(priv_critic.config, "value_mode", "scalar"))
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    _, _, _, pv_raw = priv_critic(priv_mb, return_v_logits=True)
+                priv_vloss = v_scale * compute_value_loss(
+                    pv_raw.float(), ret[mb],
+                    loss_type=v_loss_type, value_mode=pv_mode,
+                    huber_delta=cfg.huber_delta, sigma_ratio=cfg.hl_gauss_sigma,
+                ).mean()
+                priv_opt.zero_grad(set_to_none=True)
+                priv_vloss.backward()
+                torch.nn.utils.clip_grad_norm_(priv_critic.parameters(), cfg.max_grad_norm)
+                priv_opt.step()
+                stats.setdefault("priv_vloss", []).append(priv_vloss.item())
+
             with torch.no_grad():
-                kl = ((ratio - 1) - log_ratio).mean().item()
+                kl_row_ppo = (ratio - 1) - log_ratio
+                kl = kl_row_ppo.mean().item()
                 kls.append(kl)
                 stats["approx_kl"].append(kl)
                 stats["clip_frac"].append(((ratio - 1).abs() > cfg.clip).float().mean().item())
+                if is_tp.any():
+                    stats.setdefault("preview_entropy", []).append(ent_row[is_tp].mean().item())
+                    stats.setdefault("preview_approx_kl", []).append(kl_row_ppo[is_tp].mean().item())
+                if (~is_tp).any():
+                    stats.setdefault("battle_entropy", []).append(ent_row[~is_tp].mean().item())
             stats["policy_loss"].append(policy_loss.item())
             stats["value_loss"].append(value_loss.item())
             stats["entropy"].append(entropy.item())
@@ -440,6 +549,10 @@ def ppo_update(
         out["spec_frac"] = spec_guided_rows / max(n, 1)
     var = float(np.var(ret_np))
     out["explained_var"] = 1 - float(np.var(ret_np - np.asarray(roll.value))) / var if var > 0 else 0.0
+    out["val_bce"] = compute_static_bce(torch.tensor(roll.value), torch.from_numpy(ret_np))
+    if use_priv:
+        out["priv_evar"] = 1 - float(np.var(ret_np - np.asarray(roll.priv_value))) / var if var > 0 else 0.0
+        out["priv_val_bce"] = compute_static_bce(torch.tensor(roll.priv_value), torch.from_numpy(ret_np))
     out["epochs"] = epochs
     return out
 
@@ -542,6 +655,7 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
         cts=cfg.cts,
         team_slices=team_slices,
         team_archetypes=team_archetypes,
+        capture_omniscient=bool(cfg.omniscient_critic and cfg.arch == "transformer"),
     )
 
 
@@ -610,7 +724,53 @@ def make_exploiter_arena(
     return arena
 
 
-def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optimizer, device: str | torch.device) -> dict:
+def _load_or_warmstart_priv_critic(
+    ckpt: dict,
+    agent: torch.nn.Module,
+    priv_critic: torch.nn.Module,
+    priv_opt: torch.optim.Optimizer | None,
+) -> dict:
+    """Restore a saved privileged critic (and its optimizer) from `ckpt`, or warm-start its
+    shared trunk + value head from `agent` so asymmetric PPO never starts from a random critic."""
+    dst_sd = priv_critic.state_dict()
+    if "priv_critic" in ckpt:
+        remapped_priv, priv_remap = remap_state_dict_vocab(
+            ckpt["priv_critic"], priv_critic, src_vocab=ckpt.get("dex_vocab"),
+        )
+        priv_remapped = bool(priv_remap.get("remapped"))
+        exact = set(remapped_priv.keys()) == set(dst_sd.keys()) and all(
+            remapped_priv[k].shape == dst_sd[k].shape for k in dst_sd
+        )
+        if exact:
+            priv_critic.load_state_dict(remapped_priv)
+            resumed_popt = False
+            if priv_opt is not None and "priv_optimizer" in ckpt and not priv_remapped:
+                priv_opt.load_state_dict(ckpt["priv_optimizer"])
+                resumed_popt = True
+            return {"priv_critic": "resumed", "priv_optimizer": resumed_popt}
+        matched = {k: v for k, v in remapped_priv.items() if k in dst_sd and v.shape == dst_sd[k].shape}
+        priv_critic.load_state_dict(matched, strict=False)
+        return {"priv_critic": f"resumed_partial({len(matched)}/{len(dst_sd)})", "priv_optimizer": False}
+
+    # Checkpoint predates --omniscient-critic (e.g. resuming from 006): copy matching trunk + value
+    # weights from the already-loaded `agent`, leaving zero-init `world_stat_proj.*` intact.
+    src_sd = agent.state_dict()
+    matched = {k: v.detach().clone() for k, v in src_sd.items() if k in dst_sd and v.shape == dst_sd[k].shape}
+    if matched:
+        priv_critic.load_state_dict(matched, strict=False)
+        return {"priv_critic": f"warm_from_agent({len(matched)}/{len(dst_sd)})", "priv_optimizer": False}
+    return {"priv_critic": "fresh", "priv_optimizer": False}
+
+
+def load_resume(
+    path: str | Path,
+    agent: torch.nn.Module,
+    opt: torch.optim.Optimizer,
+    device: str | torch.device,
+    *,
+    priv_critic: torch.nn.Module | None = None,
+    priv_opt: torch.optim.Optimizer | None = None,
+) -> dict:
     """Load model weights (and optimizer state if present) from a checkpoint into `agent` and `opt`.
 
     Allows warm-starting an OTS checkpoint into a CTS model (`cts=True` and/or additional `aux.*`
@@ -630,13 +790,23 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
         ckpt_cfg.setdefault("loop_rank", 0)
         ckpt_cfg.setdefault("world_stats", False)
         ckpt_cfg.setdefault("cts", False)
+        ckpt_cfg.setdefault("species_mode", "legacy")
+        ckpt_cfg.setdefault("hide_species", False)
+        ckpt_cfg.setdefault("species_dropout", 0.0)
+        ckpt_cfg.setdefault("value_mode", "scalar")
+        ckpt_cfg.setdefault("value_bins", 51)
+        ckpt_cfg.setdefault("hl_gauss_sigma", 0.75)
         if "aux" in ckpt_cfg and ckpt_cfg["aux"]:
             ckpt_cfg["aux"] = sync_cts_aux_widths(ckpt_cfg["aux"])
         normalized = dataclasses.asdict(AgentConfig(**ckpt_cfg))
         cur_cfg = dataclasses.asdict(agent.config)
         if normalized != cur_cfg:
-            norm_core = {k: v for k, v in normalized.items() if k not in ("cts", "aux")}
-            cur_core = {k: v for k, v in cur_cfg.items() if k not in ("cts", "aux")}
+            _warm_keys = (
+                "cts", "aux", "species_mode", "hide_species", "species_dropout",
+                "value_mode", "value_bins", "hl_gauss_sigma",
+            )
+            norm_core = {k: v for k, v in normalized.items() if k not in _warm_keys}
+            cur_core = {k: v for k, v in cur_cfg.items() if k not in _warm_keys}
             old_aux = dict(normalized.get("aux") or {})
             new_aux = dict(cur_cfg.get("aux") or {})
             aux_compatible = all(new_aux.get(k) == w for k, w in old_aux.items())
@@ -652,8 +822,23 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
     )
     vocab_remapped = bool(remap_info.get("remapped"))
     if warm_aux_only:
-        incompat = agent.load_state_dict(remapped_model, strict=False)
-        if incompat.unexpected_keys or any(not k.startswith("aux.") for k in incompat.missing_keys):
+        # Drop value output layer if value_mode/value_bins changed shape (e.g., scalar -> hl_gauss)
+        # or movepool modules if switching from movepool -> legacy/none.
+        target_sd = agent.state_dict()
+        filtered = dict(remapped_model)
+        dropped_val: list[str] = []
+        _mp_prefixes = ("movepool_gate.", "ability_gate.", "movepool_proj.")
+        for k in list(filtered.keys()):
+            if k not in target_sd and k.startswith(_mp_prefixes):
+                filtered.pop(k)
+            elif k in target_sd and filtered[k].shape != target_sd[k].shape and (
+                k.startswith("value_head.") or k.startswith("value.")
+            ):
+                filtered.pop(k)
+                dropped_val.append(k)
+        incompat = agent.load_state_dict(filtered, strict=False)
+        allowed_missing = lambda k: k.startswith("aux.") or k.startswith(_mp_prefixes) or k in dropped_val
+        if incompat.unexpected_keys or any(not allowed_missing(k) for k in incompat.missing_keys):
             raise SystemExit(
                 f"--resume warm-start mismatch: missing={incompat.missing_keys}, "
                 f"unexpected={incompat.unexpected_keys}"
@@ -666,6 +851,8 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
         }
         if vocab_remapped:
             out["vocab_remapped"] = remap_info
+        if priv_critic is not None:
+            out |= _load_or_warmstart_priv_critic(ckpt, agent, priv_critic, priv_opt)
         return out
     agent.load_state_dict(remapped_model)
     resumed_opt = False
@@ -675,6 +862,8 @@ def load_resume(path: str | Path, agent: torch.nn.Module, opt: torch.optim.Optim
     out = {"update": ckpt.get("update"), "run": ckpt.get("run"), "optimizer": resumed_opt}
     if vocab_remapped:
         out["vocab_remapped"] = remap_info
+    if priv_critic is not None:
+        out |= _load_or_warmstart_priv_critic(ckpt, agent, priv_critic, priv_opt)
     return out
 
 
@@ -693,6 +882,14 @@ def parse_args() -> Config:
         ap.error(f"--opponent must be one of {', '.join(valid_opps)}")
     if cfg.arch not in ("mlp", "transformer"):
         ap.error("--arch must be 'mlp' or 'transformer'")
+    if cfg.species_mode not in VALID_SPECIES_MODES:
+        ap.error(f"--species-mode must be one of {', '.join(VALID_SPECIES_MODES)}")
+    if cfg.species_mode != "legacy" and cfg.arch != "transformer":
+        ap.error("--species-mode requires --arch transformer")
+    if cfg.value_loss not in VALID_VALUE_LOSSES:
+        ap.error(f"--value-loss must be one of {', '.join(VALID_VALUE_LOSSES)}")
+    if cfg.omniscient_critic and cfg.arch != "transformer":
+        ap.error("--omniscient-critic requires --arch transformer")
     if cfg.cts and cfg.arch != "transformer":
         ap.error("--cts requires --arch transformer")
     if cfg.loops < 1:
@@ -741,6 +938,12 @@ def parse_args() -> Config:
         ap.error("--league-gpu-size must be >= 0")
     if cfg.exploiter_gpu_size < 0:
         ap.error("--exploiter-gpu-size must be >= 0")
+    if cfg.preview_ent_coef < 0.0:
+        ap.error("--preview-ent-coef must be >= 0")
+    if cfg.preview_magnet_mult < 0.0:
+        ap.error("--preview-magnet-mult must be >= 0")
+    if cfg.league_preview_temp <= 0.0:
+        ap.error("--league-preview-temp must be > 0")
     if cfg.seed_league:
         for raw_dir in [s.strip() for s in cfg.seed_league.split(",") if s.strip()]:
             if not Path(raw_dir).is_dir():
@@ -804,9 +1007,47 @@ def main() -> None:
         inj_gate_rank=cfg.inj_gate_rank,
         loop_rank=cfg.loop_rank,
         cts=cfg.cts,
+        species_mode=cfg.species_mode,
+        hide_species=cfg.hide_species,
+        species_dropout=cfg.species_dropout,
+        value_mode=value_mode_for_loss(cfg.value_loss),
+        value_bins=cfg.value_bins,
+        hl_gauss_sigma=cfg.hl_gauss_sigma,
     ))
     agent = agent.to(cfg.device)
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
+
+    priv_critic: torch.nn.Module | None = None
+    priv_opt: torch.optim.Optimizer | None = None
+    if cfg.omniscient_critic and cfg.arch == "transformer":
+        priv_d = cfg.priv_critic_d_model if cfg.priv_critic_d_model > 0 else cfg.d_model
+        priv_heads = cfg.n_heads if priv_d % cfg.n_heads == 0 else max(1, priv_d // 32)
+        priv_critic = make_agent(AgentConfig(
+            emb_dim=cfg.emb_dim,
+            pair_dim=0,
+            aux={},
+            arch="transformer",
+            d_model=priv_d,
+            n_heads=priv_heads,
+            prelude_layers=cfg.prelude_layers,
+            core_layers=cfg.core_layers,
+            postlude_layers=cfg.postlude_layers,
+            loops=cfg.loops,
+            inj_mode=cfg.inj_mode,
+            inj_gate_rank=cfg.inj_gate_rank,
+            loop_rank=cfg.loop_rank,
+            world_stats=True,
+            cts=False,
+            species_mode="none" if cfg.species_mode == "movepool" else cfg.species_mode,
+            hide_species=cfg.hide_species,
+            species_dropout=cfg.species_dropout,
+            value_mode=value_mode_for_loss(cfg.value_loss),
+            value_bins=cfg.value_bins,
+            hl_gauss_sigma=cfg.hl_gauss_sigma,
+        )).to(cfg.device)
+        priv_opt = torch.optim.Adam(priv_critic.parameters(), lr=cfg.lr, eps=1e-5)
+        log(f"Omniscient Critic enabled: {sum(p.numel() for p in priv_critic.parameters()):,} params "
+            f"(d={priv_d}, world_stats=True, value_loss={cfg.value_loss})")
     if cfg.arch == "transformer":
         eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops + cfg.postlude_layers
         extra_bits = []
@@ -825,15 +1066,20 @@ def main() -> None:
         log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (mlp, pair_dim={cfg.pair_dim})")
 
     if cfg.resume:
-        info = load_resume(cfg.resume, agent, opt, cfg.device)
+        info = load_resume(cfg.resume, agent, opt, cfg.device, priv_critic=priv_critic, priv_opt=priv_opt)
         warm_note = f", fresh_aux={len(info['warm_start_missing'])} tensors" if info.get("warm_start_missing") else ""
+        priv_note = (
+            f", priv_critic={info['priv_critic']}"
+            + (" (opt=yes)" if info.get("priv_optimizer") else "")
+            if "priv_critic" in info else ""
+        )
         remap = info.get("vocab_remapped")
         remap_note = (
             f", vocab_remapped(matched={remap['matched']}, added={remap['added']})"
             if remap else ""
         )
         log(f"Resumed from {cfg.resume} (run={info['run']}, update={info['update']}, "
-            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note}{remap_note})")
+            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note}{priv_note}{remap_note})")
 
     anchor_player = None
     anchor_label = None
@@ -864,6 +1110,7 @@ def main() -> None:
             exploiter_size=cfg.exploiter_size,
             gpu_size=cfg.league_gpu_size,
             exploiter_gpu_size=cfg.exploiter_gpu_size,
+            preview_temp=cfg.league_preview_temp,
         )
         if cfg.seed_league:
             n_seed_m = n_seed_e = 0
@@ -949,6 +1196,12 @@ def main() -> None:
         for p in magnet_agent.parameters():
             p.requires_grad_(False)
         log(f"Dynamic damping enabled: magnet_coef={cfg.magnet_coef}->{cfg.magnet_coef_end}, tau={cfg.magnet_tau}")
+    if cfg.preview_ent_coef > 0.0 or cfg.preview_magnet_mult != 1.0 or cfg.league_preview_temp != 1.0:
+        log(
+            f"Team Preview reg: ent_coef={cfg.preview_ent_coef or cfg.ent_coef} "
+            f"(battle={cfg.ent_coef}), magnet_mult={cfg.preview_magnet_mult}x, "
+            f"league_preview_temp={cfg.league_preview_temp}"
+        )
     total_decisions = 0
     t_start = time.perf_counter()
 
@@ -966,14 +1219,18 @@ def main() -> None:
             spec_kl_t = 0.0
         for group in opt.param_groups:
             group["lr"] = lr
+        if priv_opt is not None:
+            for group in priv_opt.param_groups:
+                group["lr"] = lr
         t0 = time.perf_counter()
-        roll, stats = collect(arena, learner, cfg)
+        roll, stats = collect(arena, learner, cfg, priv_critic=priv_critic)
         t1 = time.perf_counter()
         stats |= ppo_update(
             agent, opt, roll, cfg,
             magnet_agent=magnet_agent, magnet_coef=magnet_coef_t,
             specialist_teachers=specialist_teachers if spec_kl_t > 0.0 else None,
             specialist_kl_coef=spec_kl_t,
+            priv_critic=priv_critic, priv_opt=priv_opt,
         )
         if magnet_agent is not None:
             update_ema(magnet_agent, agent, cfg.magnet_tau)
@@ -998,7 +1255,7 @@ def main() -> None:
                     update_league_stats=False,
                     on_finish=lambda other, sc: exploiter.curriculum.record(sc, is_live=(other is learner)),
                 )
-                ppo_update(exploiter.agent, exploiter.opt, exp_roll, cfg)
+                ppo_update(exploiter.agent, exploiter.opt, exp_roll, cfg, apply_preview_reg=False)
                 exploiter.cycle_updates += 1
                 exploiter.total_updates += 1
                 ran_exp += 1
@@ -1075,7 +1332,11 @@ def main() -> None:
             extra = {"update": update, "engine_commit": commit, "run": cfg.run}
             if is_save or is_tourney:
                 save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
-            save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **extra)
+            latest_extra = dict(extra)
+            if priv_critic is not None and priv_opt is not None:
+                latest_extra["priv_critic"] = priv_critic.state_dict()
+                latest_extra["priv_optimizer"] = priv_opt.state_dict()
+            save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **latest_extra)
 
         if is_tourney and tourney_ledger is not None:
             t_tr = time.perf_counter()
@@ -1127,7 +1388,14 @@ def main() -> None:
             f.write(json.dumps(stats) + "\n")
         line = (f"update {update:4d}  {len(roll):6,d} decisions ({len(roll) / (t1 - t0):6,.0f}/s)  "
                 f"battles {stats['battles']:4d}  entropy {stats['entropy']:.2f}  kl {stats['approx_kl']:.4f}  "
-                f"vloss {stats['value_loss']:.3f}  evar {stats['explained_var']:+.2f}")
+                f"vloss {stats['value_loss']:.3f}  evar {stats['explained_var']:+.2f}  bce {stats['val_bce']:.3f}")
+        if "preview_entropy" in stats:
+            tp_parts = [f"ent={stats['preview_entropy']:.2f}"]
+            if "preview_magnet_kl" in stats:
+                tp_parts.append(f"mkl={stats['preview_magnet_kl']:.2f}")
+            line += f"  tp[{' '.join(tp_parts)}]"
+        if "priv_evar" in stats:
+            line += f"  priv[evar={stats['priv_evar']:+.2f} bce={stats['priv_val_bce']:.3f}]"
         if "train_win_rate" in stats:
             line += f"  train {stats['train_win_rate']:.1%}"
         if "aux_opp_acc" in stats:

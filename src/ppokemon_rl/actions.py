@@ -78,6 +78,22 @@ def encode_env_actions(env: ppk_py.Env, side: int, obs: np.ndarray) -> np.ndarra
     return encode_action_rows(rows, int(obs[REQUEST_STATE]) == TEAM_PREVIEW)
 
 
+def is_preview_mask(comps, n_legal):
+    """Boolean mask `[B]` identifying multi-choice Team Preview rows (`comps: [B, K, 4]`, `n_legal: [B]`).
+
+    Works identically on NumPy arrays and PyTorch tensors (preserving device).
+    """
+    if comps.shape[1] == 0:
+        return n_legal < 0
+    return (
+        (n_legal > 1)
+        & (comps[:, 0, 0] >= PREVIEW)
+        & (comps[:, 0, 0] < NULL)
+        & (comps[:, 0, 3] >= PREVIEW)
+        & (comps[:, 0, 3] < NULL)
+    )
+
+
 def slot_action(part: str, moves: list[str]) -> int:
     """One active slot's part of a choice string, e.g. `"move rockslide -1 mega"`; `moves` is
     that slot's request's moves in order."""

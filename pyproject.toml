@@ -25,6 +25,8 @@ ppk-exit = "ppokemon_rl.exit_distill:main"
 ppk-belief = "ppokemon_rl.cts_belief:main"
 ppk-bring = "ppokemon_rl.bring_value:main"
 ppk-dash = "ppokemon_rl.dashboard:main"
+ppk-lying-test = "ppokemon_rl.lying_test:main"
+ppk-species = "ppokemon_rl.species_eval:main"
 ppk-showdown = "ppokemon_rl.showdown_bench:main"  # needs `uv run --group showdown`
 
 [tool.uv.sources]
