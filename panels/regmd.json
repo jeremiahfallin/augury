@@ -1,0 +1,87 @@
+{
+  "name": "regmd",
+  "battles": 2000,
+  "seed": 20261223,
+  "greedy": true,
+  "cts": true,
+  "pool_size": 4096,
+  "compare_to": [
+    "004",
+    "008-r2"
+  ],
+  "members": [
+    {
+      "name": "003",
+      "path": "runs/xformer-md-cts-003/latest.pt",
+      "sha256": "52cec26bdb20bb5cec3d814f7d78381635e81858c04c3f3b735db60350b33a99"
+    },
+    {
+      "name": "004",
+      "path": "runs/xformer-md-cts-004/latest.pt",
+      "sha256": "75a34ad3315ae08652f69bc4a90dad97a950f620a7a36cc6b33e67abacc359ff"
+    },
+    {
+      "name": "005-b",
+      "path": "runs/xformer-md-cts-005-b/latest.pt",
+      "sha256": "c1bcba051f2e732acf5817ca833c0130deea570f7ab7d65c55a6f50b21659e3a"
+    },
+    {
+      "name": "006",
+      "path": "runs/xformer-md-cts-006/latest.pt",
+      "sha256": "5df521d816262e0a4b584f836cbc6759fa1384435bb7a04e51234e3b2bf56d1b"
+    },
+    {
+      "name": "007",
+      "path": "runs/xformer-md-cts-007/latest.pt",
+      "sha256": "295bf3e8b23e7d08874509ed54e68659737b88f5bff29bb8eef1c6a2b7877939"
+    },
+    {
+      "name": "008-r2",
+      "path": "runs/xformer-md-cts-008-r2/latest.pt",
+      "sha256": "a1bc508865328a7691b76f981ee2e6aeee15068e8187d36226fa7b5d8098eafc"
+    }
+  ],
+  "baselines": [
+    "simple_heuristics"
+  ],
+  "pools": [
+    {
+      "name": "random",
+      "teams": "random",
+      "in_training": false,
+      "note": "The engine's random legal teams. No generation since 003 trains on them."
+    },
+    {
+      "name": "vgc",
+      "teams": "vgc",
+      "in_training": true,
+      "note": "Synthetic VGC teams: freshly drawn, but from the generator that training uses."
+    },
+    {
+      "name": "meta_mc",
+      "teams": "meta_mc",
+      "in_training": true,
+      "note": "Reg M-C regional teams from the engine."
+    },
+    {
+      "name": "hibiki20",
+      "teams": "pools/teams_regmd.json",
+      "rows": [
+        0,
+        20
+      ],
+      "in_training": true,
+      "note": "The 20 teams of the Hibiki benchmark, by ladder weight."
+    },
+    {
+      "name": "regmd_new",
+      "teams": "pools/teams_regmd.json",
+      "rows": [
+        20,
+        520
+      ],
+      "in_training": true,
+      "note": "The 500 Reg M-D teams added on 2026-12-19: in training from 008 on, new to 003-007."
+    }
+  ]
+}

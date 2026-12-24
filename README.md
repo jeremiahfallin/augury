@@ -24,6 +24,7 @@ uv run ppk-train                            # train the PPO agent by self-play o
 uv run ppk-train --teams meta --mutate-frac 0.5   # Reg M-C tournament pool + Nessie mutations
 uv run ppk-eval runs/<run>/latest.pt        # evaluate against Rust random, maxbp and heuristic bots
 uv run ppk-tourney --run-dir runs/<run>     # round-robin Bradley-Terry Elo tournament + heatmap
+uv run ppk-panel runs/<run>/latest.pt       # rate a generation against the fixed panel (see below)
 uv run ppk-dash                             # live read-only training dashboard (http://127.0.0.1:8019)
 uv run pytest                               # tests, including the observation v2 & action parity checks
 uv run --no-project upgrade_engine.py       # move to the newest stable engine and rebuild
@@ -92,6 +93,8 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
   mirrored round-robin across milestones, archived exploiters, fixed anchors, and built-in Rust
   baselines, solving Bradley-Terry Elo ratings (±95% CIs) and writing `tournament.json` for the
   dashboard's **Tournament & Elo** tab.
+- `panel.py`: `ppk-panel`, rates a checkpoint against the pinned panel in `panels/regmd.json`
+  (see "Rating a generation").
 - `auxiliary.py`: six trunk heads predict the opponent's choice in the same round, each visible
   Pokémon's HP change and faint by the next decision (masking unseen R07 foes and Illusion
   ambiguities), turns left, and next weather and terrain (`--aux all` by default, `--aux-coef 0.1`).
@@ -123,6 +126,29 @@ A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `
 checkpoints (`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if any `VecEnv` slot panicked.
 See `docs/DIRECTIONS.md` for how this design compares with top Reg M-C ladder bots
 (mikumiku37 and Nessie123) and remaining directions (search, transformer/structured obs).
+
+## Rating a generation
+
+Generations beat each other in circles, so a win over the last one doesn't show progress.
+`ppk-panel` plays a checkpoint against the same opponents every time: generations 003 to 008-r2 and
+the heuristic bot, 2,000 paired battles each, without search, on five team pools. `random` is the
+only pool that isn't in training; `hibiki20` is the Hibiki benchmark's 20 teams.
+
+```
+uv run ppk-panel runs/<run>/latest.pt                       # all pools, compared with 004 and 008-r2
+uv run ppk-panel runs/<run>/latest.pt --pools random        # random teams only
+uv run ppk-panel runs/<distill>/best.pt --pools random --compare-to 004 --max-drop 5
+```
+
+- Read the panel average (the mean win rate over the panel's checkpoints) and its change from a
+  reference, which counts only opponents both have played.
+- `--max-drop N` exits 1 if the panel average or the win rate against the bot is more than N points
+  below a reference's, so a script with `set -e` stops there. Use it on random teams between
+  distilling and PPO, and compare with 004: the later generations already lost that strength.
+- The panel file pins its members by SHA-256, and a missing or changed file is an error. Copy them
+  from the server to the same paths under `runs/`. Add a generation as a new member; don't replace one.
+- Matches are saved in `runs/panel-regmd/` and reused until a checkpoint, the teams, a setting or
+  the engine changes. Reports go there too, as JSON.
 
 ## Benchmarks against Showdown bots
 
