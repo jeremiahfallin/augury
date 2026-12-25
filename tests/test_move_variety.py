@@ -51,10 +51,13 @@ def _logp(agent, roll) -> torch.Tensor:
 
 def test_uniform_kl_by_hand():
     inf = float("inf")
-    logp = torch.tensor([[0.25, 0.25, 0.25, 0.25], [0.7, 0.2, 0.1, 0.0], [1.0, 0.0, 0.0, 0.0]]).log()
-    assert (logp[1:] == -inf).sum() == 4  # illegal choices
+    logp = torch.tensor([[0.25, 0.25, 0.25, 0.25], [0.7, 0.2, 0.1, 0.0], [1.0, 0.0, 0.0, 0.0],
+                         [0.0, 0.0, 0.0, 0.0]]).log()
+    assert (logp[1:] == -inf).sum() == 8  # illegal choices (including an empty all-illegal row)
     want = -(math.log(0.7) + math.log(0.2) + math.log(0.1)) / 3 - math.log(3)
-    torch.testing.assert_close(uniform_kl(logp), torch.tensor([0.0, want, 0.0]))
+    torch.testing.assert_close(uniform_kl(logp), torch.tensor([0.0, want, 0.0, 0.0]))
+    logp64 = torch.tensor([[0.7, 0.2, 0.1, 0.0]], dtype=torch.float64).log()
+    torch.testing.assert_close(uniform_kl(logp64), torch.tensor([want], dtype=torch.float64), atol=1e-12, rtol=1e-12)
 
 
 def test_floor_pulls_on_a_choice_the_entropy_bonus_has_given_up_on():

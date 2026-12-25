@@ -1408,6 +1408,8 @@ def main() -> None:
             if "preview_magnet_kl" in stats:
                 tp_parts.append(f"mkl={stats['preview_magnet_kl']:.2f}")
             line += f"  tp[{' '.join(tp_parts)}]"
+        if "floor_kl" in stats:
+            line += f"  fkl {stats['floor_kl']:.2f}"
         if "priv_evar" in stats:
             line += f"  priv[evar={stats['priv_evar']:+.2f} bce={stats['priv_val_bce']:.3f}]"
         if "train_win_rate" in stats:

@@ -203,7 +203,7 @@ def uniform_kl(logp: torch.Tensor) -> torch.Tensor:
     bonus's it doesn't fade as the choice's probability nears 0.
     """
     legal = torch.isfinite(logp)
-    n = legal.sum(-1)
+    n = legal.sum(-1).clamp(min=1).to(logp.dtype)
     return -torch.where(legal, logp, 0.0).sum(-1) / n - n.log()
 
 
