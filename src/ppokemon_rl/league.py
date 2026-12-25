@@ -23,8 +23,10 @@ from torch.func import functional_call, stack_module_state
 
 from .actions import is_preview_mask
 from .agent import Agent, choice_logits, pad_flat_choices
+from .batched_transformer import BatchedTransformerRunner, bucket_k
 from .features import OBS_LEN
 from .structured import StructuredObs
+from .transformer import LoopedEntityTransformer
 
 DECAY = 0.98  # per later result, so a win rate reflects about the last 50 battles against that snapshot
 
@@ -51,6 +53,8 @@ class _VmapGroup:
     vmap_struct: object = None
     vmap_flat: object = None
     tables: tuple[torch.Tensor, ...] | None = None
+    runner: BatchedTransformerRunner | None = None
+    runner_params: tuple[torch.Tensor, ...] | None = None
 
 
 class Snapshot:
@@ -108,6 +112,7 @@ class League:
         gpu_size: int = 0,
         exploiter_gpu_size: int = 0,
         preview_temp: float = 1.0,
+        compile: bool = True,
     ):
         if preview_temp <= 0.0:
             raise ValueError(f"preview_temp must be > 0, got {preview_temp}")
@@ -117,10 +122,12 @@ class League:
         self.gpu_size = max(0, int(gpu_size))
         self.exploiter_gpu_size = max(0, int(exploiter_gpu_size))
         self.preview_temp = float(preview_temp)
+        self.compile = bool(compile)
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.needs_structured = False
         self.members: list[Snapshot] = []
         self._groups: dict[tuple, _VmapGroup] = {}
+        self._runners: dict[tuple, BatchedTransformerRunner] = {}
         self._default_group: tuple | None = None
         self._params = None
         self._buffers = None
@@ -269,6 +276,27 @@ class League:
 
                     g_tables = torch.vmap(_one_tables)(g_params)
 
+            g_runner: BatchedTransformerRunner | None = None
+            g_runner_params: tuple[torch.Tensor, ...] | None = None
+            if isinstance(models[0], LoopedEntityTransformer) and g_tables is not None:
+                g_runner = self._runners.get(key)
+                if g_runner is None:
+                    g_runner = BatchedTransformerRunner(
+                        models[0],
+                        g_buffers,
+                        has_movepool_tables=(len(g_tables) == 4),
+                        device=self.device,
+                        amp=self.amp,
+                        compile_enabled=self.compile,
+                    )
+                    self._runners[key] = g_runner
+                # Keep only inference-active weights + pair_emb on GPU (drops aux.* & precomputed table weights).
+                keep_keys = set(g_runner.param_keys)
+                if "pair_emb.weight" in g_params:
+                    keep_keys.add("pair_emb.weight")
+                g_params = {k: v for k, v in g_params.items() if k in keep_keys}
+                g_runner_params = tuple(g_params[k] for k in g_runner.param_keys)
+
             def _make_vmap_struct(base=g_base, bufs=g_buffers, has_mp=(g_tables is not None and len(g_tables) == 4),
                                   has_tbl=(g_tables is not None)):
                 if has_tbl and has_mp:
@@ -298,9 +326,11 @@ class League:
             self._groups[key] = _VmapGroup(
                 g_params, g_buffers, g_base,
                 size=len(snaps),
-                vmap_struct=_make_vmap_struct(),
+                vmap_struct=None if g_runner is not None else _make_vmap_struct(),
                 vmap_flat=_make_vmap_flat(),
                 tables=g_tables,
+                runner=g_runner,
+                runner_params=g_runner_params,
             )
             for row, m in enumerate(snaps):
                 m.row = row
@@ -364,6 +394,33 @@ class League:
         gkey = self._default_group if group is None else group
         assert gkey is not None and gkey in self._groups, "League has no stacked snapshots for group"
         grp = self._groups[gkey]
+        if isinstance(obs, StructuredObs) and grp.runner is not None and grp.runner_params is not None and grp.tables is not None:
+            k = len(rows)
+            b = int(obs.field.shape[1])
+            k_target = bucket_k(k) if (grp.runner.is_compiled and k >= 2 and b >= 2) else k
+            full_order = k == grp.size and k_target == k and all(r == i for i, r in enumerate(rows))
+            if full_order:
+                p_t = grp.runner_params
+                tbl_t = grp.tables
+                obs_t = obs.as_tuple()
+            else:
+                rows_pad = rows if k_target == k else (rows + [rows[0]] * (k_target - k))
+                index = torch.tensor(rows_pad, device=self.device)
+                p_t = tuple(v.index_select(0, index) for v in grp.runner_params)
+                tbl_t = tuple(t.index_select(0, index) for t in grp.tables)
+                if k_target == k:
+                    obs_t = obs.as_tuple()
+                else:
+                    pad_n = k_target - k
+                    obs_t = tuple(
+                        torch.cat([x, x[:1].expand((pad_n,) + x.shape[1:])], dim=0)
+                        for x in obs.as_tuple()
+                    )
+            logits, value, pair = grp.runner(obs_t, tbl_t, p_t)
+            if k_target > k:
+                logits, value, pair = logits[:k], value[:k], pair[:k]
+            return logits.float(), value.float(), pair.float()
+
         full_order = len(rows) == grp.size and all(r == i for i, r in enumerate(rows))
         if full_order:
             params = grp.params

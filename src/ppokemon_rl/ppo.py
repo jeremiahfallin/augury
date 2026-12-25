@@ -1699,6 +1699,7 @@ def main() -> None:
             gpu_size=cfg.league_gpu_size,
             exploiter_gpu_size=cfg.exploiter_gpu_size,
             preview_temp=cfg.league_preview_temp,
+            compile=cfg.compile,
         )
         if cfg.seed_league:
             n_seed_m = n_seed_e = 0

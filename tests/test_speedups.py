@@ -510,3 +510,83 @@ def test_frozen_static_tables_and_league_precomputed_tables_parity(species_mode:
     torch.testing.assert_close(lg_rev[0], ref_b[0], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(v_rev[0], ref_b[1], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(p_rev[0], ref_b[2], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "cfg_kw",
+    [
+        dict(species_mode="legacy", inj_mode="legacy", postlude_layers=0, loop_rank=0, pair_dim=0, value_mode="scalar"),
+        dict(species_mode="none", inj_mode="norm_gate", postlude_layers=1, loop_rank=4, pair_dim=8, value_mode="bce"),
+        dict(species_mode="movepool", inj_mode="norm_gate", postlude_layers=1, loop_rank=0, pair_dim=8, value_mode="hl_gauss", world_stats=True),
+        dict(species_mode="legacy", hide_species=True, inj_mode="norm_gate", postlude_layers=0, loop_rank=0, pair_dim=8, value_mode="scalar"),
+    ],
+)
+def test_batched_transformer_league_runner_parity_all_variants(cfg_kw: dict):
+    """Explicit `(K, B)` `BatchedTransformerRunner` in `League` must match eager single-model
+    forwards across all architectural flags, reuse compiled runner across restacks, and drop `aux.*`."""
+    from ppokemon_rl.batched_transformer import bucket_k
+
+    assert [bucket_k(k) for k in (1, 2, 3, 5, 9, 13, 17, 25, 49, 65)] == [1, 2, 4, 8, 12, 16, 20, 32, 64, 72]
+
+    torch.manual_seed(53)
+    acfg = AgentConfig(
+        arch="transformer", d_model=48, n_heads=4, prelude_layers=1, core_layers=1, loops=2,
+        cts=True, aux=auxiliary.parse_heads("all,cts"), **cfg_kw,
+    )
+    m0 = LoopedEntityTransformer(acfg).eval()
+    m1 = copy.deepcopy(m0)
+    m2 = copy.deepcopy(m0)
+    with torch.no_grad():
+        for m, scale in ((m1, 0.04), (m2, 0.08)):
+            for p in m.parameters():
+                p.add_(scale * torch.randn_like(p))
+
+    obs = StructuredObs.zeros((3, 4))
+    obs.field[:, :, 1] = 2.0
+    obs.mon_ids[:, :, 0:6, 0] = np.arange(1, 7)
+    obs.mon_ids[:, :, 6:12, 0] = np.arange(10, 16)
+    obs.mon_ids[:, :, 0:6, 3:7] = np.arange(1, 25).reshape(6, 4)
+    obs.mon_feats[:, :, :, 1] = 1.0
+    obs.mon_feats[:, :, 0:6, 0] = 1.0
+    obs.mon_feats[:, :, 0, 2] = 1.0
+    obs.mon_feats[:, :, 1, 3] = 1.0
+    obs.mon_feats[:, :, 6, 2] = 1.0
+    obs.mon_feats[:, :, 7, 3] = 1.0
+    obs.history[:, :, 0, :] = np.array([1, 1, 0, 6, 5])
+    obs.history[:, :, 1, :] = np.array([10, 2, 6, -1, 3])
+    obs.extra[:, :, 0:6] = np.arange(6, dtype=np.float32)
+    obs.extra[:, :, 6:14] = np.arange(1, 9, dtype=np.float32)
+
+    league = League("cpu", size=4, amp=False, compile=False)
+    league.add(m0, "s0")
+    league.add(m1, "s1")
+    runner_before = league._groups[league._default_group].runner
+    assert runner_before is not None
+    league.add(m2, "s2")
+    grp = league._groups[league._default_group]
+    # Runner must persist across _restack() (prevents Inductor recompiles on league.add)
+    assert grp.runner is runner_before
+    # aux.* weights must be pruned from GPU League params
+    assert not any(k.startswith("aux.") for k in grp.params)
+
+    obs_t = obs.to("cpu")
+    got_lg, got_v, got_p = league.forward([0, 1, 2], obs_t)
+    with torch.no_grad():
+        for i, m in enumerate((m0, m1, m2)):
+            obs_i = StructuredObs(
+                obs.field[i], obs.mon_ids[i], obs.mon_feats[i], obs.history[i], obs.extra[i]
+            ).to("cpu")
+            ref_lg, ref_v, ref_p = m(obs_i)
+            torch.testing.assert_close(got_lg[i], ref_lg, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(got_v[i], ref_v, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(got_p[i], ref_p, atol=1e-4, rtol=1e-4)
+
+    # Subset + non-monotonic order + single-row K=1 must also match
+    obs_sub = StructuredObs(
+        obs.field[[2, 0]], obs.mon_ids[[2, 0]], obs.mon_feats[[2, 0]], obs.history[[2, 0]], obs.extra[[2, 0]]
+    ).to("cpu")
+    sub_lg, sub_v, sub_p = league.forward([2, 0], obs_sub)
+    torch.testing.assert_close(sub_lg[0], got_lg[2], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(sub_lg[1], got_lg[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(sub_v[0], got_v[2], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(sub_p[1], got_p[0], atol=1e-4, rtol=1e-4)

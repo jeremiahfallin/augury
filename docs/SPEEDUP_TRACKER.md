@@ -14,10 +14,11 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 |---|---|---:|---:|---:|---:|---:|---|
 | Baseline (`ht-ab-full-200`, `256×64`, full PPO) | pre-`5b61d9c` | `6.18 s` | `11.07 s` | `17.25 s` | `1,321 dec/s` | `1.00×` | Reference |
 | + Exact Pack v1 + `--ht-subsample` (`256×64`) | `5b61d9c` | `5.89 s` | `5.80 s` | `11.69 s` | `1,943 dec/s` | **`1.47×`** | Tier-3 A/B + `ppk-panel` **PASS** (5/5 pools) |
-| + Frozen static tables + chunked Rollout + `512×32` + 14-snap League | `444d88e` | `3.93 s` | `5.80 s` | `9.74 s` | **`2,421 dec/s`** | **`1.83×`** | Exact (93/93 tests) |
-| *Production `ep=3, mb=1536, lr=3e-5` steady state (`u=5..9`, 14-snap League)* | `444d88e` | `4.01 s` | `5.24 s` | `9.26 s` | `~2,360 dec/s` | — | Peak VRAM `9.37 / 10.49 GiB` |
+| + Frozen static tables + chunked Rollout + `512×32` + 14-snap League | `444d88e` | `3.93 s` | `5.80 s` | `9.74 s` | `2,421 dec/s` | **`1.83×`** | Exact (93/93 tests) |
+| *Production `ep=3, mb=1536, lr=3e-5` steady state (`u=5..9`, 14-snap League)* | `444d88e` | `4.01 s` | `5.24 s` | `9.26 s` | `2,360 dec/s` | — | Peak VRAM `9.37 / 10.49 GiB` |
+| + **Explicit `(K, B)` `bmm` stacked `League` tail + static `K`-buckets** (`u=5..9`, `ep=3`) | `HEAD` | **`3.52 s`** | `5.44 s` | **`8.95 s`** | **`2,444 dec/s`** | **`1.93×`** *(vs `17.25 s`)* | Exact (`97/97` tests; `wf_league_s 1.61 → 1.13 s`) |
 
-*Current steady-state waterfall (`9.26 s/u`): `wf_grad_s 4.63 s` (50%) · `wf_league_s 1.61 s` (17%) · `wf_learner_s 1.21 s` (13%) · `wf_rollout_s 0.63 s` (7%) · `wf_prep_s 0.61 s` (7%) · `wf_encode_s 0.35 s` (4%) · `wf_sim_s 0.08 s` (1%). ~85% of wall time is now GPU Transformer compute.*
+*Current steady-state waterfall (`8.95 s/u`): `wf_grad_s 4.82 s` (54%) · `wf_learner_s 1.27 s` (14%) · `wf_league_s 1.13 s` (13%) · `wf_rollout_s 0.64 s` (7%) · `wf_prep_s 0.59 s` (7%) · `wf_encode_s 0.37 s` (4%) · `wf_sim_s 0.08 s` (1%). ~85% of wall time is GPU Transformer compute.*
 
 ---
 
@@ -39,6 +40,7 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 | 12 | **Unbiased `1/p` Horvitz-Thompson advantage subsampling** (`--ht-subsample`, `35%` top + `25%` low → `~51.25%` rows) | **Shipped** (`5b61d9c`, opt-in) | Non-exact (**Tier-3 PASS**) | `train_s` `11.07 → 5.80 s` (`-47.6%`), total **`1.47×`**; 200u A/B H2H `50.3% ± 1.4%` (`meta`, 4,000g), `ppk-panel` beat/tied Full on **5/5 pools** | `ppo.py`, `auxiliary.py` |
 | 13 | **Frozen static `MoveEncoder`/`movepool` table caching** (`frozen_inference_tables()` + precomputed stacked tables in `League._restack()`) | **Shipped** (`444d88e`) | Exact | `-8.4%` League `vmap` fwd + faster learner & eval inference; auto-disabled under grad | `transformer.py`, `league.py`, `ppo.py`, `evaluate.py` |
 | 14 | **Chunked `Rollout` obs/struct/CTS (`Rollout.add_round`) + direct `opp_comps` packing in `auxiliary.targets`** | **Shipped** (`444d88e`) | Exact | Eliminates per-decision Python boxing in `collect()`; `-23%` aux target prep | `ppo.py`, `cts.py`, `auxiliary.py` |
+| 15 | **Explicit `(K, B)` `bmm` stacked `League` tail + static `K`-buckets + `aux.*` weight pruning** (`BatchedTransformerRunner`, `dynamic=None` + `mark_static(K)` + `mark_dynamic(B)` on Linux CUDA, persistent across `_restack()`) | **Shipped** | Exact | `1.43×–1.49×` faster League fwd (`wf_league_s 1.61 → 1.13 s`, `-30%`, `collect_s 4.01 → 3.52 s`) even eager on Windows; compiles cleanly on Linux; drops `aux.*`/table weights from League GPU VRAM | `batched_transformer.py`, `league.py`, `ppo.py` |
 
 ---
 
@@ -61,10 +63,8 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 
 | Priority | Idea | Expected Impact | Effort | Target Bottleneck / Notes |
 |---|---|---|---|---|
-| **P0** | **Measure `--compile` (`torch.compile`) + `--ht-subsample` + `512×32` on `tower` (Linux)** | High (`~1.2–1.5×` extra on top of `1.83×`) | Trivial (already implemented) | Windows lacked Triton so `--compile` auto-skipped locally. On `tower` Linux, ~85% of our `9.26 s/u` is GPU Transformer compute (`wf_grad 4.63 s` + `wf_learner 1.21 s`), which Inductor attacks directly with zero lag and minimal VRAM. |
-| **P1** | **Compact integer / lazy-unpacked GPU auxiliary targets (`auxiliary.Targets`)** | Medium–High VRAM (`-2–4 GiB` peak) + minor speed | Low–Medium | Currently full kept-rollout aux targets (including `foe_moves` / `opp` / `hp` / `faint`) move to GPU upfront. Storing compact `int16`/`uint8` indices and unpacking only the active minibatch frees VRAM headroom on `tower`'s 16 GB RTX 4060 Ti (allowing larger `league_gpu_size` or `minibatch`). |
-| **P1** | **Compiled stacked `League` tail (`bmm`/`baddbmm` + static `K`-buckets `{2,4,8,12,16,20}` + `dynamic=None`)** | Medium (`wf_league_s` is `1.61 s`, 17% of wall) | Medium–High | Replace eager `torch.func.vmap` over `League` snapshots with an explicit batched `(K, B, d)` compiled path using `mark_static(K)` + `mark_dynamic(B)` (avoiding the PyTorch `dynamic=True` SymInt/SDPA crash). Worth profiling on `tower` after P0 to see how big `wf_league_s` is relative to compiled `wf_grad_s`. |
-| **P2** | **2-D `envs × rounds × minibatch` sweep on `tower` (16 GB 4060 Ti) & local (24 GB 3090)** | Low–Medium (`~5–15%`) | Low | Once P0 (`--compile` + HT) is measured on `tower`, sweep `(envs, rounds, minibatch)` jointly (`512×32` vs `384×42` vs `256×64`, `mb=1536/2048/3072`) to hit the exact L2/VRAM sweet spot per GPU. |
+| **P0** | **Measure `--compile` (`torch.compile`) + `--ht-subsample` + `512×32` on `tower` (Linux)** | High (`~1.2–1.5×` extra on top of `1.93×`) | Trivial (already implemented) | Windows lacked Triton so `--compile` auto-skipped locally. `xformer-md-cts-009` baseline on `tower` RTX 4060 Ti was **`~38.0 s/u`** (`collect 12.6 s` + `train 25.6 s`, `~630 dec/s`). Waiting for Stage 3c Hibiki evals to finish before pulling & benchmarking. |
+| **P1** | **2-D `envs × rounds × minibatch` sweep on `tower` (16 GB 4060 Ti) & local (24 GB 3090)** | Low–Medium (`~5–15%` speed, up to `-3.8 GiB` VRAM via smaller `mb`) | Low | VRAM profiling showed `7.65 GiB` of peak `9.26 GiB` is `TransformerBlock` activations (`0.86 GiB/block × 8` at `mb=1536`). Once P0 (`--compile` + HT) is measured on `tower`, sweep `(envs, rounds, minibatch)` jointly (`mb=1024/1536/2048`). |
 | **P2** | **Promote `--ht-subsample` to default ON (or standard preset in run scripts)** | Ergonomic / Ops | Trivial | Already passed 200-update Tier-3 A/B + 4,000g H2H + 5/5 `ppk-panel` pools (`-47.6%` `train_s`). Keep flag toggleable via `--no-ht-subsample`. |
 | **P3** | **Sync-free GPU-side `optimizer.found_inf` NaN guard** | Low (safety + tiny sync savings) | Low | Only needed if we add per-minibatch NaN-skipping or static CUDA graphs; our current once-per-save `assert_model_finite()` already avoids per-step syncs. |
 | **P3** | **2-GPU actor/learner overlap** (`collect` on GPU 1, `ppo_update` on GPU 0 + fresh BF16 critic pass) | High (`~1.35–1.5×`) **only on 2+ GPUs** | Medium | Single-GPU overlap stalled at `1.09×` due to SM contention; on dedicated 2-GPU hardware there is zero SM contention and `collect_s` hides completely behind `train_s`. |
@@ -78,3 +78,4 @@ For completeness, major items from the reference gist that `ppokemon-rl` already
 - **Native Rust structured observation encoding (`observe_structured_into`)** (`wf_encode_s = 0.35 s` / 4% of wall).
 - **Pure BF16 mixed-precision inference & training** (`torch.amp.autocast("cuda", dtype=torch.bfloat16)`) with FP32 master weights, FP32 GAE, and FP32 losses.
 - **RAM-backed GPU working-set League** (`--league-gpu-size`, `--exploiter-gpu-size`) rotating snapshots onto GPU in BF16.
+- **Compact integer / lazy-unpacked CTS auxiliary targets (`auxiliary.py`)**: profiling confirmed `foe_moves` is already stored as `[N, 6, 4]` integer IDs and unpacked to dense `multi_hot` lazily per minibatch (entire `targets` dict is only `~41–80 MB` on GPU; peak VRAM is `TransformerBlock` activations at `7.65 GiB` for `mb=1536`).
