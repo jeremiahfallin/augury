@@ -29,9 +29,22 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 | Pre-speedup `xformer-md-cts-009` baseline (`256×64`, full PPO) | `12.60 s` | `25.60 s` | `38.20 s` | `~630 dec/s` | `1.00×` | `~13.2 GiB` |
 | **Arm A:** Exact packs v1+v2+P1b (`--no-compile`, full PPO, `256×64`) | `9.39 s` | `20.60 s` | `29.99 s` | `796 dec/s` | **`1.27×`** | `10.47 / 10.79 GiB` |
 | **Arm B:** + `--ht-subsample` + `512×32` (`--no-compile`) | `6.76 s` | `10.82 s` | `17.57 s` | `1,343 dec/s` | **`2.17×`** | `10.12 / 10.44 GiB` |
-| **Arm C:** + Linux `--compile` (`agent` + `magnet` + static `K`-bucket `BatchedTransformerRunner`, warm `u=7..9`) | **`4.77 s`** | **`6.66 s`** | **`11.43 s`** | **`~2,070 dec/s`** | **`3.34×`** | **`8.03 / 8.35 GiB`** (`-4.9 GiB`!) |
+| **Arm C:** + Linux `--compile` (`agent` + `magnet` + static `K`-bucket `BatchedTransformerRunner`, warm `u=7..9`) | `4.77 s` | `6.66 s` | `11.43 s` | `~2,070 dec/s` | `3.34×` | `8.03 / 8.35 GiB` |
+| **Arm D (Winner):** + 52-col `auxiliary.targets` (`a087e71`) + **`1024×16, mb=2048`** | **`3.73 s`** | `7.27 s` *(grad `5.98 s`)* | **`10.99 s`** | **`2,172 dec/s`** | **`3.48×`** | **`10.01 / 10.44 GiB`** |
 
-*`tower` warm Arm C waterfall (`11.43 s/u`): `wf_grad_s 5.94 s` (52%) · `wf_league_s 1.96 s` (17%) · `wf_learner_s 1.47 s` (13%) · `wf_rollout_s 0.97 s` (8%) · `wf_prep_s 0.72 s` (6%) · `wf_encode_s 0.36 s` (3%) · `wf_sim_s 0.13 s` (1%). A 3,000-update Gen-9 run drops from **`38.6 h` → `~11.5 h`** with **`~8 GiB` free VRAM headroom** on the 16 GB 4060 Ti. One-time cold Triton compile across `u=1..6` took `~6 min` (zero recompiles from `u=7` onward).*
+*`tower` winning `1024×16, mb=2048` waterfall (`10.99 s/u`): `wf_grad_s 5.98 s` (54%) · `wf_learner_s 1.37 s` (12%) · `wf_prep_s 1.26 s` (11%) · `wf_league_s 1.21 s` (11%) · `wf_rollout_s 0.65 s` (6%) · `wf_encode_s 0.35 s` (3%) · `wf_sim_s 0.14 s` (1%). A 3,000-update Gen-9 run drops from **`38.6 h` → `~10.5–11 h`** (plus compiled exploiters cutting `exploiter_s` `12.00 → 9.60 s/exp_u`, `-2.09 GiB` VRAM). Persistent NVMe Inductor/Triton cache cut cold `u=1` startup **`397.0 s → 83–95 s`** (`4.5×`).*
+
+### `tower` 2-D `(envs, rounds, minibatch)` Sweep (`a087e71`, `--compile --ht-subsample`, 72-snap GPU League, RTX 4060 Ti 16 GB)
+
+| Grid Point | `dec/u` | `collect_s` (`lrn` / `lg` / `roll`) | `train_s` (`prep` / `grad`) | Wall / u | Throughput | Cold `u=1` | Peak VRAM (alloc / res) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `512×32, mb=1536` | `23,809` | `4.83 s` (`1.55 / 2.08 / 0.66`) | `7.21 s` (`1.18 / 6.01`) | `12.04 s` | `1,977 dec/s` | `397.0 s` *(cache miss)* | `8.03 / 8.31 GiB` |
+| `512×32, mb=2048` | `23,735` | `4.90 s` (`1.54 / 2.15 / 0.65`) | `6.51 s` (`0.52 / 5.97`) | `11.41 s` | `2,080 dec/s` | `95.7 s` | `10.07 / 10.48 GiB` |
+| `512×32, mb=3072` | `23,743` | `4.70 s` (`1.49 / 2.06 / 0.62`) | `6.55 s` (`0.51 / 6.02`) | `11.25 s` | `2,111 dec/s` | `177.1 s` | `14.19 / 14.95 GiB` *(tight)* |
+| `768×21, mb=2048` | `23,365` | `5.23 s` (`1.40 / 2.70 / 0.64`) | `7.13 s` (`1.24 / 5.87`) | `12.37 s` | `1,889 dec/s` | `83.2 s` | `9.92 / 10.29 GiB` |
+| **`1024×16, mb=2048`** | **`23,875`** | **`3.73 s` (`1.37 / 1.21 / 0.65`)** | `7.27 s` (`1.26 / 5.98`) | **`10.99 s`** | **`2,172 dec/s`** | **`85.0 s`** | **`10.01 / 10.44 GiB`** |
+
+*Recommended production preset for `tower` (16 GB RTX 4060 Ti): `--compile --ht-subsample --envs 1024 --rounds 16 --minibatch 2048` (`~6 GiB` free VRAM headroom; `mb=3072` gives zero `grad` gain while crowding 16 GB at `14.95 GiB`).*
 
 ---
 
@@ -54,7 +67,10 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 | 13 | **Frozen static `MoveEncoder`/`movepool` table caching** (`frozen_inference_tables()` + precomputed stacked tables in `League._restack()`) | **Shipped** (`444d88e`) | Exact | `-8.4%` League `vmap` fwd + faster learner & eval inference; auto-disabled under grad | `transformer.py`, `league.py`, `ppo.py`, `evaluate.py` |
 | 14 | **Chunked `Rollout` obs/struct/CTS (`Rollout.add_round`) + direct `opp_comps` packing in `auxiliary.targets`** | **Shipped** (`444d88e`) | Exact | Eliminates per-decision Python boxing in `collect()`; `-23%` aux target prep | `ppo.py`, `cts.py`, `auxiliary.py` |
 | 15 | **Explicit `(K, B)` `bmm` stacked `League` tail + static `K`-buckets + `aux.*` weight pruning** (`BatchedTransformerRunner`, `dynamic=None` + `mark_static(K)` + `mark_dynamic(B)` on Linux CUDA, persistent across `_restack()`) | **Shipped** (`2950973`) | Exact | `1.43×–1.49×` faster League fwd (`wf_league_s 1.61 → 1.13 s`, `-30%`, `collect_s 4.01 → 3.52 s`) even eager on Windows; `1.45×` faster again compiled on Linux (`wf_league_s 1.96 s` on 72-snap GPU League); drops `aux.*`/table weights from League GPU VRAM | `batched_transformer.py`, `league.py`, `ppo.py` |
-| 16 | **Persistent NVMe Inductor & Triton kernel cache in `server/run.sh`** (`TORCHINDUCTOR_CACHE_DIR=/work/cache/inductor`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1`, `TRITON_CACHE_DIR=/work/cache/triton`) | **Shipped** | Exact / Infra | Persists compiled Triton/Inductor graphs across `--rm` Docker runs on `tower`, eliminating the `~6 min` cold compile warmup on restarts | `server/run.sh` |
+| 16 | **Persistent NVMe Inductor & Triton kernel cache in `server/run.sh`** (`TORCHINDUCTOR_CACHE_DIR=/work/cache/inductor`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1`, `TRITON_CACHE_DIR=/work/cache/triton`) | **Shipped** (`40c3ad3`) | Exact / Infra | Verified live on `tower`: cold `u=1` startup dropped **`397.0 s → 83–95 s`** (`4.5×` faster) across `--rm` Docker runs | `server/run.sh` |
+| 17 | **Compiled Main Exploiter (`ExploiterManager(..., compile=compile_active)`)** | **Shipped** (`a087e71`) | Exact | Verified on `tower` (`ep=3`, 72-snap League): `12.00 → 9.60 s/exp_u` (**`1.25×` faster**, `wf_grad_s 5.72 → 3.45 s`), peak VRAM **`9.99 → 7.90 GiB`** (`-2.09 GiB`); persists across `reset_from` cycles | `exploiter.py`, `ppo.py` |
+| 18 | **52-column compact `auxiliary.targets()` (`_ChunkedObsList.extract_cols`) + vectorized `FieldNames.classify_col()`** | **Shipped** (`a087e71`) | Exact | **`3.64×` faster `auxiliary.targets()`** (`365.1 → 100.2 ms`, bit-exact; avoids `360 MB` full-obs copies); cut `wf_rollout_s` on `tower` **`0.97 → 0.65 s` (`-33%`)** | `auxiliary.py`, `ppo.py` |
+| 19 | **2-D `(envs, rounds, minibatch)` tuning on `tower`** (`--envs 1024 --rounds 16 --minibatch 2048`) | **Measured** (preset) | Exact (config) | Cut `collect_s` **`4.90 → 3.73 s`** (`wf_league_s 2.15 → 1.21 s`, `-44%`), reaching **`10.99 s/u` (`2,172 dec/s`, `3.48×` vs baseline)** at `10.44 GiB` peak VRAM | Run scripts |
 
 ---
 
@@ -77,8 +93,9 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 
 | Priority | Idea | Expected Impact | Effort | Target Bottleneck / Notes |
 |---|---|---|---|---|
-| **P1** | **2-D `envs × rounds × minibatch` sweep on `tower` (16 GB 4060 Ti) & local (24 GB 3090)** | Low–Medium (`~5–15%` speed) | Low | With compiled Arm C using only `8.35 / 16.4 GiB` on `tower`, we now have **`~8 GiB` free VRAM** — worth sweeping `minibatch` (`1536 → 2048/3072`) and `(envs, rounds)` (`512×32` vs `768×22`) to squeeze even more GPU utilization on `tower`. |
-| **P2** | **Promote `--ht-subsample` to default ON (or standard preset in run scripts)** | Ergonomic / Ops | Trivial | Already passed 200-update Tier-3 A/B + 4,000g H2H + 5/5 `ppk-panel` pools (`-47.6%` `train_s`). Keep flag toggleable via `--no-ht-subsample`. |
+| **P2** | **Bake `--ht-subsample --envs 1024 --rounds 16 --minibatch 2048` into Gen-10+ run scripts** | Ergonomic / Ops | Trivial | `--ht-subsample` stays opt-in in `Config()` (preserving deterministic unit tests like `test_off_by_default`) and is enabled explicitly in production training scripts. |
+| **P3** | **`epochs=2` vs `3` (non-exact, requires Tier-3 200u A/B + `ppk-panel`)** | Medium (`~-2.0 s/u`, `-18%` wall) | Low code / ~40 min A/B | `wf_grad_s` is `5.98 s` (`54%` of wall); dropping 3 → 2 epochs is the only remaining large single-GPU lever, but is algorithmic/non-exact and needs a full Tier-3 gameplay parity gate. |
+| **P3** | **FP8 matmuls on Ada Lovelace (`RTX 4060 Ti`)** | Uncertain (`~10–25%` on `wf_grad_s`) | High (+ Tier-3 A/B) | Ada supports FP8 Tensor Cores, but `d=384` RL Transformers are small/overhead-sensitive and require careful scaling + full Tier-3 stability validation. |
 | **P3** | **Sync-free GPU-side `optimizer.found_inf` NaN guard** | Low (safety + tiny sync savings) | Low | Only needed if we add per-minibatch NaN-skipping or static CUDA graphs; our current once-per-save `assert_model_finite()` already avoids per-step syncs. |
 | **P3** | **2-GPU actor/learner overlap** (`collect` on GPU 1, `ppo_update` on GPU 0 + fresh BF16 critic pass) | High (`~1.35–1.5×`) **only on 2+ GPUs** | Medium | Single-GPU overlap stalled at `1.09×` due to SM contention; on dedicated 2-GPU hardware there is zero SM contention and `collect_s` hides completely behind `train_s`. |
 
