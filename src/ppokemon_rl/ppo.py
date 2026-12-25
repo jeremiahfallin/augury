@@ -308,6 +308,15 @@ class _ChunkedObsList:
             return self._chunks[0]
         return np.concatenate(self._chunks, axis=0)
 
+    def extract_cols(self, cols: np.ndarray) -> np.ndarray:
+        """Extract only selected columns across chunks without materializing `[N, OBS_LEN]`."""
+        parts = [ch[:, cols] for ch in self._chunks]
+        if self._rows:
+            parts.append(np.stack(self._rows)[:, cols])
+        if len(parts) == 1:
+            return parts[0].copy()
+        return np.concatenate(parts, axis=0)
+
     def __array__(self, dtype=None) -> np.ndarray:
         arr = self.to_array()
         return arr if dtype is None else arr.astype(dtype, copy=False)
@@ -1760,6 +1769,7 @@ def main() -> None:
             archive_wr=cfg.exploiter_archive_wr,
             archive_min_games=cfg.exploiter_archive_games,
             max_cycle_updates=cfg.exploiter_max_updates,
+            compile=compile_active,
         )
         base_slice = arena._team_slices[None] if getattr(arena, "_team_slices", None) else None
         exploiter_arena = make_exploiter_arena(
@@ -1866,7 +1876,11 @@ def main() -> None:
                     update_league_stats=False,
                     on_finish=lambda other, sc: exploiter.curriculum.record(sc, is_live=(other is learner)),
                 )
-                ppo_update(exploiter.agent, exploiter.opt, exp_roll, cfg, apply_preview_reg=False)
+                ppo_update(
+                    exploiter.agent, exploiter.opt, exp_roll, cfg,
+                    apply_preview_reg=False,
+                    compiled_agent=exploiter.compiled_agent,
+                )
                 exploiter.cycle_updates += 1
                 exploiter.total_updates += 1
                 ran_exp += 1

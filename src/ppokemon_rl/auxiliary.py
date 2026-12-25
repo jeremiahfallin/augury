@@ -105,8 +105,16 @@ class FieldNames:
 
     def classify(self, at: int, obs: np.ndarray) -> np.ndarray:
         """The class at offset `at` of each observation [N, OBS_LEN]; -1 for an id not learned."""
+        return self.classify_col(at, obs[:, at])
+
+    def classify_col(self, at: int, col: np.ndarray) -> np.ndarray:
+        """Vectorized classification of a 1-D condition-ID column `[N]` using learned classes."""
         known = self.classes[at]
-        return np.array([known.get(int(i), -1) for i in obs[:, at]], dtype=np.int64)
+        vals = col.astype(np.int64, copy=False)
+        out = np.full(len(vals), -1, dtype=np.int64)
+        for cid, cls in known.items():
+            out[vals == cid] = cls
+        return out
 
 
 _K = np.arange(TEAM_SIZE)
@@ -114,6 +122,50 @@ _OWN = OWN_BASE + OWN_STRIDE * _K
 _FOE = FOE_BASE + FOE_STRIDE * _K
 _FOE_KNOWN = R07_FOE_BASE + R07_FOE_STRIDE * _K
 _SAME_SIDE = np.kron(np.eye(2, dtype=bool), np.ones((TEAM_SIZE, TEAM_SIZE), dtype=bool))  # [12, 12]
+
+# Compact 52-column subset of `OBS_LEN` read by `targets()` (avoids copying ~1,500-col obs arrays).
+_AUX_COLS = np.concatenate([
+    np.array([TURN, WEATHER, TERRAIN, OWN_COUNT], dtype=np.int64),
+    _OWN, _OWN + 3, _OWN + 4, _OWN + 5,
+    _FOE, _FOE + 4, _FOE + 5,
+    _FOE_KNOWN,
+])
+_C_TURN, _C_WEATHER, _C_TERRAIN, _C_OWN_COUNT = 0, 1, 2, 3
+_C_OWN_IDX = slice(4, 10)
+_C_OWN_HP = slice(10, 16)
+_C_OWN_MAXHP = slice(16, 22)
+_C_OWN_FAINT = slice(22, 28)
+_C_FOE_IDX = slice(28, 34)
+_C_FOE_FAINT = slice(34, 40)
+_C_FOE_HP = slice(40, 46)
+_C_FOE_KNOWN = slice(46, 52)
+
+
+def _pokemon_compact(obs_c: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    own_present = _K < obs_c[:, _C_OWN_COUNT, None]
+    foe_present = obs_c[:, _C_FOE_KNOWN] > 0
+    present = np.concatenate([own_present, foe_present], 1)
+    index = np.concatenate([obs_c[:, _C_OWN_IDX], obs_c[:, _C_FOE_IDX]], 1)
+    hp = np.concatenate([
+        obs_c[:, _C_OWN_HP] / np.maximum(obs_c[:, _C_OWN_MAXHP], 1),
+        obs_c[:, _C_FOE_HP] / 100,
+    ], 1)
+    fainted = np.concatenate([obs_c[:, _C_OWN_FAINT], obs_c[:, _C_FOE_FAINT]], 1) > 0
+    return index, hp, fainted, present
+
+
+def _pokemon_targets_from_parts(
+    i0: np.ndarray, hp0: np.ndarray, f0: np.ndarray, p0: np.ndarray,
+    i1: np.ndarray, hp1: np.ndarray, f1: np.ndarray, p1: np.ndarray,
+    has_next: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    same = (i0[:, :, None] == i1[:, None, :]) & p1[:, None, :] & _SAME_SIDE  # [N, 12 now, 12 next]
+    # Require a unique match (count == 1): under Illusion a disguised foe shares teamIndex with the copy.
+    unique = same.sum(-1) == 1
+    hp_next = (same * hp1[:, None, :]).sum(-1)
+    faint = (same & f1[:, None, :]).any(-1)
+    mask = p0 & ~f0 & unique & has_next[:, None]
+    return np.where(mask, hp_next - hp0, 0.0).astype(np.float32), faint.astype(np.float32), mask
 
 
 def pokemon(obs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -217,14 +269,20 @@ def targets(roll, field: FieldNames) -> Targets:
     one in its trajectory) and `end_turn` (a normally ended trajectory's last decision → the
     battle's final turn)."""
     n = len(roll)
-    obs = roll.obs.to_array() if hasattr(roll.obs, "to_array") else np.stack(roll.obs)
+    if hasattr(roll.obs, "extract_cols"):
+        obs_c = roll.obs.extract_cols(_AUX_COLS)
+    else:
+        obs_c = np.stack(roll.obs)[:, _AUX_COLS]
     nxt_index = np.asarray(roll.next)
-    nxt = np.zeros_like(obs)
+    nxt_c = np.zeros_like(obs_c)
     has_next = nxt_index >= 0
-    nxt[has_next] = obs[nxt_index[has_next]]
-    for t, o in roll.last_obs.items():
-        nxt[t], has_next[t] = o, True
-    hp, faint, mask = pokemon_targets(obs, nxt, has_next)
+    nxt_c[has_next] = obs_c[nxt_index[has_next]]
+    if roll.last_obs:
+        last_idx = np.fromiter(roll.last_obs.keys(), dtype=np.int64, count=len(roll.last_obs))
+        last_vals = np.stack([o[_AUX_COLS] for o in roll.last_obs.values()])
+        nxt_c[last_idx] = last_vals
+        has_next[last_idx] = True
+    hp, faint, mask = _pokemon_targets_from_parts(*_pokemon_compact(obs_c), *_pokemon_compact(nxt_c), has_next)
 
     end = np.full(n, np.nan)
     for t in reversed(range(n)):  # a trajectory's links point forward
@@ -232,10 +290,10 @@ def targets(roll, field: FieldNames) -> Targets:
             end[t] = roll.end_turn[t]
         elif nxt_index[t] >= 0:
             end[t] = end[nxt_index[t]]
-    turns = np.log1p(np.maximum(end - obs[:, TURN], 0)).astype(np.float32)
+    turns = np.log1p(np.maximum(end - obs_c[:, _C_TURN], 0)).astype(np.float32)
 
-    weather = np.where(has_next, field.classify(WEATHER, nxt), -1)
-    terrain = np.where(has_next, field.classify(TERRAIN, nxt), -1)
+    weather = np.where(has_next, field.classify_col(WEATHER, nxt_c[:, _C_WEATHER]), -1)
+    terrain = np.where(has_next, field.classify_col(TERRAIN, nxt_c[:, _C_TERRAIN]), -1)
 
     opp_n = np.ones(n, dtype=np.int64)
     opp_action = np.full(n, -1, dtype=np.int64)
