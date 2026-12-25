@@ -195,6 +195,18 @@ def masked_entropy(logp: torch.Tensor) -> torch.Tensor:
     return -(safe.exp() * safe * legal).sum(-1)
 
 
+def uniform_kl(logp: torch.Tensor) -> torch.Tensor:
+    """KL(uniform over the legal choices ‖ policy) of each row of log-probabilities that may hold
+    -inf (illegal choices): 0 when every legal choice is equally likely.
+
+    Its pull on a legal choice's logit is probability - 1 / (legal choices), so unlike the entropy
+    bonus's it doesn't fade as the choice's probability nears 0.
+    """
+    legal = torch.isfinite(logp)
+    n = legal.sum(-1)
+    return -torch.where(legal, logp, 0.0).sum(-1) / n - n.log()
+
+
 def make_agent(config: AgentConfig | None = None) -> nn.Module:
     """Instantiate either the flat-obs MLP `Agent` or `LoopedEntityTransformer` from `config.arch`."""
     cfg = config or AgentConfig()

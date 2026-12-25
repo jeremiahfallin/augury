@@ -91,6 +91,7 @@ SERIES_KEYS = (
     "preview_magnet_kl",
     "battle_magnet_kl",
     "magnet_coef",
+    "floor_kl",
     "spec_kl",
     "spec_kl_coef",
     "spec_frac",

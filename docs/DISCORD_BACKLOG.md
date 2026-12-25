@@ -14,6 +14,7 @@ A prioritized backlog of **unimplemented** ideas from the pkmn.ai Discord archiv
 | Hidden sleep & confusion counter resampling + `world_weights` in Bayesian Nash & closer | `search.py` |
 | Risk-averse endgame closer (`--search-closer`) & capped multi-world ply-2 deepening (Search v5) | `search.py` |
 | Ataraxos PPO dynamic damping (`--magnet-coef`) & MIRAS Huber loss (`--huber-delta`) | `ppo.py`, `value_ft.py` |
+| Floor under every legal move (`--floor-coef`, MewsTruck uses 0.001) & higher upper PPO clip (`--clip-high`, MewsTruck uses 0.28), off by default ([V10 guide](https://gist.github.com/pkmnbotguy/0fab9f6127cadce3fdd7310567206f04)) | `ppo.py` |
 | Gen-5 archetype specialists (Perish Trap + Hard TR) + RAM-backed multi-gen League (`--seed-league`) | `specialist.py`, `league.py`, `ppo.py` |
 | Expanded & engine-validated 520-team Reg M-D pool (96 species, 24 Perish Trap, 19 Hard TR) | `pools/teams_regmd.json` |
 | Paired 1,000-game parallel team-swapped evals (`ppk-eval`, `ppk-showdown`, Hibiki runner) | `arena.py`, `evaluate.py`, `showdown_bench.py` |

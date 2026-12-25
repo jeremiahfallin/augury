@@ -42,7 +42,7 @@ from . import auxiliary
 from .actions import is_preview_mask
 from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
                     masked_entropy, pad_choices, remap_state_dict_vocab, save_agent,
-                    sync_cts_aux_widths)
+                    sync_cts_aux_widths, uniform_kl)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import ALL_BASELINES, play_match
@@ -110,7 +110,9 @@ class Config:
     epochs: int = 4
     minibatch: int = 2048  # each epoch splits the rollout into round(decisions / this) even minibatches
     clip: float = 0.2
+    clip_high: float = 0.0  # upper PPO clip, 1 + this (0 = --clip); above --clip, a choice that worked can gain faster
     ent_coef: float = 0.01
+    floor_coef: float = 0.0  # weight of KL(uniform || policy) over legal choices: keeps each from dying out (0 disables)
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float = 0.05  # stop an update's epochs early past this KL
@@ -400,6 +402,7 @@ def ppo_update(
     v_mode = str(getattr(agent.config, "value_mode", "scalar"))
     v_loss_type = str(cfg.value_loss).lower().strip()
     v_scale = 0.5 if v_loss_type in ("mse", "huber") else 1.0
+    clip_high = cfg.clip_high or cfg.clip
 
     active_arch_masks: dict[str, torch.Tensor] = {}
     spec_guided_rows = 0
@@ -439,7 +442,7 @@ def ppo_update(
             ratio = log_ratio.exp()
             a = adv[mb]
             a = (a - a.mean()) / (a.std(correction=0) + 1e-8)  # correction=0: finite for 1 decision
-            policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a).mean()
+            policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + clip_high) * a).mean()
             value_loss = v_scale * compute_value_loss(
                 v_raw, ret[mb],
                 loss_type=v_loss_type, value_mode=v_mode,
@@ -451,6 +454,10 @@ def ppo_update(
             else:
                 ent_bonus = cfg.ent_coef * entropy
             loss = policy_loss + cfg.vf_coef * value_loss - ent_bonus
+            if cfg.floor_coef > 0.0:
+                floor_kl = uniform_kl(logp_all).mean()
+                loss = loss + cfg.floor_coef * floor_kl
+                stats.setdefault("floor_kl", []).append(floor_kl.item())
             if magnet_agent is not None and magnet_coef > 0.0:
                 with torch.no_grad():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
@@ -533,7 +540,8 @@ def ppo_update(
                 kl = kl_row_ppo.mean().item()
                 kls.append(kl)
                 stats["approx_kl"].append(kl)
-                stats["clip_frac"].append(((ratio - 1).abs() > cfg.clip).float().mean().item())
+                clipped = (1 - ratio > cfg.clip) | (ratio - 1 > clip_high)
+                stats["clip_frac"].append(clipped.float().mean().item())
                 if is_tp.any():
                     stats.setdefault("preview_entropy", []).append(ent_row[is_tp].mean().item())
                     stats.setdefault("preview_approx_kl", []).append(kl_row_ppo[is_tp].mean().item())
@@ -938,6 +946,10 @@ def parse_args() -> Config:
         ap.error("--league-gpu-size must be >= 0")
     if cfg.exploiter_gpu_size < 0:
         ap.error("--exploiter-gpu-size must be >= 0")
+    if cfg.floor_coef < 0.0:
+        ap.error("--floor-coef must be >= 0")
+    if cfg.clip_high and cfg.clip_high < cfg.clip:
+        ap.error("--clip-high must be 0 (same as --clip) or >= --clip")
     if cfg.preview_ent_coef < 0.0:
         ap.error("--preview-ent-coef must be >= 0")
     if cfg.preview_magnet_mult < 0.0:
@@ -1202,6 +1214,8 @@ def main() -> None:
             f"(battle={cfg.ent_coef}), magnet_mult={cfg.preview_magnet_mult}x, "
             f"league_preview_temp={cfg.league_preview_temp}"
         )
+    if cfg.floor_coef > 0.0 or cfg.clip_high > 0.0:
+        log(f"Move variety: floor_coef={cfg.floor_coef}, clip=-{cfg.clip}/+{cfg.clip_high or cfg.clip}")
     total_decisions = 0
     t_start = time.perf_counter()
 
