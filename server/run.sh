@@ -17,6 +17,7 @@ TTY=""
 exec docker run --rm $TTY --user 1000:1000 --hostname tower-rl \
   --cpuset-cpus=0-9,12-19 \
   --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -v "$ROOT:/work" -v "$ENGINE_REPO:$ENGINE_REPO:ro" \
   -v /mnt/user/transfer/ppk-samples:/samples -e PPK_SAMPLES_DIR=/samples \
   -e HOME=/work/cache/home -e UV_CACHE_DIR=/work/cache/uv -e CARGO_HOME=/work/cache/cargo \

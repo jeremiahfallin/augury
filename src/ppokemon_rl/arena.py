@@ -9,6 +9,7 @@ optional R16 built-in Rust baseline opponents (`random`, `max_base_power`, `simp
 import json
 import math
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,8 +66,10 @@ class PolicyPlayer:
                  amp: bool = False, loops: int | None = None,
                  bring_model: torch.nn.Module | None = None, bring_mode: str = "marginal",
                  bring_temp: float = 0.25, bring_rng: random.Random | None = None,
-                 archetype: str | None = None):
+                 archetype: str | None = None,
+                 forward_model: torch.nn.Module | None = None):
         self.agent, self.device, self.greedy = agent, torch.device(device), greedy
+        self._fwd = agent if forward_model is None else forward_model
         self.amp = amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.bring_model = bring_model.eval() if bring_model is not None else None
         self.bring_mode = str(bring_mode)
@@ -79,9 +82,10 @@ class PolicyPlayer:
         self.loops = loops
 
     def _forward(self, obs_t):
+        inp = obs_t.as_tuple() if (self._fwd is not self.agent and isinstance(obs_t, StructuredObs)) else obs_t
         if self.needs_structured and self.loops is not None:
-            return self.agent(obs_t, loops=self.loops)
-        return self.agent(obs_t)
+            return self._fwd(inp, loops=self.loops)
+        return self._fwd(inp)
 
     @torch.no_grad()
     def act_vec(self, obs: np.ndarray | StructuredObs, flat_comps: np.ndarray, offsets: np.ndarray,
@@ -679,8 +683,13 @@ class Arena:
             VecCTSTracker(n) if (self._cts_all or self._cts_players) else None
         )
         self._cts_targets: CTSTargets | None = None
+        self.timings: dict[str, float] = {"sim_s": 0.0, "encode_s": 0.0, "learner_s": 0.0, "league_s": 0.0}
         if self._any_player_needs_structured():
             self._ensure_structured()
+
+    def reset_timings(self) -> None:
+        for k in self.timings:
+            self.timings[k] = 0.0
 
     def _any_player_needs_structured(self) -> bool:
         if self.learner is not None and getattr(self.learner, "needs_structured", False):
@@ -794,6 +803,7 @@ class Arena:
 
     def round(self) -> tuple[dict[Player, RoundDecisions], list[Finished]]:
         """Run one parallel decision round across all active battles."""
+        t_enc0 = time.perf_counter()
         counts = self.offsets[1:] - self.offsets[:-1]
         active_mask = counts > 0
         # Ignore slots that finished past `total` (in bounded eval runs).
@@ -802,6 +812,7 @@ class Arena:
 
         flat_comps = encode_vec_rows(self.rows, self.offsets, self.obs[:, REQUEST_STATE] == TEAM_PREVIEW)
         obs_snap = self.obs[live_slots].copy() if len(live_slots) else np.empty((0, OBS_LEN), dtype=np.float32)
+        self.timings["encode_s"] += time.perf_counter() - t_enc0
 
         self.actions.fill(-1)
         # Slots past `total` that hit max_decisions stay un-ended in Rust; feed RANDOM_ACTION
@@ -826,12 +837,16 @@ class Arena:
                         else None
                     )
                     c_snap = self._cts_targets.slice_rows(live_slots) if self._cts_targets is not None else None
+                    t_inf = time.perf_counter()
                     idx, extra = self.learner.act_vec(s_snap, flat_comps, self.offsets, live_slots)
+                    self.timings["learner_s"] += time.perf_counter() - t_inf
                 else:
                     s_snap = None
                     p_snap = None
                     c_snap = None
+                    t_inf = time.perf_counter()
                     idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
+                    self.timings["learner_s"] += time.perf_counter() - t_inf
                 self.actions[live_slots // 2] = idx
                 comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in live_slots]
                 t_arch = (
@@ -863,12 +878,16 @@ class Arena:
                                 else None
                             )
                             c_slice = self._cts_targets.slice_rows(sl) if self._cts_targets is not None else None
+                            t_inf = time.perf_counter()
                             idx, extra = player.act_vec(s_slice, flat_comps, self.offsets, sl)
+                            self.timings["learner_s"] += time.perf_counter() - t_inf
                         else:
                             s_slice = None
                             p_slice = None
                             c_slice = None
+                            t_inf = time.perf_counter()
                             idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
+                            self.timings["learner_s"] += time.perf_counter() - t_inf
                         self.actions[sl] = idx
                         comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in sl]
                         t_arch = (
@@ -886,7 +905,9 @@ class Arena:
                 for pool, group in pools.items():
                     asked = {p: sl for p, (_, sl) in group.items()}
                     pool_obs = self._ensure_structured() if getattr(pool, "needs_structured", False) else self.obs
+                    t_lg = time.perf_counter()
                     picks = pool.act_vec(pool_obs, flat_comps, self.offsets, asked)
+                    self.timings["league_s"] += time.perf_counter() - t_lg
                     for p, (pos_arr, sl) in group.items():
                         idx = picks[p]
                         self.actions[sl] = idx
@@ -896,7 +917,9 @@ class Arena:
         prev_bot_sides = self._bot_sides.copy()
         was_running = self.slot_active & (self.ended == 0 if not self._same_step else True)
 
+        t_sim = time.perf_counter()
         self.total_rows = self.venv.step_bound(self.actions)
+        self.timings["sim_s"] += time.perf_counter() - t_sim
         self.slot_rounds[was_running] += 1
 
         errors = self.venv.take_errors()
@@ -1121,16 +1144,20 @@ class Arena:
                 self._cts_tracker.reset_envs(stalled)
 
         if need_refresh and self.running:
+            t_enc1 = time.perf_counter()
             self.venv.observe_into(self.obs)
             self.total_rows = self.venv.legal_actions_into(self.rows, self.offsets)
+            self.timings["encode_s"] += time.perf_counter() - t_enc1
 
         if self.running:
+            t_enc2 = time.perf_counter()
             self.field.learn_batch(self.venv, self.obs)
             if self._struct_bufs is not None:
                 self._refresh_structured()
             else:
                 self._struct_obs = None
                 self._cts_targets = None
+            self.timings["encode_s"] += time.perf_counter() - t_enc2
         else:
             self._struct_obs = None
             self._cts_targets = None

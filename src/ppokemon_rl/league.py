@@ -47,6 +47,9 @@ class _VmapGroup:
     params: dict[str, torch.Tensor]
     buffers: dict[str, torch.Tensor]
     base: torch.nn.Module
+    size: int = 0
+    vmap_struct: object = None
+    vmap_flat: object = None
 
 
 class Snapshot:
@@ -255,7 +258,23 @@ class League:
             # Buffers are the encoder's index tables, identical within an architecture bucket.
             g_buffers = {k: v.to(self.device) for k, v in models[0].named_buffers()}
             g_base = copy.deepcopy(models[0]).to("meta")
-            self._groups[key] = _VmapGroup(g_params, g_buffers, g_base)
+
+            def _make_vmap_struct(base=g_base, bufs=g_buffers):
+                def one_struct(p: dict, f, mi, mf, hi, ex):
+                    return functional_call(base, (p, bufs), ((f, mi, mf, hi, ex),))
+                return torch.vmap(one_struct)
+
+            def _make_vmap_flat(base=g_base, bufs=g_buffers):
+                def one(p: dict, x: torch.Tensor):
+                    return functional_call(base, (p, bufs), (x,))
+                return torch.vmap(one)
+
+            self._groups[key] = _VmapGroup(
+                g_params, g_buffers, g_base,
+                size=len(snaps),
+                vmap_struct=_make_vmap_struct(),
+                vmap_flat=_make_vmap_flat(),
+            )
             for row, m in enumerate(snaps):
                 m.row = row
 
@@ -318,87 +337,129 @@ class League:
         gkey = self._default_group if group is None else group
         assert gkey is not None and gkey in self._groups, "League has no stacked snapshots for group"
         grp = self._groups[gkey]
-        index = torch.tensor(rows, device=self.device)
-        params = {k: v.index_select(0, index) for k, v in grp.params.items()}
+        if len(rows) == grp.size and all(r == i for i, r in enumerate(rows)):
+            params = grp.params
+        else:
+            index = torch.tensor(rows, device=self.device)
+            params = {k: v.index_select(0, index) for k, v in grp.params.items()}
 
         if isinstance(obs, StructuredObs):
-            def one_struct(p: dict, f, mi, mf, hi, ex):
-                return functional_call(grp.base, (p, grp.buffers), ((f, mi, mf, hi, ex),))
-
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-                logits, value, pair = torch.vmap(one_struct)(params, *obs.as_tuple())
+                logits, value, pair = grp.vmap_struct(params, *obs.as_tuple())
             return logits.float(), value.float(), pair.float()
 
-        def one(p: dict, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return functional_call(grp.base, (p, grp.buffers), (x,))
-
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-            logits, value, pair = torch.vmap(one)(params, obs)
+            logits, value, pair = grp.vmap_flat(params, obs)
         return logits.float(), value.float(), pair.float()
+
+    @staticmethod
+    def _split_tiers(snaps: list[Snapshot], slot_lists: list[np.ndarray]) -> list[tuple[list[Snapshot], list[np.ndarray]]]:
+        """Split a heavily skewed snapshot group into at most 2 vmap tiers to curb padding waste.
+
+        Sorts descending by row count and splits only when `k >= 4`, single-group padding >= 12%,
+        saved padded rows >= 100, and relative savings >= 8% (sorting each tier by `row` for stability).
+        """
+        k = len(snaps)
+        if k < 4:
+            return [(snaps, slot_lists)]
+        order = sorted(range(k), key=lambda i: (-len(slot_lists[i]), snaps[i].row))
+        counts = [len(slot_lists[i]) for i in order]
+        padded_1 = k * counts[0]
+        total_rows = sum(counts)
+        if padded_1 <= 0 or (padded_1 - total_rows) / padded_1 < 0.12:
+            return [(snaps, slot_lists)]
+        best_split = 0
+        best_saved = 0
+        for split in range(1, k):
+            saved = padded_1 - (split * counts[0] + (k - split) * counts[split])
+            if saved > best_saved:
+                best_saved = saved
+                best_split = split
+        if best_saved < 100 or best_saved / padded_1 < 0.08:
+            return [(snaps, slot_lists)]
+        t0 = sorted(order[:best_split], key=lambda i: snaps[i].row)
+        t1 = sorted(order[best_split:], key=lambda i: snaps[i].row)
+        return [
+            ([snaps[i] for i in t0], [slot_lists[i] for i in t0]),
+            ([snaps[i] for i in t1], [slot_lists[i] for i in t1]),
+        ]
 
     @torch.no_grad()
     def act_vec(self, obs_all: np.ndarray | StructuredObs, flat_comps: np.ndarray, offsets: np.ndarray,
                 asked: dict[Snapshot, np.ndarray]) -> dict[Snapshot, np.ndarray]:
-        """Each snapshot's sampled choice index per slot in `asked[snap]`, one vmap per arch bucket."""
-        by_group: dict[tuple, list[Snapshot]] = {}
-        for s in asked:
-            by_group.setdefault(s.group, []).append(s)
-
+        """Each snapshot's sampled choice index per slot in `asked[snap]`, with exact forced-move
+        skip (`n_legal == 1`) and 2-tier row-count splitting per architecture bucket."""
         out: dict[Snapshot, np.ndarray] = {}
-        for gkey, snaps in by_group.items():
+        by_group: dict[tuple, list[tuple[Snapshot, np.ndarray, np.ndarray, np.ndarray]]] = {}
+        for s, sl in asked.items():
+            choice_cnts = offsets[sl + 1] - offsets[sl]
+            multi_pos = np.flatnonzero(choice_cnts > 1)
+            res = np.zeros(len(sl), dtype=np.int64)
+            if len(multi_pos) == 0:
+                out[s] = res
+                continue
+            by_group.setdefault(s.group, []).append((s, sl[multi_pos], multi_pos, res))
+
+        for gkey, entries in by_group.items():
             grp = self._groups[gkey]
-            slot_lists = [asked[s] for s in snaps]
-            counts = [len(sl) for sl in slot_lists]
-            max_c = max(counts)
-            rows = [s.row for s in snaps]
-            if isinstance(obs_all, StructuredObs):
-                obs_s = StructuredObs.zeros((len(snaps), max_c))
-                for i, sl in enumerate(slot_lists):
-                    c = counts[i]
-                    obs_s.field[i, :c] = obs_all.field[sl]
-                    obs_s.mon_ids[i, :c] = obs_all.mon_ids[sl]
-                    obs_s.mon_feats[i, :c] = obs_all.mon_feats[sl]
-                    obs_s.history[i, :c] = obs_all.history[sl]
-                    obs_s.extra[i, :c] = obs_all.extra[sl]
-                logits, _, pair = self.forward(rows, obs_s.to(self.device), group=gkey)
-            else:
-                obs = np.zeros((len(snaps), max_c, OBS_LEN), dtype=np.float32)
-                for i, sl in enumerate(slot_lists):
-                    obs[i, :counts[i]] = obs_all[sl]
-                logits, _, pair = self.forward(rows, torch.from_numpy(obs).to(self.device), group=gkey)
-            valid = torch.arange(max_c, device=self.device) < torch.tensor(counts, device=self.device)[:, None]
-            all_slots = np.concatenate(slot_lists)
-            comps, n = pad_flat_choices(flat_comps, offsets, all_slots)
-            pair_embs = None
-            snap_idx = None
-            if pair.shape[-1] > 0 and "pair_emb.weight" in grp.params:
-                pair_embs = grp.params["pair_emb.weight"].index_select(
-                    0, torch.tensor(rows, device=self.device)
-                ).float()
-                snap_idx = torch.repeat_interleave(
-                    torch.arange(len(snaps), device=self.device),
-                    torch.tensor(counts, device=self.device),
+            snaps_all = [e[0] for e in entries]
+            slots_all = [e[1] for e in entries]
+            entry_by_snap = {e[0]: (e[2], e[3]) for e in entries}
+            for snaps, slot_lists in self._split_tiers(snaps_all, slots_all):
+                counts = [len(sl) for sl in slot_lists]
+                max_c = max(counts)
+                rows = [s.row for s in snaps]
+                if isinstance(obs_all, StructuredObs):
+                    obs_s = StructuredObs.zeros((len(snaps), max_c))
+                    for i, sl in enumerate(slot_lists):
+                        c = counts[i]
+                        obs_s.field[i, :c] = obs_all.field[sl]
+                        obs_s.mon_ids[i, :c] = obs_all.mon_ids[sl]
+                        obs_s.mon_feats[i, :c] = obs_all.mon_feats[sl]
+                        obs_s.history[i, :c] = obs_all.history[sl]
+                        obs_s.extra[i, :c] = obs_all.extra[sl]
+                    logits, _, pair = self.forward(rows, obs_s.to(self.device), group=gkey)
+                else:
+                    obs = np.zeros((len(snaps), max_c, OBS_LEN), dtype=np.float32)
+                    for i, sl in enumerate(slot_lists):
+                        obs[i, :counts[i]] = obs_all[sl]
+                    logits, _, pair = self.forward(rows, torch.from_numpy(obs).to(self.device), group=gkey)
+                counts_t = torch.tensor(counts, device=self.device)
+                valid = torch.arange(max_c, device=self.device) < counts_t[:, None]
+                all_slots = np.concatenate(slot_lists)
+                comps, n = pad_flat_choices(flat_comps, offsets, all_slots)
+                pair_embs = None
+                snap_idx = None
+                if pair.shape[-1] > 0 and "pair_emb.weight" in grp.params:
+                    pair_embs = grp.params["pair_emb.weight"].index_select(
+                        0, torch.tensor(rows, device=self.device)
+                    ).float()
+                    snap_idx = torch.repeat_interleave(
+                        torch.arange(len(snaps), device=self.device),
+                        counts_t,
+                    )
+                comps_t = torch.from_numpy(comps).to(self.device)
+                n_t = torch.from_numpy(n).to(self.device)
+                scores = choice_logits(
+                    logits[valid],
+                    comps_t,
+                    n_t,
+                    pair[valid],
+                    pair_embs,
+                    snap_idx,
                 )
-            comps_t = torch.from_numpy(comps).to(self.device)
-            n_t = torch.from_numpy(n).to(self.device)
-            scores = choice_logits(
-                logits[valid],
-                comps_t,
-                n_t,
-                pair[valid],
-                pair_embs,
-                snap_idx,
-            )
-            if self.preview_temp != 1.0:
-                non_spec = torch.repeat_interleave(
-                    torch.tensor([s.role != "specialist" for s in snaps], device=self.device, dtype=torch.bool),
-                    torch.tensor(counts, device=self.device),
-                )
-                tp_mask = is_preview_mask(comps_t, n_t) & non_spec
-                if tp_mask.any():
-                    scores = torch.where(tp_mask.unsqueeze(1), scores / self.preview_temp, scores)
-            idx = torch.multinomial(torch.softmax(scores, 1), 1).squeeze(1).cpu().numpy()
-            bounds = np.cumsum([0] + counts)
-            for i, s in enumerate(snaps):
-                out[s] = idx[bounds[i]:bounds[i + 1]]
+                if self.preview_temp != 1.0:
+                    non_spec = torch.repeat_interleave(
+                        torch.tensor([s.role != "specialist" for s in snaps], device=self.device, dtype=torch.bool),
+                        counts_t,
+                    )
+                    tp_mask = is_preview_mask(comps_t, n_t) & non_spec
+                    if tp_mask.any():
+                        scores = torch.where(tp_mask.unsqueeze(1), scores / self.preview_temp, scores)
+                idx = torch.multinomial(torch.softmax(scores, 1), 1).squeeze(1).cpu().numpy()
+                bounds = np.cumsum([0] + counts)
+                for i, s in enumerate(snaps):
+                    multi_pos, res = entry_by_snap[s]
+                    res[multi_pos] = idx[bounds[i]:bounds[i + 1]]
+                    out[s] = res
         return out

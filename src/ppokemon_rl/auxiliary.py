@@ -163,6 +163,45 @@ class Targets:
     foe_unrev_item: np.ndarray | None = None  # [N, 6] bool
     foe_unrev_ability: np.ndarray | None = None  # [N, 6] bool
 
+    def slice_rows(self, idx: np.ndarray) -> "Targets":
+        return Targets(
+            self.opp_comps[idx],
+            self.opp_n[idx],
+            self.opp_action[idx],
+            self.hp[idx],
+            self.faint[idx],
+            self.pokemon_mask[idx],
+            self.turns[idx],
+            self.weather[idx],
+            self.terrain[idx],
+            foe_item=self.foe_item[idx] if self.foe_item is not None else None,
+            foe_ability=self.foe_ability[idx] if self.foe_ability is not None else None,
+            foe_moves=self.foe_moves[idx] if self.foe_moves is not None else None,
+            foe_known=self.foe_known[idx] if self.foe_known is not None else None,
+            foe_unrev_item=self.foe_unrev_item[idx] if self.foe_unrev_item is not None else None,
+            foe_unrev_ability=self.foe_unrev_ability[idx] if self.foe_unrev_ability is not None else None,
+        )
+
+    def valid_totals(self) -> dict[str, float]:
+        """Full-rollout valid denominator totals for unbiased Horvitz-Thompson weighting."""
+        totals: dict[str, float] = {
+            "opp": float((self.opp_action >= 0).sum()),
+            "pokemon_mask": float(self.pokemon_mask.sum()),
+            "turns": float(np.isfinite(self.turns).sum()),
+            "weather": float((self.weather >= 0).sum()),
+            "terrain": float((self.terrain >= 0).sum()),
+        }
+        if self.foe_known is not None:
+            fk = self.foe_known
+            totals["foe_moves"] = float(fk.sum())
+            if self.foe_item is not None:
+                unrev_it = self.foe_unrev_item if self.foe_unrev_item is not None else fk
+                totals["foe_item"] = float(np.where(unrev_it & fk, 2.0, np.where(fk, 0.5, 0.0)).sum())
+            if self.foe_ability is not None:
+                unrev_ab = self.foe_unrev_ability if self.foe_unrev_ability is not None else fk
+                totals["foe_ability"] = float(np.where(unrev_ab & fk, 2.0, np.where(fk, 0.5, 0.0)).sum())
+        return totals
+
     def to(self, device) -> dict[str, torch.Tensor]:
         return {
             k: torch.from_numpy(np.ascontiguousarray(v)).to(device)
@@ -220,30 +259,81 @@ def targets(roll, field: FieldNames) -> Targets:
     )
 
 
-def losses(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def losses(
+    out: dict[str, torch.Tensor],
+    tg: dict[str, torch.Tensor],
+    *,
+    row_weights: torch.Tensor | None = None,
+    denom_scale: float = 1.0,
+    full_totals: dict[str, float] | None = None,
+) -> dict[str, torch.Tensor]:
     """Each head's loss on a minibatch (`out` from `agent(obs, aux=True)`, `tg` from
     `Targets.to` indexed by the minibatch), skipping a head with no known target in it. Also
-    `opp_acc`, how often the opponent's likeliest choice was its pick (not a loss)."""
+    `opp_acc`, how often the opponent's likeliest choice was its pick (not a loss).
+
+    When `row_weights` (`[B]`) and `full_totals` are supplied (Horvitz-Thompson subsampling),
+    each per-row loss is weighted by `row_weights` and divided by `full_totals[head] * denom_scale`
+    (`denom_scale = m_mb / M`) so gradients remain strictly unbiased estimators of the full rollout.
+    """
+    use_ht = row_weights is not None
+    if use_ht and full_totals is None:
+        raise ValueError("auxiliary.losses with row_weights requires full_totals")
     res = {}
     if "opp" in out and (known := tg["opp_action"] >= 0).any():
         n = tg["opp_n"][known]
         logits = F.pad(out["opp"][known], (0, 1))
         scores = choice_logits(logits, tg["opp_comps"][known, :int(n.max())], n)
-        res["opp"] = F.cross_entropy(scores, tg["opp_action"][known])
-        res["opp_acc"] = (scores.argmax(1) == tg["opp_action"][known]).float().mean().detach()
+        if use_ht:
+            assert row_weights is not None and full_totals is not None
+            ce_opp = F.cross_entropy(scores, tg["opp_action"][known], reduction="none")
+            denom = full_totals["opp"] * denom_scale
+            if denom > 0.0:
+                res["opp"] = (ce_opp * row_weights[known]).sum() / denom
+            w_opp = row_weights[known]
+            res["opp_acc"] = (
+                ((scores.argmax(1) == tg["opp_action"][known]).float() * w_opp).sum() / w_opp.sum().clamp_min(1e-8)
+            ).detach()
+        else:
+            res["opp"] = F.cross_entropy(scores, tg["opp_action"][known])
+            res["opp_acc"] = (scores.argmax(1) == tg["opp_action"][known]).float().mean().detach()
     mask = tg["pokemon_mask"].float()
     if mask.any():
-        count = mask.sum()
-        if "hp" in out:
-            res["hp"] = ((out["hp"] - tg["hp"]).pow(2) * mask).sum() / count
-        if "faint" in out:
-            bce = F.binary_cross_entropy_with_logits(out["faint"], tg["faint"], reduction="none")
-            res["faint"] = (bce * mask).sum() / count
+        if use_ht:
+            assert row_weights is not None and full_totals is not None
+            w_mask = mask * row_weights.unsqueeze(1)
+            denom = full_totals["pokemon_mask"] * denom_scale
+            if denom > 0.0:
+                if "hp" in out:
+                    res["hp"] = ((out["hp"] - tg["hp"]).pow(2) * w_mask).sum() / denom
+                if "faint" in out:
+                    bce = F.binary_cross_entropy_with_logits(out["faint"], tg["faint"], reduction="none")
+                    res["faint"] = (bce * w_mask).sum() / denom
+        else:
+            count = mask.sum()
+            if "hp" in out:
+                res["hp"] = ((out["hp"] - tg["hp"]).pow(2) * mask).sum() / count
+            if "faint" in out:
+                bce = F.binary_cross_entropy_with_logits(out["faint"], tg["faint"], reduction="none")
+                res["faint"] = (bce * mask).sum() / count
     if "turns" in out and (known := torch.isfinite(tg["turns"])).any():
-        res["turns"] = (out["turns"].squeeze(-1)[known] - tg["turns"][known]).pow(2).mean()
+        se = (out["turns"].squeeze(-1)[known] - tg["turns"][known]).pow(2)
+        if use_ht:
+            assert row_weights is not None and full_totals is not None
+            denom = full_totals["turns"] * denom_scale
+            if denom > 0.0:
+                res["turns"] = (se * row_weights[known]).sum() / denom
+        else:
+            res["turns"] = se.mean()
     for key in ("weather", "terrain"):
-        if key in out and (tg[key] >= 0).any():
-            res[key] = F.cross_entropy(out[key], tg[key], ignore_index=-1)
+        if key in out and (known := tg[key] >= 0).any():
+            if use_ht:
+                assert row_weights is not None and full_totals is not None
+                ce_k = F.cross_entropy(out[key][known], tg[key][known], reduction="none")
+                denom = full_totals[key] * denom_scale
+                if denom > 0.0:
+                    res[key] = (ce_k * row_weights[known]).sum() / denom
+            else:
+                res[key] = F.cross_entropy(out[key], tg[key], ignore_index=-1)
 
     # CTS set-inference auxiliary heads (only active when both head and CTS targets are present)
     if "foe_known" in tg and tg["foe_known"].any():
@@ -255,7 +345,13 @@ def losses(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -> dict[st
             unrev_it = tg["foe_unrev_item"] if "foe_unrev_item" in tg else fk
             w_it = torch.where(unrev_it & fk, 2.0, torch.where(fk, 0.5, 0.0))
             if w_it.sum() > 0:
-                res["foe_item"] = (ce_it * w_it).sum() / w_it.sum()
+                if use_ht:
+                    assert row_weights is not None and full_totals is not None
+                    denom = full_totals.get("foe_item", 0.0) * denom_scale
+                    if denom > 0.0:
+                        res["foe_item"] = (ce_it * w_it * row_weights.unsqueeze(1)).sum() / denom
+                else:
+                    res["foe_item"] = (ce_it * w_it).sum() / w_it.sum()
                 eval_m = (unrev_it & fk) if (unrev_it & fk).any() else fk
                 res["foe_item_acc"] = (logits_it.argmax(-1)[eval_m] == y_it[eval_m]).float().mean().detach()
         if "foe_ability" in out and "foe_ability" in tg:
@@ -265,7 +361,13 @@ def losses(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -> dict[st
             unrev_ab = tg["foe_unrev_ability"] if "foe_unrev_ability" in tg else fk
             w_ab = torch.where(unrev_ab & fk, 2.0, torch.where(fk, 0.5, 0.0))
             if w_ab.sum() > 0:
-                res["foe_ability"] = (ce_ab * w_ab).sum() / w_ab.sum()
+                if use_ht:
+                    assert row_weights is not None and full_totals is not None
+                    denom = full_totals.get("foe_ability", 0.0) * denom_scale
+                    if denom > 0.0:
+                        res["foe_ability"] = (ce_ab * w_ab * row_weights.unsqueeze(1)).sum() / denom
+                else:
+                    res["foe_ability"] = (ce_ab * w_ab).sum() / w_ab.sum()
                 eval_m = (unrev_ab & fk) if (unrev_ab & fk).any() else fk
                 res["foe_ability_acc"] = (logits_ab.argmax(-1)[eval_m] == y_ab[eval_m]).float().mean().detach()
         if "foe_moves" in out and "foe_moves" in tg:
@@ -280,7 +382,13 @@ def losses(out: dict[str, torch.Tensor], tg: dict[str, torch.Tensor]) -> dict[st
             bce_mv[:, :, 0] = 0.0
             per_mon_nll = bce_mv.sum(dim=-1) / 4.0  # [B, 6]
             fk_f = fk.to(logits_mv.dtype)
-            res["foe_moves"] = (per_mon_nll * fk_f).sum() / fk_f.sum().clamp_min(1.0)
+            if use_ht:
+                assert row_weights is not None and full_totals is not None
+                denom = full_totals.get("foe_moves", 0.0) * denom_scale
+                if denom > 0.0:
+                    res["foe_moves"] = (per_mon_nll * fk_f * row_weights.unsqueeze(1)).sum() / denom
+            else:
+                res["foe_moves"] = (per_mon_nll * fk_f).sum() / fk_f.sum().clamp_min(1.0)
             with torch.no_grad():
                 scores_mv = logits_mv.clone()
                 scores_mv[:, :, 0] = -1e9

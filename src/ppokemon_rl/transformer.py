@@ -126,15 +126,31 @@ class TransformerBlock(nn.Module):
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, ffn_dim, loop_rank=loop_rank, n_loops=n_loops)
 
-    def forward(self, x: torch.Tensor, valid_mask: torch.Tensor, loop_idx: int | None = None) -> torch.Tensor:
-        """`x`: `[B, T, D]`, `valid_mask`: `[B, T]` bool (True for non-padding tokens)."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        valid_mask: torch.Tensor,
+        loop_idx: int | None = None,
+        q_len: int | None = None,
+    ) -> torch.Tensor:
+        """`x`: `[B, T, D]`, `valid_mask`: `[B, T]` bool (True for non-padding tokens).
+
+        When `q_len` is given (`0 < q_len < T`), computes K/V over all `T` tokens so full
+        context attention is preserved while pruning Q, attention output, `out_proj`, residual
+        add, and SwiGLU FFN strictly to `x[:, :q_len]` (exact final-block pruning).
+        """
         b, t, d = x.shape
         h = self.norm1(x)
         qkv_raw = self.qkv(h, loop_idx) if self.loop_rank > 0 else self.qkv(h)
         qkv = qkv_raw.reshape(b, t, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)  # each [B, T, H, Dh]
-        q = self.q_norm(q).transpose(1, 2)  # [B, H, T, Dh]
-        k = self.k_norm(k).transpose(1, 2)
+        pruned = q_len is not None and q_len < t
+        tq = q_len if pruned else t
+        if pruned:
+            q = q[:, :tq]
+            x = x[:, :tq]
+        q = self.q_norm(q).transpose(1, 2)  # [B, H, Tq, Dh]
+        k = self.k_norm(k).transpose(1, 2)  # [B, H, T, Dh]
         v = v.transpose(1, 2)
 
         # Mask invalid keys (field token index 0 is always valid, so every row has >=1 valid key).
@@ -146,7 +162,7 @@ class TransformerBlock(nn.Module):
             out = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=valid_mask[:, None, None, :], scale=self.scale
             )
-        out = out.transpose(1, 2).reshape(b, t, d)
+        out = out.transpose(1, 2).reshape(b, tq, d)
         attn_out = self.out_proj(out, loop_idx) if self.loop_rank > 0 else self.out_proj(out)
         x = x + attn_out
         x = x + self.ffn(self.norm2(x), loop_idx)
@@ -642,11 +658,22 @@ class LoopedEntityTransformer(nn.Module):
         b = tokens.shape[0]
         dev = tokens.device
 
-        x0 = tokens
-        for block in self.prelude:
-            x0 = block(x0, valid)
-
+        # Downstream heads read only tokens 0..12 (1 field + 12 Pokémon); the 16 history tokens
+        # (13..28) are only needed as K/V context, so the very last transformer block prunes its
+        # Q/output/FFN strictly to the first 13 positions (mathematically exact).
+        entity_q = 1 + MON_ROWS
         n_loops = self.config.loops if loops is None else loops
+        has_post = len(self.postlude) > 0
+        has_core = len(self.core) > 0 and n_loops > 0
+        n_pre = len(self.prelude)
+        n_core = len(self.core)
+        n_post = len(self.postlude)
+
+        x0 = tokens
+        for bi, block in enumerate(self.prelude):
+            q_len = entity_q if (not has_core and not has_post and bi == n_pre - 1) else None
+            x0 = block(x0, valid, q_len=q_len)
+
         if self.config.inj_mode == "norm_gate":
             assert self.inj_norm_x is not None and self.inj_norm_h is not None
             assert self.inj_gate_down is not None and self.inj_gate_up is not None
@@ -662,8 +689,9 @@ class LoopedEntityTransformer(nn.Module):
                         self.inj_gate_up(self.inj_gate_down(torch.cat([x0_n, h_n], dim=-1)))
                     )
                     h = gate * x0_n + (1.0 - gate) * h_n + step
-                for block in self.core:
-                    h = block(h, valid, loop_idx=k)
+                for bi, block in enumerate(self.core):
+                    q_len = entity_q if (not has_post and k == n_loops - 1 and bi == n_core - 1) else None
+                    h = block(h, valid, loop_idx=k, q_len=q_len)
         else:
             assert self.inj_proj is not None and self.inj_norm is not None
             h = x0
@@ -671,10 +699,12 @@ class LoopedEntityTransformer(nn.Module):
             for k in range(n_loops):
                 step = self.step_emb.weight[min(k, self.config.max_loops - 1)]
                 h = self.inj_norm(h + inj + step)
-                for block in self.core:
-                    h = block(h, valid, loop_idx=k)
-        for block in self.postlude:
-            h = block(h, valid)
+                for bi, block in enumerate(self.core):
+                    q_len = entity_q if (not has_post and k == n_loops - 1 and bi == n_core - 1) else None
+                    h = block(h, valid, loop_idx=k, q_len=q_len)
+        for bi, block in enumerate(self.postlude):
+            q_len = entity_q if bi == n_post - 1 else None
+            h = block(h, valid, q_len=q_len)
         h = self.final_norm(h)
 
         h_field = h[:, 0]       # [B, D]

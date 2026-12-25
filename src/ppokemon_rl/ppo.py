@@ -28,6 +28,8 @@ Output goes to `runs/<run>/`: `config.json`, `train.log`, `metrics.jsonl`, check
 import argparse
 import copy
 import dataclasses
+import gc
+import importlib.util
 import json
 import platform
 import random
@@ -66,6 +68,8 @@ class Config:
     seed: int = 1
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     amp: bool = True  # BF16 mixed precision on CUDA when supported (--no-amp disables)
+    compile: bool = True  # torch.compile inner forward (dynamic=True) on CUDA when Triton is available (--no-compile disables)
+    gc_freeze: bool = True  # freeze static objects after update 1 to avoid Python gen-2 GC pauses (--no-gc-freeze disables)
     opponent: str = "self"  # "self", "league", "random", "max_base_power"/"maxbp", "simple_heuristics"/"heuristic"
     teams: str = "random"  # "random", "meta", "mix", or a JSON team pool path
     meta_frac: float = 0.7  # with --teams mix: fraction of Reg M-C meta teams (rest are random)
@@ -111,6 +115,9 @@ class Config:
     minibatch: int = 2048  # each epoch splits the rollout into round(decisions / this) even minibatches
     clip: float = 0.2
     clip_high: float = 0.0  # upper PPO clip, 1 + this (0 = --clip); above --clip, a choice that worked can gain faster
+    ht_subsample: bool = False  # unbiased 1/p Horvitz-Thompson advantage subsampling (default off until parity-gated)
+    ht_top_frac: float = 0.35  # deterministic top-|adv| share kept with weight 1.0 under --ht-subsample
+    ht_low_frac: float = 0.25  # uniform-without-replacement share of remaining rows kept with weight 1/p
     ent_coef: float = 0.01
     floor_coef: float = 0.0  # weight of KL(uniform || policy) over legal choices: keeps each from dying out (0 disables)
     vf_coef: float = 0.5
@@ -163,13 +170,96 @@ def resolve_amp(device: str | torch.device, amp: bool) -> bool:
     return bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
 
 
+def make_adam(params, lr: float, device: str | torch.device, eps: float = 1e-5) -> torch.optim.Optimizer:
+    """Create Adam using PyTorch's fused CUDA kernel when running on GPU."""
+    use_fused = torch.device(device).type == "cuda"
+    return torch.optim.Adam(params, lr=lr, eps=eps, fused=use_fused)
+
+
+def maybe_compile(
+    model: torch.nn.Module,
+    *,
+    enabled: bool,
+    device: str | torch.device,
+) -> tuple[torch.nn.Module, bool]:
+    """Compile a model's inner forward with `dynamic=True` on CUDA when Triton is available.
+
+    Returns `(forward_model, is_compiled)`. Always leaves `model` itself unmutated so checkpoint
+    state_dict keys, deepcopy, EMA, and League stacking stay free of `_orig_mod.` prefixes.
+    """
+    if not enabled or torch.device(device).type != "cuda":
+        return model, False
+    if importlib.util.find_spec("triton") is None:
+        return model, False
+    torch._dynamo.config.recompile_limit = max(64, int(torch._dynamo.config.recompile_limit))
+    torch._dynamo.config.cache_size_limit = max(64, int(torch._dynamo.config.cache_size_limit))
+    return torch.compile(model, dynamic=True), True
+
+
+def assert_model_finite(model: torch.nn.Module, label: str = "agent") -> None:
+    """Single batched device finiteness check before writing a checkpoint."""
+    params = [p for p in model.parameters() if p.numel() > 0]
+    if not params:
+        return
+    if bool(torch.stack([p.isfinite().all() for p in params]).all().item()):
+        return
+    bad = [name for name, p in model.named_parameters() if p.numel() > 0 and not bool(p.isfinite().all().item())]
+    raise RuntimeError(f"Refusing to save checkpoint: non-finite {label} parameters: {', '.join(bad[:8])}")
+
+
+class _ChunkedStructList:
+    """Append-only sequence of `StructuredObs` that stores round chunks without per-row Python boxing."""
+
+    def __init__(self) -> None:
+        self._chunks: list[StructuredObs] = []
+        self._rows: list[StructuredObs] = []
+        self._total = 0
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def append(self, row: StructuredObs) -> None:
+        self._rows.append(row)
+        self._total += 1
+
+    def append_chunk(self, chunk: StructuredObs) -> None:
+        if len(chunk) == 0:
+            return
+        if self._rows:
+            self._chunks.append(StructuredObs.stack(self._rows))
+            self._rows.clear()
+        self._chunks.append(chunk)
+        self._total += len(chunk)
+
+    def __getitem__(self, idx: int) -> StructuredObs:
+        if idx < 0:
+            idx += self._total
+        if idx < 0 or idx >= self._total:
+            raise IndexError(idx)
+        for ch in self._chunks:
+            n = len(ch)
+            if idx < n:
+                return ch.row(idx)
+            idx -= n
+        return self._rows[idx]
+
+    def to_batch(self) -> StructuredObs:
+        if self._rows:
+            self._chunks.append(StructuredObs.stack(self._rows))
+            self._rows.clear()
+        return StructuredObs.concat(self._chunks)
+
+
 class Rollout:
     """The learner's decisions from one update's battles, linked into per-side trajectories."""
 
     def __init__(self) -> None:
         self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
-        self.struct: list[StructuredObs] = []
-        self.priv_struct: list[StructuredObs] = []
+        self.struct: _ChunkedStructList = _ChunkedStructList()
+        self.priv_struct: _ChunkedStructList = _ChunkedStructList()
         self.priv_value: list[float] = []
         self.priv_bootstrap: list[float] = []
         self.cts_gt: list[tuple[np.ndarray, ...]] = []
@@ -260,10 +350,14 @@ def _eval_priv_values(
     priv_obs: StructuredObs,
     device: str | torch.device,
     use_amp: bool,
+    *,
+    compiled_priv_critic: torch.nn.Module | None = None,
 ) -> np.ndarray:
     obs_t = priv_obs.to(device)
+    fwd = priv_critic if compiled_priv_critic is None else compiled_priv_critic
+    inp = obs_t.as_tuple() if compiled_priv_critic is not None else obs_t
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-        _, vals, _ = priv_critic(obs_t)
+        _, vals, _ = fwd(inp)
     return vals.float().cpu().numpy()
 
 
@@ -276,7 +370,12 @@ def collect(
     on_finish=None,
     shaping_tracker=None,
     priv_critic: torch.nn.Module | None = None,
+    compiled_priv_critic: torch.nn.Module | None = None,
+    timings: dict[str, float] | None = None,
 ) -> tuple[Rollout, dict]:
+    t_col0 = time.perf_counter()
+    if timings is not None:
+        arena.reset_timings()
     roll = Rollout()
     style = MoveStyleCounter()
     use_amp = resolve_amp(cfg.device, cfg.amp)
@@ -292,15 +391,23 @@ def collect(
             rd = acted[learner]
             style.record_round_decisions(rd)
             priv_vals: np.ndarray | None = None
-            if priv_critic is not None and rd.priv_struct is not None and len(rd.slots):
-                priv_vals = _eval_priv_values(priv_critic, rd.priv_struct, cfg.device, use_amp)
+            has_priv = priv_critic is not None and rd.priv_struct is not None and len(rd.slots) > 0
+            if has_priv:
+                priv_vals = _eval_priv_values(
+                    priv_critic, rd.priv_struct, cfg.device, use_amp,
+                    compiled_priv_critic=compiled_priv_critic,
+                )
+            use_chunk_struct = rd.struct is not None and shaping_tracker is None
+            if use_chunk_struct:
+                roll.struct.append_chunk(rd.struct)
+            if has_priv:
+                roll.priv_struct.append_chunk(rd.priv_struct)
             for i, (slot, o, c, a, logp, value) in enumerate(zip(
                 rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
             )):
                 s_int = int(slot)
                 battle, side = s_int >> 1, s_int & 1
-                s_row = rd.struct.row(i) if rd.struct is not None else None
-                p_row = rd.priv_struct.row(i) if (priv_critic is not None and rd.priv_struct is not None) else None
+                s_row = None if use_chunk_struct else (rd.struct.row(i) if rd.struct is not None else None)
                 pv = float(priv_vals[i]) if priv_vals is not None else None
                 c_row = rd.cts_gt.row(i) if rd.cts_gt is not None else None
                 t_arch = rd.team_arch[i] if rd.team_arch is not None else None
@@ -309,8 +416,10 @@ def collect(
                     if delta != 0.0:
                         roll.add_shaping(battle, side, delta)
                 roll.add(battle, side, o, c, int(a), float(logp), float(value),
-                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch,
-                         priv_struct=p_row, priv_value=pv)
+                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch)
+                if has_priv:
+                    roll.priv_value.append(float(value if pv is None else pv))
+                    roll.priv_bootstrap.append(0.0)
         for f in finished:
             battles += 1
             turns += f.turn if f.reason != "panic" else 0
@@ -345,7 +454,10 @@ def collect(
         if priv_critic is not None and roll.priv_struct:
             p_last = arena.observe_priv_structured(keys)
             if p_last is not None:
-                p_boots = _eval_priv_values(priv_critic, p_last, cfg.device, use_amp)
+                p_boots = _eval_priv_values(
+                    priv_critic, p_last, cfg.device, use_amp,
+                    compiled_priv_critic=compiled_priv_critic,
+                )
         for idx_k, (key, o, v) in enumerate(zip(keys, last, values)):
             t = roll.open[key]
             roll.bootstrap[t], roll.last_obs[t] = float(v), o
@@ -353,6 +465,17 @@ def collect(
                 roll.priv_bootstrap[t] = float(p_boots[idx_k])
     if learner.agent.aux and len(roll):
         roll.targets = auxiliary.targets(roll, arena.field)
+    if timings is not None:
+        col_tot = time.perf_counter() - t_col0
+        t_sim = arena.timings["sim_s"]
+        t_enc = arena.timings["encode_s"]
+        t_lrn = arena.timings["learner_s"]
+        t_lg = arena.timings["league_s"]
+        timings["wf_sim_s"] = t_sim
+        timings["wf_encode_s"] = t_enc
+        timings["wf_learner_s"] = t_lrn
+        timings["wf_league_s"] = t_lg
+        timings["wf_rollout_s"] = max(0.0, col_tot - (t_sim + t_enc + t_lrn + t_lg))
     stats = {"battles": battles, "mean_turns": turns / max(battles - panics, 1), "decision_limit": limits,
              "panics": panics}
     if wins + losses + draws:
@@ -364,9 +487,89 @@ def collect(
 def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, tau: float) -> None:
     """In-place exponential moving average update: `ema <- tau * ema + (1 - tau) * model`."""
     alpha = 1.0 - float(tau)
+    ema_params = list(ema_model.parameters())
+    src_params = list(model.parameters())
+    if not ema_params:
+        return
     with torch.no_grad():
-        for p_ema, p in zip(ema_model.parameters(), model.parameters()):
-            p_ema.lerp_(p, alpha)
+        torch._foreach_lerp_(ema_params, src_params, alpha)
+
+
+@torch.no_grad()
+def _precompute_frozen_policy(
+    model: torch.nn.Module,
+    obs_dev: torch.Tensor | StructuredObs,
+    batch_size: int,
+    use_amp: bool,
+    *,
+    compiled_model: torch.nn.Module | None = None,
+    indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run a frozen reference policy (`magnet_agent` or specialist teacher) once per update
+    over the rollout rows, avoiding 4x redundant forwards across PPO epochs."""
+    fwd = model if compiled_model is None else compiled_model
+    is_struct = isinstance(obs_dev, StructuredObs)
+    use_tuple = compiled_model is not None and is_struct
+    total = len(obs_dev) if indices is None else int(indices.numel())
+    logits_parts: list[torch.Tensor] = []
+    pair_parts: list[torch.Tensor] = []
+    step = max(1, int(batch_size))
+    for start in range(0, total, step):
+        end = min(total, start + step)
+        if indices is None:
+            sl = slice(start, end)
+            sub = obs_dev.index(sl) if is_struct else obs_dev[sl]
+        else:
+            idx = indices[start:end]
+            sub = obs_dev.index(idx) if is_struct else obs_dev[idx]
+        inp = sub.as_tuple() if use_tuple else sub
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            lg, _, pr = fwd(inp)
+        logits_parts.append(lg.float())
+        pair_parts.append(pr.float())
+    return torch.cat(logits_parts, dim=0), torch.cat(pair_parts, dim=0)
+
+
+def ht_select_rows(
+    adv_np: np.ndarray,
+    top_frac: float = 0.35,
+    low_frac: float = 0.25,
+    *,
+    generator: torch.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stratified without-replacement Horvitz-Thompson row selection by `|adv|`.
+
+    Keeps the top `top_frac` rows deterministically (weight `1.0`) and samples `low_frac` of the
+    remaining rows uniformly without replacement (weight `n_low / k_low = 1 / p_low`). Always
+    preserves exact weight conservation `sum(weights) == len(adv_np)` and unbiased gradients.
+    """
+    n = len(adv_np)
+    if n == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+    if not (0.0 <= top_frac <= 1.0):
+        raise ValueError(f"ht_top_frac must be in [0, 1], got {top_frac}")
+    if not (0.0 <= low_frac <= 1.0) or (top_frac < 1.0 and low_frac <= 0.0):
+        raise ValueError(
+            f"ht_low_frac must be in (0, 1] when ht_top_frac < 1.0 (got {low_frac}); "
+            "zero inclusion probability breaks Horvitz-Thompson unbiasedness"
+        )
+    k_top = min(n, max(0, round(top_frac * n)))
+    n_low = n - k_top
+    if n_low == 0 or low_frac >= 1.0:
+        return np.arange(n, dtype=np.int64), np.ones(n, dtype=np.float32)
+    k_low = min(n_low, max(1, round(low_frac * n_low)))
+    if k_low >= n_low:
+        return np.arange(n, dtype=np.int64), np.ones(n, dtype=np.float32)
+    order = np.argsort(-np.abs(adv_np), kind="mergesort")
+    top_idx = order[:k_top]
+    low_pool = order[k_top:]
+    perm_low = torch.randperm(n_low, generator=generator)[:k_low].numpy()
+    low_idx = low_pool[perm_low]
+    keep_idx = np.concatenate([top_idx, low_idx]).astype(np.int64, copy=False)
+    weights = np.empty(len(keep_idx), dtype=np.float32)
+    weights[:k_top] = 1.0
+    weights[k_top:] = float(n_low) / float(k_low)
+    return keep_idx, weights
 
 
 def ppo_update(
@@ -382,53 +585,143 @@ def ppo_update(
     priv_critic: torch.nn.Module | None = None,
     priv_opt: torch.optim.Optimizer | None = None,
     apply_preview_reg: bool = True,
+    compiled_agent: torch.nn.Module | None = None,
+    compiled_magnet: torch.nn.Module | None = None,
+    compiled_priv_critic: torch.nn.Module | None = None,
+    timings: dict[str, float] | None = None,
 ) -> dict:
+    t_prep0 = time.perf_counter()
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
-    use_priv = bool(priv_critic is not None and priv_opt is not None and len(roll.priv_struct) == len(roll))
+    use_ht = bool(cfg.ht_subsample)
+    fwd_agent = agent if compiled_agent is None else compiled_agent
+    fwd_priv = priv_critic if compiled_priv_critic is None else compiled_priv_critic
+    n_full = len(roll)
+    use_priv = bool(priv_critic is not None and priv_opt is not None and len(roll.priv_struct) == n_full)
     adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda, use_priv=use_priv)
-    comps_np, n_np = pad_choices(roll.comps)
-    if roll.struct:
-        obs_dev: torch.Tensor | StructuredObs = StructuredObs.stack(roll.struct).to(dev)
+
+    aux_full_totals: dict[str, float] | None = None
+    keep_idx: np.ndarray | None = None
+    ht_w: torch.Tensor | None = None
+    if use_ht:
+        # Critical HT invariant: z-score advantages ONCE over the full N-row rollout (never per-minibatch).
+        adv_std = float(np.std(adv_np))
+        adv_work = ((adv_np - float(np.mean(adv_np))) / (adv_std + 1e-8)).astype(np.float32)
+        aux_full_totals = roll.targets.valid_totals() if roll.targets is not None else None
+        keep_idx, ht_w_np = ht_select_rows(adv_work, cfg.ht_top_frac, cfg.ht_low_frac)
+        ht_w = torch.from_numpy(ht_w_np).to(dev)
+        n_kept = len(keep_idx)
+        comps_np, n_np = pad_choices([roll.comps[i] for i in keep_idx])
+        if roll.struct:
+            s_batch = roll.struct.to_batch() if isinstance(roll.struct, _ChunkedStructList) else StructuredObs.stack(roll.struct)
+            obs_dev: torch.Tensor | StructuredObs = s_batch.slice_rows(keep_idx).to(dev)
+        else:
+            obs_dev = torch.from_numpy(np.stack([roll.obs[i] for i in keep_idx])).to(dev)
+        if use_priv:
+            p_batch = (
+                roll.priv_struct.to_batch()
+                if isinstance(roll.priv_struct, _ChunkedStructList)
+                else StructuredObs.stack(roll.priv_struct)
+            )
+            priv_obs_dev: StructuredObs | None = p_batch.slice_rows(keep_idx).to(dev)
+        else:
+            priv_obs_dev = None
+        action = torch.tensor([roll.action[i] for i in keep_idx], device=dev)
+        old_logp = torch.tensor([roll.logp[i] for i in keep_idx], device=dev)
+        adv = torch.from_numpy(adv_work[keep_idx]).to(dev)
+        ret = torch.from_numpy(ret_np[keep_idx]).to(dev)
+        targets = roll.targets.slice_rows(keep_idx).to(dev) if roll.targets is not None else None
+        team_arch_work = [roll.team_arch[i] for i in keep_idx] if roll.team_arch else []
     else:
-        obs_dev = torch.from_numpy(np.stack(roll.obs)).to(dev)
-    priv_obs_dev = StructuredObs.stack(roll.priv_struct).to(dev) if use_priv else None
+        n_kept = n_full
+        comps_np, n_np = pad_choices(roll.comps)
+        if roll.struct:
+            s_batch = roll.struct.to_batch() if isinstance(roll.struct, _ChunkedStructList) else StructuredObs.stack(roll.struct)
+            obs_dev = s_batch.to(dev)
+        else:
+            obs_dev = torch.from_numpy(np.stack(roll.obs)).to(dev)
+        if use_priv:
+            p_batch = (
+                roll.priv_struct.to_batch()
+                if isinstance(roll.priv_struct, _ChunkedStructList)
+                else StructuredObs.stack(roll.priv_struct)
+            )
+            priv_obs_dev = p_batch.to(dev)
+        else:
+            priv_obs_dev = None
+        action = torch.tensor(roll.action, device=dev)
+        old_logp = torch.tensor(roll.logp, device=dev)
+        adv, ret = torch.from_numpy(adv_np).to(dev), torch.from_numpy(ret_np).to(dev)
+        targets = roll.targets.to(dev) if roll.targets is not None else None
+        team_arch_work = roll.team_arch
+
+    is_tp_np = is_preview_mask(comps_np, n_np)
     comps, n_legal = torch.from_numpy(comps_np).to(dev), torch.from_numpy(n_np).to(dev)
-    is_tp_all = is_preview_mask(comps, n_legal)
-    action = torch.tensor(roll.action, device=dev)
-    old_logp = torch.tensor(roll.logp, device=dev)
-    adv, ret = torch.from_numpy(adv_np).to(dev), torch.from_numpy(ret_np).to(dev)
-    targets = roll.targets.to(dev) if roll.targets is not None else None
+    is_tp_all = torch.from_numpy(is_tp_np).to(dev)
     v_mode = str(getattr(agent.config, "value_mode", "scalar"))
     v_loss_type = str(cfg.value_loss).lower().strip()
     v_scale = 0.5 if v_loss_type in ("mse", "huber") else 1.0
     clip_high = cfg.clip_high or cfg.clip
 
-    active_arch_masks: dict[str, torch.Tensor] = {}
+    # Precompute frozen magnet & specialist teacher logits/pairs once per update (4 epochs -> 1 pass;
+    # under --ht-subsample, only over the M kept rows).
+    mag_logits_all = mag_pair_all = None
+    if magnet_agent is not None and magnet_coef > 0.0 and n_kept > 0:
+        mag_logits_all, mag_pair_all = _precompute_frozen_policy(
+            magnet_agent, obs_dev, cfg.minibatch, use_amp, compiled_model=compiled_magnet,
+        )
+
+    active_arch_np: dict[str, np.ndarray] = {}
+    arch_cache: dict[str, tuple[np.ndarray, torch.Tensor, torch.Tensor]] = {}
     spec_guided_rows = 0
     if specialist_teachers and specialist_kl_coef > 0.0 and roll.team_arch:
-        for arch in specialist_teachers:
-            mask_np = np.fromiter((a == arch for a in roll.team_arch), dtype=np.bool_, count=len(roll))
-            cnt = int(mask_np.sum())
-            if cnt > 0:
-                active_arch_masks[arch] = torch.from_numpy(mask_np).to(dev)
-                spec_guided_rows += cnt
+        for arch, teacher in specialist_teachers.items():
+            full_cnt = sum(1 for a in roll.team_arch if a == arch)
+            spec_guided_rows += full_cnt
+            mask_np = np.fromiter((a == arch for a in team_arch_work), dtype=np.bool_, count=n_kept)
+            idx_np = np.flatnonzero(mask_np)
+            if len(idx_np) > 0:
+                active_arch_np[arch] = mask_np
+                row_to_cache = np.full(n_kept, -1, dtype=np.int64)
+                row_to_cache[idx_np] = np.arange(len(idx_np), dtype=np.int64)
+                t_lg, t_pr = _precompute_frozen_policy(
+                    teacher, obs_dev, cfg.minibatch, use_amp,
+                    indices=torch.from_numpy(idx_np).to(dev),
+                )
+                arch_cache[arch] = (row_to_cache, t_lg, t_pr)
 
-    stats: dict[str, list[float]] = {"policy_loss": [], "value_loss": [], "entropy": [], "approx_kl": [],
-                                     "clip_frac": []}
-    n, epochs = len(roll), 0
+    t_grad0 = time.perf_counter()
+    if timings is not None:
+        timings["wf_prep_s"] = t_grad0 - t_prep0
+
+    stats_t: dict[str, list[torch.Tensor]] = {
+        "policy_loss": [], "value_loss": [], "entropy": [], "approx_kl": [], "clip_frac": [],
+    }
+    epochs = 0
+    is_struct_obs = isinstance(obs_dev, StructuredObs)
+    use_agent_tuple = compiled_agent is not None and is_struct_obs
+    use_priv_tuple = compiled_priv_critic is not None
     # Even minibatches of about --minibatch decisions, so no short leftover one gets a full step.
-    chunks = max(1, round(n / cfg.minibatch))
+    chunks = max(1, round(n_kept / cfg.minibatch))
     for epochs in range(1, cfg.epochs + 1):
-        kls = []
-        for mb in torch.randperm(n, device=dev).tensor_split(chunks):
-            width = int(n_legal[mb].max())
-            obs_mb = obs_dev.index(mb) if isinstance(obs_dev, StructuredObs) else obs_dev[mb]
+        kls_t: list[torch.Tensor] = []
+        for mb_cpu in torch.randperm(n_kept).tensor_split(chunks):
+            mb_np = mb_cpu.numpy()
+            m_mb = len(mb_np)
+            denom_scale = m_mb / max(n_kept, 1)
+            ht_denom = n_full * denom_scale
+            width = int(n_np[mb_np].max())
+            has_tp = bool(is_tp_np[mb_np].any())
+            has_bat = bool((~is_tp_np[mb_np]).any())
+            mb = mb_cpu.to(dev)
+            w_mb = ht_w[mb] if ht_w is not None else None
+            obs_mb = obs_dev.index(mb) if is_struct_obs else obs_dev[mb]
+            agent_inp = obs_mb.as_tuple() if use_agent_tuple else obs_mb
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is None:
-                    logits, value, pair, v_raw = agent(obs_mb, return_v_logits=True)
+                    logits, value, pair, v_raw = fwd_agent(agent_inp, return_v_logits=True)
                 else:
-                    logits, value, pair, aux_out, v_raw = agent(obs_mb, aux=True, return_v_logits=True)
+                    logits, value, pair, aux_out, v_raw = fwd_agent(agent_inp, aux=True, return_v_logits=True)
             logits, value, pair, v_raw = logits.float(), value.float(), pair.float(), v_raw.float()
             if targets is not None:
                 aux_out = {k: v.float() for k, v in aux_out.items()}
@@ -437,82 +730,128 @@ def ppo_update(
             logp = logp_all.gather(1, action[mb].unsqueeze(1)).squeeze(1)
             is_tp = is_tp_all[mb]
             ent_row = masked_entropy(logp_all)
-            entropy = ent_row.mean()
             log_ratio = logp - old_logp[mb]
             ratio = log_ratio.exp()
             a = adv[mb]
-            a = (a - a.mean()) / (a.std(correction=0) + 1e-8)  # correction=0: finite for 1 decision
-            policy_loss = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + clip_high) * a).mean()
-            value_loss = v_scale * compute_value_loss(
+            if not use_ht:
+                a = (a - a.mean()) / (a.std(correction=0) + 1e-8)  # correction=0: finite for 1 decision
+            pol_row = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + clip_high) * a)
+            val_row = compute_value_loss(
                 v_raw, ret[mb],
                 loss_type=v_loss_type, value_mode=v_mode,
                 huber_delta=cfg.huber_delta, sigma_ratio=cfg.hl_gauss_sigma,
-            ).mean()
-            if apply_preview_reg and cfg.preview_ent_coef > 0.0:
-                ent_w = torch.where(is_tp, cfg.preview_ent_coef, cfg.ent_coef)
-                ent_bonus = (ent_w * ent_row).mean()
+            )
+            if w_mb is not None:
+                entropy = (w_mb * ent_row).sum() / ht_denom
+                policy_loss = (w_mb * pol_row).sum() / ht_denom
+                value_loss = v_scale * (w_mb * val_row).sum() / ht_denom
+                if apply_preview_reg and cfg.preview_ent_coef > 0.0:
+                    ent_w = torch.where(is_tp, cfg.preview_ent_coef, cfg.ent_coef)
+                    ent_bonus = (w_mb * ent_w * ent_row).sum() / ht_denom
+                else:
+                    ent_bonus = cfg.ent_coef * entropy
             else:
-                ent_bonus = cfg.ent_coef * entropy
+                entropy = ent_row.mean()
+                policy_loss = pol_row.mean()
+                value_loss = v_scale * val_row.mean()
+                if apply_preview_reg and cfg.preview_ent_coef > 0.0:
+                    ent_w = torch.where(is_tp, cfg.preview_ent_coef, cfg.ent_coef)
+                    ent_bonus = (ent_w * ent_row).mean()
+                else:
+                    ent_bonus = cfg.ent_coef * entropy
             loss = policy_loss + cfg.vf_coef * value_loss - ent_bonus
             if cfg.floor_coef > 0.0:
-                floor_kl = uniform_kl(logp_all).mean()
+                floor_row = uniform_kl(logp_all)
+                floor_kl = (w_mb * floor_row).sum() / ht_denom if w_mb is not None else floor_row.mean()
                 loss = loss + cfg.floor_coef * floor_kl
-                stats.setdefault("floor_kl", []).append(floor_kl.item())
-            if magnet_agent is not None and magnet_coef > 0.0:
+                stats_t.setdefault("floor_kl", []).append(floor_kl.detach())
+            if mag_logits_all is not None and mag_pair_all is not None and magnet_agent is not None:
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        m_logits, _, m_pair = magnet_agent(obs_mb)
                     m_scores = choice_logits(
-                        m_logits.float(), comps[mb, :width], n_legal[mb], m_pair.float(), magnet_agent.pair_emb,
+                        mag_logits_all[mb], comps[mb, :width], n_legal[mb],
+                        mag_pair_all[mb], magnet_agent.pair_emb,
                     )
                     m_logp = torch.log_softmax(m_scores, 1)
                 legal_m = torch.isfinite(logp_all)
                 p_cur = torch.where(legal_m, logp_all.exp(), 0.0)
                 kl_diff = torch.where(legal_m, logp_all - m_logp, 0.0)
                 kl_row = (p_cur * kl_diff).sum(dim=1)
-                magnet_kl = kl_row.mean()
-                if apply_preview_reg and cfg.preview_magnet_mult != 1.0:
-                    kl_w = torch.where(is_tp, cfg.preview_magnet_mult, 1.0)
-                    loss = loss + magnet_coef * (kl_w * kl_row).mean()
+                if w_mb is not None:
+                    magnet_kl = (w_mb * kl_row).sum() / ht_denom
+                    if apply_preview_reg and cfg.preview_magnet_mult != 1.0:
+                        kl_w = torch.where(is_tp, cfg.preview_magnet_mult, 1.0)
+                        loss = loss + magnet_coef * (w_mb * kl_w * kl_row).sum() / ht_denom
+                    else:
+                        loss = loss + magnet_coef * magnet_kl
+                    stats_t.setdefault("magnet_kl", []).append(magnet_kl.detach())
+                    if has_tp:
+                        w_tp = w_mb[is_tp]
+                        stats_t.setdefault("preview_magnet_kl", []).append(
+                            ((w_tp * kl_row[is_tp]).sum() / w_tp.sum().clamp_min(1e-8)).detach()
+                        )
+                    if has_bat:
+                        w_bat = w_mb[~is_tp]
+                        stats_t.setdefault("battle_magnet_kl", []).append(
+                            ((w_bat * kl_row[~is_tp]).sum() / w_bat.sum().clamp_min(1e-8)).detach()
+                        )
                 else:
-                    loss = loss + magnet_coef * magnet_kl
-                stats.setdefault("magnet_kl", []).append(magnet_kl.item())
-                if is_tp.any():
-                    stats.setdefault("preview_magnet_kl", []).append(kl_row[is_tp].mean().item())
-                if (~is_tp).any():
-                    stats.setdefault("battle_magnet_kl", []).append(kl_row[~is_tp].mean().item())
-            if active_arch_masks and specialist_teachers is not None:
-                mb_len = max(len(mb), 1)
-                for arch, mask_all in active_arch_masks.items():
-                    sub_pos = torch.nonzero(mask_all[mb], as_tuple=False).squeeze(1)
-                    if sub_pos.numel() == 0:
+                    magnet_kl = kl_row.mean()
+                    if apply_preview_reg and cfg.preview_magnet_mult != 1.0:
+                        kl_w = torch.where(is_tp, cfg.preview_magnet_mult, 1.0)
+                        loss = loss + magnet_coef * (kl_w * kl_row).mean()
+                    else:
+                        loss = loss + magnet_coef * magnet_kl
+                    stats_t.setdefault("magnet_kl", []).append(magnet_kl.detach())
+                    if has_tp:
+                        stats_t.setdefault("preview_magnet_kl", []).append(kl_row[is_tp].mean().detach())
+                    if has_bat:
+                        stats_t.setdefault("battle_magnet_kl", []).append(kl_row[~is_tp].mean().detach())
+            if active_arch_np and specialist_teachers is not None:
+                mb_len = max(m_mb, 1)
+                for arch, mask_np in active_arch_np.items():
+                    sub_pos_np = np.flatnonzero(mask_np[mb_np])
+                    if len(sub_pos_np) == 0:
                         continue
+                    mb_sub_np = mb_np[sub_pos_np]
+                    w_sub = int(n_np[mb_sub_np].max())
+                    sub_pos = torch.from_numpy(sub_pos_np).to(dev)
                     mb_sub = mb[sub_pos]
-                    w_sub = int(n_legal[mb_sub].max())
-                    obs_sub = obs_dev.index(mb_sub) if isinstance(obs_dev, StructuredObs) else obs_dev[mb_sub]
+                    row_to_cache, t_lg_all, t_pr_all = arch_cache[arch]
+                    cache_idx = torch.from_numpy(row_to_cache[mb_sub_np]).to(dev)
                     teacher = specialist_teachers[arch]
                     with torch.no_grad():
-                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                            t_logits, _, t_pair = teacher(obs_sub)
                         t_scores = choice_logits(
-                            t_logits.float(), comps[mb_sub, :w_sub], n_legal[mb_sub], t_pair.float(), teacher.pair_emb,
+                            t_lg_all[cache_idx], comps[mb_sub, :w_sub], n_legal[mb_sub],
+                            t_pr_all[cache_idx], teacher.pair_emb,
                         )
                         t_logp = torch.log_softmax(t_scores, 1)
                     cur_logp_sub = logp_all[sub_pos, :w_sub]
                     legal_s = torch.isfinite(cur_logp_sub) & torch.isfinite(t_logp)
                     p_teacher = torch.where(legal_s, t_logp.exp(), 0.0)
                     kl_diff_s = torch.where(legal_s, t_logp - cur_logp_sub, 0.0)
-                    spec_kl = (p_teacher * kl_diff_s).sum(dim=1).mean()
-                    # Scale by (|sub| / |mb|) so per-decision KL weight equals `specialist_kl_coef`
-                    # independent of minibatch size or archetype prevalence.
-                    loss = loss + (specialist_kl_coef * (sub_pos.numel() / mb_len)) * spec_kl
-                    stats.setdefault("spec_kl", []).append(spec_kl.item())
-                    stats.setdefault(f"spec_kl_{arch}", []).append(spec_kl.item())
+                    spec_kl_row = (p_teacher * kl_diff_s).sum(dim=1)
+                    if w_mb is not None:
+                        w_arch = w_mb[sub_pos]
+                        loss = loss + specialist_kl_coef * (w_arch * spec_kl_row).sum() / ht_denom
+                        spec_kl = (w_arch * spec_kl_row).sum() / w_arch.sum().clamp_min(1e-8)
+                    else:
+                        spec_kl = spec_kl_row.mean()
+                        # Scale by (|sub| / |mb|) so per-decision KL weight equals `specialist_kl_coef`
+                        # independent of minibatch size or archetype prevalence.
+                        loss = loss + (specialist_kl_coef * (len(sub_pos_np) / mb_len)) * spec_kl
+                    stats_t.setdefault("spec_kl", []).append(spec_kl.detach())
+                    stats_t.setdefault(f"spec_kl_{arch}", []).append(spec_kl.detach())
             if targets is not None:
-                aux = auxiliary.losses(aux_out, {k: v[mb] for k, v in targets.items()})
+                aux = auxiliary.losses(
+                    aux_out,
+                    {k: v[mb] for k, v in targets.items()},
+                    row_weights=w_mb,
+                    denom_scale=denom_scale,
+                    full_totals=aux_full_totals,
+                )
                 loss = loss + cfg.aux_coef * auxiliary.total(aux)
                 for k, v in aux.items():
-                    stats.setdefault(f"aux_{k}", []).append(v.item())
+                    stats_t.setdefault(f"aux_{k}", []).append(v.detach())
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -521,40 +860,67 @@ def ppo_update(
 
             if use_priv and priv_critic is not None and priv_opt is not None and priv_obs_dev is not None:
                 priv_mb = priv_obs_dev.index(mb)
+                priv_inp = priv_mb.as_tuple() if use_priv_tuple else priv_mb
                 pv_mode = str(getattr(priv_critic.config, "value_mode", "scalar"))
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    _, _, _, pv_raw = priv_critic(priv_mb, return_v_logits=True)
-                priv_vloss = v_scale * compute_value_loss(
+                    _, _, _, pv_raw = fwd_priv(priv_inp, return_v_logits=True)
+                priv_vrow = compute_value_loss(
                     pv_raw.float(), ret[mb],
                     loss_type=v_loss_type, value_mode=pv_mode,
                     huber_delta=cfg.huber_delta, sigma_ratio=cfg.hl_gauss_sigma,
-                ).mean()
+                )
+                priv_vloss = (
+                    v_scale * (w_mb * priv_vrow).sum() / ht_denom
+                    if w_mb is not None
+                    else v_scale * priv_vrow.mean()
+                )
                 priv_opt.zero_grad(set_to_none=True)
                 priv_vloss.backward()
                 torch.nn.utils.clip_grad_norm_(priv_critic.parameters(), cfg.max_grad_norm)
                 priv_opt.step()
-                stats.setdefault("priv_vloss", []).append(priv_vloss.item())
+                stats_t.setdefault("priv_vloss", []).append(priv_vloss.detach())
 
             with torch.no_grad():
                 kl_row_ppo = (ratio - 1) - log_ratio
-                kl = kl_row_ppo.mean().item()
-                kls.append(kl)
-                stats["approx_kl"].append(kl)
                 clipped = (1 - ratio > cfg.clip) | (ratio - 1 > clip_high)
-                stats["clip_frac"].append(clipped.float().mean().item())
-                if is_tp.any():
-                    stats.setdefault("preview_entropy", []).append(ent_row[is_tp].mean().item())
-                    stats.setdefault("preview_approx_kl", []).append(kl_row_ppo[is_tp].mean().item())
-                if (~is_tp).any():
-                    stats.setdefault("battle_entropy", []).append(ent_row[~is_tp].mean().item())
-            stats["policy_loss"].append(policy_loss.item())
-            stats["value_loss"].append(value_loss.item())
-            stats["entropy"].append(entropy.item())
-        if np.mean(kls) > cfg.target_kl:
+                if w_mb is not None:
+                    kl_mean = (w_mb * kl_row_ppo).sum() / ht_denom
+                    clip_mean = (w_mb * clipped.float()).sum() / ht_denom
+                    if has_tp:
+                        w_tp = w_mb[is_tp]
+                        w_tp_sum = w_tp.sum().clamp_min(1e-8)
+                        stats_t.setdefault("preview_entropy", []).append((w_tp * ent_row[is_tp]).sum() / w_tp_sum)
+                        stats_t.setdefault("preview_approx_kl", []).append((w_tp * kl_row_ppo[is_tp]).sum() / w_tp_sum)
+                    if has_bat:
+                        w_bat = w_mb[~is_tp]
+                        stats_t.setdefault("battle_entropy", []).append(
+                            (w_bat * ent_row[~is_tp]).sum() / w_bat.sum().clamp_min(1e-8)
+                        )
+                else:
+                    kl_mean = kl_row_ppo.mean()
+                    clip_mean = clipped.float().mean()
+                    if has_tp:
+                        stats_t.setdefault("preview_entropy", []).append(ent_row[is_tp].mean())
+                        stats_t.setdefault("preview_approx_kl", []).append(kl_row_ppo[is_tp].mean())
+                    if has_bat:
+                        stats_t.setdefault("battle_entropy", []).append(ent_row[~is_tp].mean())
+                kls_t.append(kl_mean)
+                stats_t["approx_kl"].append(kl_mean)
+                stats_t["clip_frac"].append(clip_mean)
+            stats_t["policy_loss"].append(policy_loss.detach())
+            stats_t["value_loss"].append(value_loss.detach())
+            stats_t["entropy"].append(entropy.detach())
+        if float(torch.stack(kls_t).mean().item()) > cfg.target_kl:
             break
-    out = {k: float(np.mean(v)) for k, v in stats.items()}
+    if timings is not None:
+        timings["wf_grad_s"] = time.perf_counter() - t_grad0
+    keys_s = list(stats_t.keys())
+    means_s = torch.stack([torch.stack(stats_t[k]).float().mean() for k in keys_s]).cpu().tolist()
+    out = {k: float(v) for k, v in zip(keys_s, means_s)}
+    if use_ht:
+        out["ht_kept_frac"] = n_kept / max(n_full, 1)
     if specialist_teachers and specialist_kl_coef > 0.0:
-        out["spec_frac"] = spec_guided_rows / max(n, 1)
+        out["spec_frac"] = spec_guided_rows / max(n_full, 1)
     var = float(np.var(ret_np))
     out["explained_var"] = 1 - float(np.var(ret_np - np.asarray(roll.value))) / var if var > 0 else 0.0
     out["val_bce"] = compute_static_bce(torch.tensor(roll.value), torch.from_numpy(ret_np))
@@ -950,6 +1316,12 @@ def parse_args() -> Config:
         ap.error("--floor-coef must be >= 0")
     if cfg.clip_high and cfg.clip_high < cfg.clip:
         ap.error("--clip-high must be 0 (same as --clip) or >= --clip")
+    if not (0.0 <= cfg.ht_top_frac <= 1.0):
+        ap.error("--ht-top-frac must be in [0, 1]")
+    if not (0.0 <= cfg.ht_low_frac <= 1.0):
+        ap.error("--ht-low-frac must be in [0, 1]")
+    if cfg.ht_subsample and cfg.ht_top_frac < 1.0 and cfg.ht_low_frac <= 0.0:
+        ap.error("--ht-low-frac must be > 0 when --ht-subsample is enabled and --ht-top-frac < 1.0")
     if cfg.preview_ent_coef < 0.0:
         ap.error("--preview-ent-coef must be >= 0")
     if cfg.preview_magnet_mult < 0.0:
@@ -1027,7 +1399,7 @@ def main() -> None:
         hl_gauss_sigma=cfg.hl_gauss_sigma,
     ))
     agent = agent.to(cfg.device)
-    opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
+    opt = make_adam(agent.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
 
     priv_critic: torch.nn.Module | None = None
     priv_opt: torch.optim.Optimizer | None = None
@@ -1057,7 +1429,7 @@ def main() -> None:
             value_bins=cfg.value_bins,
             hl_gauss_sigma=cfg.hl_gauss_sigma,
         )).to(cfg.device)
-        priv_opt = torch.optim.Adam(priv_critic.parameters(), lr=cfg.lr, eps=1e-5)
+        priv_opt = make_adam(priv_critic.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
         log(f"Omniscient Critic enabled: {sum(p.numel() for p in priv_critic.parameters()):,} params "
             f"(d={priv_d}, world_stats=True, value_loss={cfg.value_loss})")
     if cfg.arch == "transformer":
@@ -1112,7 +1484,19 @@ def main() -> None:
         else None
     )
 
-    learner = PolicyPlayer(agent, cfg.device, amp=use_amp)
+    compiled_agent, compile_active = maybe_compile(agent, enabled=cfg.compile, device=cfg.device)
+    compiled_priv_critic: torch.nn.Module | None = None
+    if priv_critic is not None and compile_active:
+        compiled_priv_critic, _ = maybe_compile(priv_critic, enabled=True, device=cfg.device)
+    if compile_active:
+        log("Runtime: torch.compile(dynamic=True) enabled on CUDA (fused Adam)")
+    elif cfg.compile and torch.device(cfg.device).type == "cuda":
+        log("Runtime: torch.compile skipped (Triton not installed); fused Adam active")
+
+    learner = PolicyPlayer(
+        agent, cfg.device, amp=use_amp,
+        forward_model=compiled_agent if compile_active else None,
+    )
     league = None
     if cfg.opponent == "league":
         league = League(
@@ -1203,10 +1587,13 @@ def main() -> None:
     )
     previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
     magnet_agent: torch.nn.Module | None = None
+    compiled_magnet: torch.nn.Module | None = None
     if cfg.magnet_coef > 0.0:
         magnet_agent = copy.deepcopy(agent).eval()
         for p in magnet_agent.parameters():
             p.requires_grad_(False)
+        if compile_active:
+            compiled_magnet, _ = maybe_compile(magnet_agent, enabled=True, device=cfg.device)
         log(f"Dynamic damping enabled: magnet_coef={cfg.magnet_coef}->{cfg.magnet_coef_end}, tau={cfg.magnet_tau}")
     if cfg.preview_ent_coef > 0.0 or cfg.preview_magnet_mult != 1.0 or cfg.league_preview_temp != 1.0:
         log(
@@ -1216,8 +1603,14 @@ def main() -> None:
         )
     if cfg.floor_coef > 0.0 or cfg.clip_high > 0.0:
         log(f"Move variety: floor_coef={cfg.floor_coef}, clip=-{cfg.clip}/+{cfg.clip_high or cfg.clip}")
+    if cfg.ht_subsample:
+        est_kept = cfg.ht_top_frac + (1.0 - cfg.ht_top_frac) * cfg.ht_low_frac
+        log(f"Horvitz-Thompson subsampling enabled: top={cfg.ht_top_frac:.0%}, low={cfg.ht_low_frac:.0%} "
+            f"(~{est_kept:.1%} rows/update)")
     total_decisions = 0
     t_start = time.perf_counter()
+    gc_frozen = False
+    last_gc_sweep = t_start
 
     for update in range(1, cfg.updates + 1):
         frac = (update - 1) / max(cfg.updates - 1, 1)
@@ -1236,8 +1629,14 @@ def main() -> None:
         if priv_opt is not None:
             for group in priv_opt.param_groups:
                 group["lr"] = lr
+        wf: dict[str, float] = {}
         t0 = time.perf_counter()
-        roll, stats = collect(arena, learner, cfg, priv_critic=priv_critic)
+        roll, stats = collect(
+            arena, learner, cfg,
+            priv_critic=priv_critic,
+            compiled_priv_critic=compiled_priv_critic,
+            timings=wf,
+        )
         t1 = time.perf_counter()
         stats |= ppo_update(
             agent, opt, roll, cfg,
@@ -1245,6 +1644,10 @@ def main() -> None:
             specialist_teachers=specialist_teachers if spec_kl_t > 0.0 else None,
             specialist_kl_coef=spec_kl_t,
             priv_critic=priv_critic, priv_opt=priv_opt,
+            compiled_agent=compiled_agent if compile_active else None,
+            compiled_magnet=compiled_magnet,
+            compiled_priv_critic=compiled_priv_critic,
+            timings=wf,
         )
         if magnet_agent is not None:
             update_ema(magnet_agent, agent, cfg.magnet_tau)
@@ -1253,6 +1656,7 @@ def main() -> None:
             stats["spec_kl_coef"] = spec_kl_t
         t2 = time.perf_counter()
         total_decisions += len(roll)
+        stats |= wf
         stats |= {"update": update, "lr": lr, "decisions": len(roll), "total_decisions": total_decisions,
                   "collect_s": t1 - t0, "train_s": t2 - t1, "elapsed_s": t2 - t_start}
 
@@ -1343,6 +1747,9 @@ def main() -> None:
             previous = copy.deepcopy(agent)
 
         if is_save or is_eval or is_tourney:
+            assert_model_finite(agent, "agent")
+            if priv_critic is not None:
+                assert_model_finite(priv_critic, "priv_critic")
             extra = {"update": update, "engine_commit": commit, "run": cfg.run}
             if is_save or is_tourney:
                 save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
@@ -1468,6 +1875,28 @@ def main() -> None:
                     prev_field=arena.field, base_slice=base_slice,
                 )
             log(f"Refreshed training team pool & mutations after update {update} ({time.perf_counter() - t_ref:.2f}s)")
+            if gc_frozen:
+                gc.unfreeze()
+                gc.collect()
+                gc.freeze()
+                last_gc_sweep = time.perf_counter()
+
+        if cfg.gc_freeze:
+            now_gc = time.perf_counter()
+            if not gc_frozen:
+                gc.collect()
+                gc.freeze()
+                t0_gc, t1_gc, _ = gc.get_threshold()
+                gc.set_threshold(t0_gc, t1_gc, 1 << 30)
+                gc_frozen = True
+                last_gc_sweep = now_gc
+            elif now_gc - last_gc_sweep >= 1800.0:
+                gc.unfreeze()
+                gc.collect()
+                gc.freeze()
+                last_gc_sweep = now_gc
+    if gc_frozen:
+        gc.unfreeze()
     log(f"Done: {total_decisions:,} decisions in {time.perf_counter() - t_start:,.0f} s; checkpoints in {run_dir}")
 
 

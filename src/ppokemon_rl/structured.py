@@ -318,6 +318,18 @@ class StructuredObs:
         )
 
     @staticmethod
+    def concat(items: list["StructuredObs"]) -> "StructuredObs":
+        if len(items) == 1:
+            return items[0]
+        return StructuredObs(
+            np.concatenate([x.field for x in items], axis=0),
+            np.concatenate([x.mon_ids for x in items], axis=0),
+            np.concatenate([x.mon_feats for x in items], axis=0),
+            np.concatenate([x.history for x in items], axis=0),
+            np.concatenate([x.extra for x in items], axis=0),
+        )
+
+    @staticmethod
     def zeros(batch_shape: tuple[int, ...], device: str | torch.device | None = None) -> "StructuredObs":
         if device is None:
             return StructuredObs(
