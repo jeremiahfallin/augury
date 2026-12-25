@@ -35,7 +35,7 @@ from ppokemon_rl.ppo import (
 from ppokemon_rl.teams import build_team_pool
 from ppokemon_rl.value_loss import value_mode_for_loss
 from ppokemon_rl.structured import FIELD_DIM, StructuredObs
-from ppokemon_rl.transformer import LoopedEntityTransformer, TransformerBlock
+from ppokemon_rl.transformer import LoopedEntityTransformer, TransformerBlock, frozen_inference_tables
 
 
 @pytest.mark.parametrize("loop_rank", [0, 4])
@@ -430,3 +430,83 @@ def test_ht_subsampling_gradient_unbiasedness_all_losses():
     assert 0.45 <= st["ht_kept_frac"] <= 0.60
     assert all(np.isfinite(v) for v in st.values())
     assert any(not torch.equal(a, b) for a, b in zip(before, agent.parameters()))
+
+
+@pytest.mark.parametrize("species_mode", ["legacy", "movepool"])
+def test_frozen_static_tables_and_league_precomputed_tables_parity(species_mode: str):
+    """Frozen MoveEncoder/movepool table caching in LoopedEntityTransformer & League must match
+    uncached eager forward exactly, clear on exit, and never engage under grad."""
+    torch.manual_seed(31)
+    net_a = LoopedEntityTransformer(AgentConfig(
+        arch="transformer", d_model=64, n_heads=4, prelude_layers=1, core_layers=1, loops=1,
+        pair_dim=8, cts=True, species_mode=species_mode,
+    )).eval()
+    net_b = copy.deepcopy(net_a)
+    with torch.no_grad():
+        for p in net_b.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+
+    obs = StructuredObs.zeros((3,))
+    obs.mon_ids[:, 0:6, 0] = np.arange(1, 7)
+    obs.mon_ids[:, 0:6, 3:7] = np.arange(1, 25).reshape(6, 4)
+    obs.mon_ids[:, 6:12, 0] = np.arange(10, 16)
+    obs.mon_feats[:, :, 1] = 1.0
+    obs.mon_feats[:, 0:6, 0] = 1.0
+    obs.mon_feats[:, 0, 2] = 1.0
+    obs.mon_feats[:, 1, 3] = 1.0
+    obs.mon_feats[:, 6, 2] = 1.0
+    obs.mon_feats[:, 7, 3] = 1.0
+    obs.extra[:, 0:6] = np.arange(6, dtype=np.float32)
+    obs.extra[:, 6:14] = np.arange(1, 9, dtype=np.float32)
+    obs_t = obs.to("cpu")
+
+    with torch.no_grad():
+        ref_a = net_a(obs_t)
+        ref_b = net_b(obs_t)
+        with frozen_inference_tables(net_a, amp=False):
+            assert net_a._cached_tables is not None
+            cached_a = net_a(obs_t)
+        assert net_a._cached_tables is None
+
+    for x, y in zip(ref_a, cached_a):
+        torch.testing.assert_close(x, y, atol=1e-6, rtol=1e-6)
+
+    # Even if _cached_tables were populated, grad-enabled forward must recompute live tables
+    net_a.train()
+    with torch.no_grad():
+        net_a._cached_tables = net_a.compute_static_tables()
+    try:
+        out_lg, out_v, _ = net_a(obs_t)
+        (out_lg.sum() + out_v.sum()).backward()
+        assert net_a.move_enc.num_proj.weight.grad is not None
+        assert float(net_a.move_enc.num_proj.weight.grad.abs().sum().item()) > 0.0
+    finally:
+        net_a._cached_tables = None
+    net_a.eval()
+
+    # League precomputed stacked static tables must match individual model forwards
+    league = League("cpu", size=4, amp=False)
+    league.add(net_a, "s0")
+    league.add(net_b, "s1")
+    grp = league._groups[league._default_group]
+    assert grp.tables is not None
+    assert len(grp.tables) == (4 if species_mode == "movepool" else 1)
+    obs_pair = StructuredObs(
+        np.stack([obs.field, obs.field]),
+        np.stack([obs.mon_ids, obs.mon_ids]),
+        np.stack([obs.mon_feats, obs.mon_feats]),
+        np.stack([obs.history, obs.history]),
+        np.stack([obs.extra, obs.extra]),
+    ).to("cpu")
+    lg_full, v_full, p_full = league.forward([0, 1], obs_pair)
+    for out_i, ref in ((0, ref_a), (1, ref_b)):
+        torch.testing.assert_close(lg_full[out_i], ref[0], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(v_full[out_i], ref[1], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(p_full[out_i], ref[2], atol=1e-4, rtol=1e-4)
+    # Subset / reversed order gather also matches
+    lg_rev, v_rev, p_rev = league.forward([1], StructuredObs(
+        obs.field[None], obs.mon_ids[None], obs.mon_feats[None], obs.history[None], obs.extra[None]
+    ).to("cpu"))
+    torch.testing.assert_close(lg_rev[0], ref_b[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(v_rev[0], ref_b[1], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(p_rev[0], ref_b[2], atol=1e-4, rtol=1e-4)

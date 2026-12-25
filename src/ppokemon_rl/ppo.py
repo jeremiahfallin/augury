@@ -26,6 +26,7 @@ Output goes to `runs/<run>/`: `config.json`, `train.log`, `metrics.jsonl`, check
 """
 
 import argparse
+from contextlib import ExitStack
 import copy
 import dataclasses
 import gc
@@ -46,6 +47,7 @@ from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
                     masked_entropy, pad_choices, remap_state_dict_vocab, save_agent,
                     sync_cts_aux_widths, uniform_kl)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
+from .cts import CTSTargets
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import ALL_BASELINES, play_match
 from .exploiter import ExploiterManager
@@ -57,7 +59,7 @@ from .structured import StructuredObs, check_structured_engine
 from .teams import (VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list,
                     build_team_pool)
 from .tournament import Participant, TournamentLedger, discover_run_checkpoints, load_participant
-from .transformer import VALID_SPECIES_MODES
+from .transformer import VALID_SPECIES_MODES, frozen_inference_tables
 from .value_loss import (VALID_VALUE_LOSSES, compute_static_bce, compute_value_loss,
                          value_mode_for_loss)
 
@@ -253,16 +255,135 @@ class _ChunkedStructList:
         return StructuredObs.concat(self._chunks)
 
 
+class _ChunkedObsList:
+    """Append-only sequence of flat observations storing round chunks (`[B, OBS_LEN]`)."""
+
+    def __init__(self) -> None:
+        self._chunks: list[np.ndarray] = []
+        self._rows: list[np.ndarray] = []
+        self._total = 0
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def append(self, row: np.ndarray) -> None:
+        self._rows.append(row)
+        self._total += 1
+
+    def append_chunk(self, chunk: np.ndarray) -> None:
+        if len(chunk) == 0:
+            return
+        if self._rows:
+            self._chunks.append(np.stack(self._rows))
+            self._rows.clear()
+        self._chunks.append(chunk)
+        self._total += len(chunk)
+
+    def __getitem__(self, idx: int) -> np.ndarray:
+        if idx < 0:
+            idx += self._total
+        if idx < 0 or idx >= self._total:
+            raise IndexError(idx)
+        for ch in self._chunks:
+            n = len(ch)
+            if idx < n:
+                return ch[idx]
+            idx -= n
+        return self._rows[idx]
+
+    def __iter__(self):
+        for ch in self._chunks:
+            for i in range(len(ch)):
+                yield ch[i]
+        yield from self._rows
+
+    def to_array(self) -> np.ndarray:
+        if self._rows:
+            self._chunks.append(np.stack(self._rows))
+            self._rows.clear()
+        if len(self._chunks) == 1:
+            return self._chunks[0]
+        return np.concatenate(self._chunks, axis=0)
+
+    def __array__(self, dtype=None) -> np.ndarray:
+        arr = self.to_array()
+        return arr if dtype is None else arr.astype(dtype, copy=False)
+
+
+class _ChunkedCTSList:
+    """Append-only sequence of `CTSTargets` storing round chunks without per-row Python tuples."""
+
+    def __init__(self) -> None:
+        self._chunks: list[CTSTargets] = []
+        self._rows: list[tuple[np.ndarray, ...]] = []
+        self._total = 0
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def append(self, row: tuple[np.ndarray, ...]) -> None:
+        self._rows.append(row)
+        self._total += 1
+
+    def append_chunk(self, chunk: CTSTargets) -> None:
+        if len(chunk) == 0:
+            return
+        if self._rows:
+            self._chunks.append(CTSTargets(
+                foe_item=np.stack([c[0] for c in self._rows]),
+                foe_ability=np.stack([c[1] for c in self._rows]),
+                foe_moves=np.stack([c[2] for c in self._rows]),
+                foe_known=np.stack([c[3] for c in self._rows]),
+                unrev_item=np.stack([c[4] for c in self._rows]),
+                unrev_ability=np.stack([c[5] for c in self._rows]),
+            ))
+            self._rows.clear()
+        self._chunks.append(chunk)
+        self._total += len(chunk)
+
+    def __getitem__(self, idx: int) -> tuple[np.ndarray, ...]:
+        if idx < 0:
+            idx += self._total
+        if idx < 0 or idx >= self._total:
+            raise IndexError(idx)
+        for ch in self._chunks:
+            n = len(ch)
+            if idx < n:
+                return ch.row(idx)
+            idx -= n
+        return self._rows[idx]
+
+    def to_batch(self) -> CTSTargets:
+        if self._rows:
+            self._chunks.append(CTSTargets(
+                foe_item=np.stack([c[0] for c in self._rows]),
+                foe_ability=np.stack([c[1] for c in self._rows]),
+                foe_moves=np.stack([c[2] for c in self._rows]),
+                foe_known=np.stack([c[3] for c in self._rows]),
+                unrev_item=np.stack([c[4] for c in self._rows]),
+                unrev_ability=np.stack([c[5] for c in self._rows]),
+            ))
+            self._rows.clear()
+        return CTSTargets.concat(self._chunks)
+
+
 class Rollout:
     """The learner's decisions from one update's battles, linked into per-side trajectories."""
 
     def __init__(self) -> None:
-        self.obs, self.comps, self.action, self.logp, self.value = [], [], [], [], []
+        self.obs: _ChunkedObsList = _ChunkedObsList()
+        self.comps, self.action, self.logp, self.value = [], [], [], []
         self.struct: _ChunkedStructList = _ChunkedStructList()
         self.priv_struct: _ChunkedStructList = _ChunkedStructList()
         self.priv_value: list[float] = []
         self.priv_bootstrap: list[float] = []
-        self.cts_gt: list[tuple[np.ndarray, ...]] = []
+        self.cts_gt: _ChunkedCTSList = _ChunkedCTSList()
         self.team_arch: list[str | None] = []
         self.reward, self.done, self.next, self.bootstrap = [], [], [], []
         self.open: dict[tuple[int, int], int] = {}  # (battle, side) → its latest decision
@@ -305,6 +426,63 @@ class Rollout:
         if prev is not None:
             self.next[prev] = t
         self.open[(battle, side)] = t
+
+    def add_round(
+        self,
+        slots: np.ndarray,
+        obs: np.ndarray,
+        comps: list[np.ndarray],
+        actions: np.ndarray,
+        logps: np.ndarray,
+        values: np.ndarray,
+        chosen: dict[int, tuple[np.ndarray, int]],
+        *,
+        struct: StructuredObs | None = None,
+        cts_gt: CTSTargets | None = None,
+        team_arch: list[str | None] | None = None,
+        priv_struct: StructuredObs | None = None,
+        priv_vals: np.ndarray | None = None,
+    ) -> None:
+        """Fast chunked round append (zero per-decision Python boxing for obs/struct/CTS)."""
+        m = len(slots)
+        if m == 0:
+            return
+        base = len(self.obs)
+        self.obs.append_chunk(obs)
+        if struct is not None:
+            self.struct.append_chunk(struct)
+        if priv_struct is not None:
+            self.priv_struct.append_chunk(priv_struct)
+            self.priv_value.extend(
+                values.tolist() if priv_vals is None else priv_vals.tolist()
+            )
+            self.priv_bootstrap.extend([0.0] * m)
+        if cts_gt is not None:
+            self.cts_gt.append_chunk(cts_gt)
+        if team_arch is not None:
+            self.team_arch.extend(team_arch)
+        else:
+            self.team_arch.extend([None] * m)
+        self.comps.extend(comps)
+        self.action.extend(actions.tolist())
+        self.logp.extend(logps.tolist())
+        self.value.extend(values.tolist())
+        self.reward.extend([0.0] * m)
+        self.done.extend([False] * m)
+        self.next.extend([-1] * m)
+        self.bootstrap.extend([0.0] * m)
+        open_map = self.open
+        next_arr = self.next
+        opp_append = self.opp.append
+        chosen_get = chosen.get
+        for i, s_int in enumerate(slots.tolist()):
+            t = base + i
+            opp_append(chosen_get(s_int ^ 1))
+            key = (s_int >> 1, s_int & 1)
+            prev = open_map.get(key)
+            if prev is not None:
+                next_arr[prev] = t
+            open_map[key] = t
 
     def add_shaping(self, battle: int, side: int, delta: float) -> None:
         """Attach an intermediate shaping reward `delta` to `(battle, side)`'s previous decision."""
@@ -380,89 +558,101 @@ def collect(
     style = MoveStyleCounter()
     use_amp = resolve_amp(cfg.device, cfg.amp)
     battles = turns = wins = losses = draws = limits = panics = 0
-    for _ in range(cfg.rounds):
-        acted, finished = arena.round()
-        if learner in acted:
-            chosen = {
-                int(slot): (c, int(k))
-                for rd in acted.values()
-                for slot, c, k in zip(rd.slots, rd.comps, rd.actions)
-            }
-            rd = acted[learner]
-            style.record_round_decisions(rd)
-            priv_vals: np.ndarray | None = None
-            has_priv = priv_critic is not None and rd.priv_struct is not None and len(rd.slots) > 0
-            if has_priv:
-                priv_vals = _eval_priv_values(
-                    priv_critic, rd.priv_struct, cfg.device, use_amp,
-                    compiled_priv_critic=compiled_priv_critic,
-                )
-            use_chunk_struct = rd.struct is not None and shaping_tracker is None
-            if use_chunk_struct:
-                roll.struct.append_chunk(rd.struct)
-            if has_priv:
-                roll.priv_struct.append_chunk(rd.priv_struct)
-            for i, (slot, o, c, a, logp, value) in enumerate(zip(
-                rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
-            )):
-                s_int = int(slot)
-                battle, side = s_int >> 1, s_int & 1
-                s_row = None if use_chunk_struct else (rd.struct.row(i) if rd.struct is not None else None)
-                pv = float(priv_vals[i]) if priv_vals is not None else None
-                c_row = rd.cts_gt.row(i) if rd.cts_gt is not None else None
-                t_arch = rd.team_arch[i] if rd.team_arch is not None else None
-                if shaping_tracker is not None and s_row is not None:
-                    delta = shaping_tracker.on_step(battle, side, s_row)
-                    if delta != 0.0:
-                        roll.add_shaping(battle, side, delta)
-                roll.add(battle, side, o, c, int(a), float(logp), float(value),
-                         opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch)
+    with ExitStack() as stack:
+        stack.enter_context(frozen_inference_tables(learner.agent, amp=use_amp))
+        if priv_critic is not None:
+            stack.enter_context(frozen_inference_tables(priv_critic, amp=use_amp))
+        for _ in range(cfg.rounds):
+            acted, finished = arena.round()
+            if learner in acted:
+                chosen = {
+                    int(slot): (c, int(k))
+                    for rd in acted.values()
+                    for slot, c, k in zip(rd.slots, rd.comps, rd.actions)
+                }
+                rd = acted[learner]
+                style.record_round_decisions(rd)
+                priv_vals: np.ndarray | None = None
+                has_priv = priv_critic is not None and rd.priv_struct is not None and len(rd.slots) > 0
                 if has_priv:
-                    roll.priv_value.append(float(value if pv is None else pv))
-                    roll.priv_bootstrap.append(0.0)
-        for f in finished:
-            battles += 1
-            turns += f.turn if f.reason != "panic" else 0
-            limits += f.reason == "limit"
-            panics += f.reason == "panic"
-            for side in SIDES:
-                if f.players[side] is not learner:
-                    continue
-                if shaping_tracker is not None:
-                    shaping_tracker.on_finish(f.battle, side)
-                reward = 0.0 if f.winner is None else (1.0 if f.winner == side else -1.0)
-                roll.finish(f.battle, side, reward, f.last_obs[side],
-                            f.turn if f.reason == "end" else None)
-                other = f.players[1 - side]
-                score = None if f.reason == "panic" else (reward + 1) / 2
-                if other is not learner:  # learner vs someone else: score it
-                    wins += reward > 0
-                    losses += reward < 0
-                    draws += reward == 0
-                if isinstance(other, Snapshot):
-                    other.pool.finish(other, score if update_league_stats else None)
-                if on_finish is not None:
-                    on_finish(other, score)
-    if roll.open:  # battles still running: bootstrap from their current value
-        keys = list(roll.open)
-        last = [arena.observe(b, s) for b, s in keys]
-        if learner.needs_structured:
-            values = learner.values(arena.observe_structured(keys))
-        else:
-            values = learner.values(np.stack(last))
-        p_boots: np.ndarray | None = None
-        if priv_critic is not None and roll.priv_struct:
-            p_last = arena.observe_priv_structured(keys)
-            if p_last is not None:
-                p_boots = _eval_priv_values(
-                    priv_critic, p_last, cfg.device, use_amp,
-                    compiled_priv_critic=compiled_priv_critic,
-                )
-        for idx_k, (key, o, v) in enumerate(zip(keys, last, values)):
-            t = roll.open[key]
-            roll.bootstrap[t], roll.last_obs[t] = float(v), o
-            if p_boots is not None and t < len(roll.priv_bootstrap):
-                roll.priv_bootstrap[t] = float(p_boots[idx_k])
+                    priv_vals = _eval_priv_values(
+                        priv_critic, rd.priv_struct, cfg.device, use_amp,
+                        compiled_priv_critic=compiled_priv_critic,
+                    )
+                if shaping_tracker is None:
+                    roll.add_round(
+                        rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"],
+                        chosen,
+                        struct=rd.struct,
+                        cts_gt=rd.cts_gt,
+                        team_arch=rd.team_arch,
+                        priv_struct=rd.priv_struct if has_priv else None,
+                        priv_vals=priv_vals,
+                    )
+                else:
+                    if has_priv:
+                        roll.priv_struct.append_chunk(rd.priv_struct)
+                    for i, (slot, o, c, a, logp, value) in enumerate(zip(
+                        rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
+                    )):
+                        s_int = int(slot)
+                        battle, side = s_int >> 1, s_int & 1
+                        s_row = rd.struct.row(i) if rd.struct is not None else None
+                        pv = float(priv_vals[i]) if priv_vals is not None else None
+                        c_row = rd.cts_gt.row(i) if rd.cts_gt is not None else None
+                        t_arch = rd.team_arch[i] if rd.team_arch is not None else None
+                        if s_row is not None:
+                            delta = shaping_tracker.on_step(battle, side, s_row)
+                            if delta != 0.0:
+                                roll.add_shaping(battle, side, delta)
+                        roll.add(battle, side, o, c, int(a), float(logp), float(value),
+                                 opp=chosen.get(s_int ^ 1), struct=s_row, cts_gt=c_row, team_arch=t_arch)
+                        if has_priv:
+                            roll.priv_value.append(float(value if pv is None else pv))
+                            roll.priv_bootstrap.append(0.0)
+            for f in finished:
+                battles += 1
+                turns += f.turn if f.reason != "panic" else 0
+                limits += f.reason == "limit"
+                panics += f.reason == "panic"
+                for side in SIDES:
+                    if f.players[side] is not learner:
+                        continue
+                    if shaping_tracker is not None:
+                        shaping_tracker.on_finish(f.battle, side)
+                    reward = 0.0 if f.winner is None else (1.0 if f.winner == side else -1.0)
+                    roll.finish(f.battle, side, reward, f.last_obs[side],
+                                f.turn if f.reason == "end" else None)
+                    other = f.players[1 - side]
+                    score = None if f.reason == "panic" else (reward + 1) / 2
+                    if other is not learner:  # learner vs someone else: score it
+                        wins += reward > 0
+                        losses += reward < 0
+                        draws += reward == 0
+                    if isinstance(other, Snapshot):
+                        other.pool.finish(other, score if update_league_stats else None)
+                    if on_finish is not None:
+                        on_finish(other, score)
+        if roll.open:  # battles still running: bootstrap from their current value
+            keys = list(roll.open)
+            last = [arena.observe(b, s) for b, s in keys]
+            if learner.needs_structured:
+                values = learner.values(arena.observe_structured(keys))
+            else:
+                values = learner.values(np.stack(last))
+            p_boots: np.ndarray | None = None
+            if priv_critic is not None and roll.priv_struct:
+                p_last = arena.observe_priv_structured(keys)
+                if p_last is not None:
+                    p_boots = _eval_priv_values(
+                        priv_critic, p_last, cfg.device, use_amp,
+                        compiled_priv_critic=compiled_priv_critic,
+                    )
+            for idx_k, (key, o, v) in enumerate(zip(keys, last, values)):
+                t = roll.open[key]
+                roll.bootstrap[t], roll.last_obs[t] = float(v), o
+                if p_boots is not None and t < len(roll.priv_bootstrap):
+                    roll.priv_bootstrap[t] = float(p_boots[idx_k])
     if learner.agent.aux and len(roll):
         roll.targets = auxiliary.targets(roll, arena.field)
     if timings is not None:
@@ -616,7 +806,8 @@ def ppo_update(
             s_batch = roll.struct.to_batch() if isinstance(roll.struct, _ChunkedStructList) else StructuredObs.stack(roll.struct)
             obs_dev: torch.Tensor | StructuredObs = s_batch.slice_rows(keep_idx).to(dev)
         else:
-            obs_dev = torch.from_numpy(np.stack([roll.obs[i] for i in keep_idx])).to(dev)
+            obs_arr = roll.obs.to_array() if isinstance(roll.obs, _ChunkedObsList) else np.stack(roll.obs)
+            obs_dev = torch.from_numpy(obs_arr[keep_idx]).to(dev)
         if use_priv:
             p_batch = (
                 roll.priv_struct.to_batch()
@@ -639,7 +830,8 @@ def ppo_update(
             s_batch = roll.struct.to_batch() if isinstance(roll.struct, _ChunkedStructList) else StructuredObs.stack(roll.struct)
             obs_dev = s_batch.to(dev)
         else:
-            obs_dev = torch.from_numpy(np.stack(roll.obs)).to(dev)
+            obs_arr = roll.obs.to_array() if isinstance(roll.obs, _ChunkedObsList) else np.stack(roll.obs)
+            obs_dev = torch.from_numpy(obs_arr).to(dev)
         if use_priv:
             p_batch = (
                 roll.priv_struct.to_batch()

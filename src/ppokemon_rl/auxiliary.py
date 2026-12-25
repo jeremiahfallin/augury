@@ -217,7 +217,7 @@ def targets(roll, field: FieldNames) -> Targets:
     one in its trajectory) and `end_turn` (a normally ended trajectory's last decision → the
     battle's final turn)."""
     n = len(roll)
-    obs = np.stack(roll.obs)
+    obs = roll.obs.to_array() if hasattr(roll.obs, "to_array") else np.stack(roll.obs)
     nxt_index = np.asarray(roll.next)
     nxt = np.zeros_like(obs)
     has_next = nxt_index >= 0
@@ -237,18 +237,39 @@ def targets(roll, field: FieldNames) -> Targets:
     weather = np.where(has_next, field.classify(WEATHER, nxt), -1)
     terrain = np.where(has_next, field.classify(TERRAIN, nxt), -1)
 
-    none = np.full((1, COMPONENTS), NULL, dtype=np.int16)  # a placeholder where the choice is unknown
-    opp_comps, opp_n = pad_choices([o[0] if o is not None else none for o in roll.opp])
-    opp_action = np.array([o[1] if o is not None else -1 for o in roll.opp], dtype=np.int64)
+    opp_n = np.ones(n, dtype=np.int64)
+    opp_action = np.full(n, -1, dtype=np.int64)
+    max_opp = 1
+    for i, o in enumerate(roll.opp):
+        if o is not None:
+            L = len(o[0])
+            opp_n[i] = L
+            opp_action[i] = o[1]
+            if L > max_opp:
+                max_opp = L
+    opp_comps = np.full((n, max_opp, COMPONENTS), NULL, dtype=np.int16)
+    for i, o in enumerate(roll.opp):
+        if o is not None:
+            c = o[0]
+            opp_comps[i, :len(c)] = c
 
     cts_list = getattr(roll, "cts_gt", None)
     if cts_list and len(cts_list) == n:
-        foe_item = np.stack([c[0] for c in cts_list]).astype(np.int64)
-        foe_ability = np.stack([c[1] for c in cts_list]).astype(np.int64)
-        foe_moves = np.stack([c[2] for c in cts_list]).astype(np.int64)
-        foe_known = np.stack([c[3] for c in cts_list]).astype(bool)
-        foe_unrev_item = np.stack([c[4] for c in cts_list]).astype(bool)
-        foe_unrev_ability = np.stack([c[5] for c in cts_list]).astype(bool)
+        if hasattr(cts_list, "to_batch"):
+            cb = cts_list.to_batch()
+            foe_item = cb.foe_item.astype(np.int64, copy=False)
+            foe_ability = cb.foe_ability.astype(np.int64, copy=False)
+            foe_moves = cb.foe_moves.astype(np.int64, copy=False)
+            foe_known = cb.foe_known.astype(bool, copy=False)
+            foe_unrev_item = cb.unrev_item.astype(bool, copy=False)
+            foe_unrev_ability = cb.unrev_ability.astype(bool, copy=False)
+        else:
+            foe_item = np.stack([c[0] for c in cts_list]).astype(np.int64)
+            foe_ability = np.stack([c[1] for c in cts_list]).astype(np.int64)
+            foe_moves = np.stack([c[2] for c in cts_list]).astype(np.int64)
+            foe_known = np.stack([c[3] for c in cts_list]).astype(bool)
+            foe_unrev_item = np.stack([c[4] for c in cts_list]).astype(bool)
+            foe_unrev_ability = np.stack([c[5] for c in cts_list]).astype(bool)
     else:
         foe_item = foe_ability = foe_moves = foe_known = foe_unrev_item = foe_unrev_ability = None
 

@@ -50,6 +50,7 @@ class _VmapGroup:
     size: int = 0
     vmap_struct: object = None
     vmap_flat: object = None
+    tables: tuple[torch.Tensor, ...] | None = None
 
 
 class Snapshot:
@@ -259,7 +260,32 @@ class League:
             g_buffers = {k: v.to(self.device) for k, v in models[0].named_buffers()}
             g_base = copy.deepcopy(models[0]).to("meta")
 
-            def _make_vmap_struct(base=g_base, bufs=g_buffers):
+            g_tables: tuple[torch.Tensor, ...] | None = None
+            if hasattr(models[0], "compute_static_tables"):
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+                    def _one_tables(p: dict, base=g_base, bufs=g_buffers):
+                        out = functional_call(base, (p, bufs), (None,), kwargs={"tables_only": True})
+                        return tuple(t for t in out if t is not None)
+
+                    g_tables = torch.vmap(_one_tables)(g_params)
+
+            def _make_vmap_struct(base=g_base, bufs=g_buffers, has_mp=(g_tables is not None and len(g_tables) == 4),
+                                  has_tbl=(g_tables is not None)):
+                if has_tbl and has_mp:
+                    def one_struct(p: dict, f, mi, mf, hi, ex, t0, t1, t2, t3):
+                        return functional_call(
+                            base, (p, bufs), ((f, mi, mf, hi, ex),),
+                            kwargs={"static_tables": (t0, t1, t2, t3)},
+                        )
+                    return torch.vmap(one_struct)
+                if has_tbl:
+                    def one_struct(p: dict, f, mi, mf, hi, ex, t0):
+                        return functional_call(
+                            base, (p, bufs), ((f, mi, mf, hi, ex),),
+                            kwargs={"static_tables": (t0, None, None, None)},
+                        )
+                    return torch.vmap(one_struct)
+
                 def one_struct(p: dict, f, mi, mf, hi, ex):
                     return functional_call(base, (p, bufs), ((f, mi, mf, hi, ex),))
                 return torch.vmap(one_struct)
@@ -274,6 +300,7 @@ class League:
                 size=len(snaps),
                 vmap_struct=_make_vmap_struct(),
                 vmap_flat=_make_vmap_flat(),
+                tables=g_tables,
             )
             for row, m in enumerate(snaps):
                 m.row = row
@@ -337,15 +364,18 @@ class League:
         gkey = self._default_group if group is None else group
         assert gkey is not None and gkey in self._groups, "League has no stacked snapshots for group"
         grp = self._groups[gkey]
-        if len(rows) == grp.size and all(r == i for i, r in enumerate(rows)):
+        full_order = len(rows) == grp.size and all(r == i for i, r in enumerate(rows))
+        if full_order:
             params = grp.params
+            tbl_args = grp.tables or ()
         else:
             index = torch.tensor(rows, device=self.device)
             params = {k: v.index_select(0, index) for k, v in grp.params.items()}
+            tbl_args = tuple(t.index_select(0, index) for t in grp.tables) if grp.tables is not None else ()
 
         if isinstance(obs, StructuredObs):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-                logits, value, pair = grp.vmap_struct(params, *obs.as_tuple())
+                logits, value, pair = grp.vmap_struct(params, *obs.as_tuple(), *tbl_args)
             return logits.float(), value.float(), pair.float()
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):

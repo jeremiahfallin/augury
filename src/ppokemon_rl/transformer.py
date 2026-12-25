@@ -23,6 +23,7 @@ Attention uses explicit `matmul` + masking (sequence length T=29) so `torch.vmap
 and CUDA BF16 autocast work reliably without SDPA vmap limitations.
 """
 
+from contextlib import contextmanager
 import math
 
 import numpy as np
@@ -410,6 +411,7 @@ class LoopedEntityTransformer(nn.Module):
             else:
                 self.aux[name] = nn.Linear(3 * d, width)
 
+        self._cached_tables: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None = None
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -456,7 +458,39 @@ class LoopedEntityTransformer(nn.Module):
         if "foe_moves" in self.aux and self.aux["foe_moves"].bias is not None:
             nn.init.constant_(self.aux["foe_moves"].bias, -4.5)
 
-    def _tokenize(self, obs: StructuredObs | tuple) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def compute_static_tables(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Compute weight-only `MoveEncoder` and `movepool` species bag tables once per frozen
+        inference phase (depends solely on model parameters, never on `obs`)."""
+        mv_table = self.move_enc.table()
+        hide_sp = bool(getattr(self.config, "hide_species", False))
+        if self.movepool_proj is None or hide_sp:
+            return mv_table, None, None, None
+        assert self.movepool_gate is not None and self.ability_gate is not None
+        n_sp_tbl = self.legal_mv_mask.shape[0]
+        mv_scores = self.movepool_gate(mv_table).float()  # [MOVE_VOCAB, H_mv]
+        mv_logits = mv_scores.transpose(0, 1).unsqueeze(0).expand(n_sp_tbl, -1, -1)
+        mv_logits = mv_logits.masked_fill(~self.legal_mv_mask.unsqueeze(1), -1e4)
+        mv_w = F.softmax(mv_logits, dim=-1) * self.has_legal_mv[:, None, None]
+        sp_mv_bag = torch.einsum("shm,md->shd", mv_w.to(mv_table.dtype), mv_table).reshape(n_sp_tbl, -1)
+
+        ab_tbl = self.ability_emb.weight
+        ab_scores = self.ability_gate(ab_tbl).float()  # [ABILITY_VOCAB, H_ab]
+        ab_logits = ab_scores.transpose(0, 1).unsqueeze(0).expand(n_sp_tbl, -1, -1)
+        ab_logits = ab_logits.masked_fill(~self.legal_ab_mask.unsqueeze(1), -1e4)
+        ab_w = F.softmax(ab_logits, dim=-1) * self.has_legal_ab[:, None, None]
+        sp_ab_bag = torch.einsum("sha,ad->shd", ab_w.to(ab_tbl.dtype), ab_tbl).reshape(n_sp_tbl, -1)
+
+        it_tbl = self.item_emb.weight
+        sp_mega_bag = torch.matmul(self.legal_mega_norm.to(it_tbl.dtype), it_tbl)  # [S, e_dim]
+        return mv_table, sp_mv_bag, sp_ab_bag, sp_mega_bag
+
+    def _tokenize(
+        self,
+        obs: StructuredObs | tuple,
+        static_tables: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(obs, tuple):
             field, mon_ids, mon_feats, history, extra = obs
         else:
@@ -475,8 +509,13 @@ class LoopedEntityTransformer(nn.Module):
         ).unsqueeze(1)
         f_tok = f_tok + self.token_type_emb.weight[0]
 
-        # Precompute the 533-row static+learned move table once for all move lookups in this forward.
-        mv_table = self.move_enc.table()
+        # Precompute (or reuse frozen) weight-only move + movepool tables once per forward/phase.
+        if static_tables is not None:
+            mv_table, sp_mv_bag, sp_ab_bag, sp_mega_bag = static_tables
+        elif not torch.is_grad_enabled() and self._cached_tables is not None:
+            mv_table, sp_mv_bag, sp_ab_bag, sp_mega_bag = self._cached_tables
+        else:
+            mv_table, sp_mv_bag, sp_ab_bag, sp_mega_bag = self.compute_static_tables()
 
         # 2. Pokémon tokens [B, 12, D]
         sp_id = mon_ids[..., 0].clamp(0, self.species_feat.shape[0] - 1)
@@ -530,27 +569,7 @@ class LoopedEntityTransformer(nn.Module):
         ], dim=-1)
         m_tok = self.mon_proj(mon_raw)
         if self.movepool_proj is not None and not hide_sp:
-            assert self.movepool_gate is not None and self.ability_gate is not None
-            n_sp_tbl = self.legal_mv_mask.shape[0]
-            # 1. Shared 4-head learned salience attention over each species' legal movepool
-            mv_scores = self.movepool_gate(mv_table).float()  # [MOVE_VOCAB, H_mv]
-            mv_logits = mv_scores.transpose(0, 1).unsqueeze(0).expand(n_sp_tbl, -1, -1)
-            mv_logits = mv_logits.masked_fill(~self.legal_mv_mask.unsqueeze(1), -1e4)
-            mv_w = F.softmax(mv_logits, dim=-1) * self.has_legal_mv[:, None, None]
-            sp_mv_bag = torch.einsum("shm,md->shd", mv_w.to(mv_table.dtype), mv_table).reshape(n_sp_tbl, -1)
-
-            # 2. Shared 2-head learned salience attention over each species' legal abilities
-            ab_tbl = self.ability_emb.weight
-            ab_scores = self.ability_gate(ab_tbl).float()  # [ABILITY_VOCAB, H_ab]
-            ab_logits = ab_scores.transpose(0, 1).unsqueeze(0).expand(n_sp_tbl, -1, -1)
-            ab_logits = ab_logits.masked_fill(~self.legal_ab_mask.unsqueeze(1), -1e4)
-            ab_w = F.softmax(ab_logits, dim=-1) * self.has_legal_ab[:, None, None]
-            sp_ab_bag = torch.einsum("sha,ad->shd", ab_w.to(ab_tbl.dtype), ab_tbl).reshape(n_sp_tbl, -1)
-
-            # 3. Mean legal Mega stone embedding + binary can_mega flag
-            it_tbl = self.item_emb.weight
-            sp_mega_bag = torch.matmul(self.legal_mega_norm.to(it_tbl.dtype), it_tbl)  # [S, e_dim]
-
+            assert sp_mv_bag is not None and sp_ab_bag is not None and sp_mega_bag is not None
             # Gather strictly for FOE tokens 6..12 and gate by what is STILL UNREVEALED
             foe_sp = sp_id[:, 6:12]  # [B, 6]
             unrev_mv_frac = (mv_ids[:, 6:12] == 0).to(m_tok.dtype).mean(dim=-1, keepdim=True)  # [B, 6, 1]
@@ -646,15 +665,20 @@ class LoopedEntityTransformer(nn.Module):
 
     def forward(
         self,
-        obs: StructuredObs,
+        obs: StructuredObs | None,
         aux: bool = False,
         loops: int | None = None,
         *,
         return_v_logits: bool = False,
+        static_tables: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None = None,
+        tables_only: bool = False,
     ):
         """`obs` (`StructuredObs`) → `(logits [B, N_LOGITS], value [B], pair_gate [B, pair_dim])`
         plus `{name: [B, width]}` when `aux=True`."""
-        tokens, valid, mon_valid, foe_active, extra, mv_table = self._tokenize(obs)
+        if tables_only:
+            return self.compute_static_tables()
+        assert obs is not None
+        tokens, valid, mon_valid, foe_active, extra, mv_table = self._tokenize(obs, static_tables=static_tables)
         b = tokens.shape[0]
         dev = tokens.device
 
@@ -788,3 +812,23 @@ class LoopedEntityTransformer(nn.Module):
         if return_v_logits:
             return logits, value, pair, aux_out, v_raw
         return logits, value, pair, aux_out
+
+
+@contextmanager
+def frozen_inference_tables(model: nn.Module | None, *, amp: bool = False):
+    """Cache weight-only `MoveEncoder` and `movepool` species bag tables for a frozen inference
+    phase (`collect()`, `play_match()`, etc.). Always clears the cache on exit and is ignored
+    automatically whenever gradients are enabled."""
+    if not isinstance(model, LoopedEntityTransformer):
+        yield
+        return
+    dev = next(model.parameters()).device
+    use_amp = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        tables = model.compute_static_tables()
+    prev = model._cached_tables
+    model._cached_tables = tables
+    try:
+        yield
+    finally:
+        model._cached_tables = prev

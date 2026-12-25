@@ -512,6 +512,22 @@ class CTSTargets:
     unrev_item: np.ndarray     # [B, 6] bool (known & item not yet revealed)
     unrev_ability: np.ndarray  # [B, 6] bool (known & ability not yet revealed)
 
+    def __len__(self) -> int:
+        return int(self.foe_item.shape[0])
+
+    @staticmethod
+    def concat(items: list["CTSTargets"]) -> "CTSTargets":
+        if len(items) == 1:
+            return items[0]
+        return CTSTargets(
+            foe_item=np.concatenate([x.foe_item for x in items], axis=0),
+            foe_ability=np.concatenate([x.foe_ability for x in items], axis=0),
+            foe_moves=np.concatenate([x.foe_moves for x in items], axis=0),
+            foe_known=np.concatenate([x.foe_known for x in items], axis=0),
+            unrev_item=np.concatenate([x.unrev_item for x in items], axis=0),
+            unrev_ability=np.concatenate([x.unrev_ability for x in items], axis=0),
+        )
+
     def slice_rows(self, idx: np.ndarray) -> "CTSTargets":
         return CTSTargets(
             foe_item=self.foe_item[idx].copy(),

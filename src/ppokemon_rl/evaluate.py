@@ -11,6 +11,7 @@ decision limit, engine panics) count half.
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import random
@@ -43,6 +44,7 @@ from .move_style import MoveStyleCounter, format_style_table
 from .samples import SampleWriter
 from .search import MatrixSearcher, SearchConfig, eval_search_match
 from .teams import build_species_overrides_list, build_team_pool
+from .transformer import frozen_inference_tables
 
 ALL_BASELINES = ("random", "max_base_power", "simple_heuristics")
 DEFAULT_SEARCH_WORKERS = 4
@@ -149,27 +151,32 @@ def play_match(
     pair_scores: dict[int, list[float]] = {}
     style_a = MoveStyleCounter() if track_style else None
     style_b = MoveStyleCounter() if (track_style and builtin is None) else None
-    while arena.running:
-        acted, finished = arena.round()
-        if style_a is not None and a in acted:
-            style_a.record_round_decisions(acted[a])
-        if style_b is not None and not isinstance(b, str) and b in acted:
-            style_b.record_round_decisions(acted[b])
-        for f in finished:
-            if f.reason == "panic":
-                panics += 1
-            a_side = 0 if f.players[0] is a else 1
-            if f.winner is None:
-                draws += 1
-                score = 0.5
-            elif f.winner == a_side:
-                wins += 1
-                score = 1.0
-            else:
-                losses += 1
-                score = 0.0
-            if paired and f.pair_id is not None:
-                pair_scores.setdefault(f.pair_id, []).append(score)
+    with ExitStack() as stack:
+        if isinstance(a, PolicyPlayer):
+            stack.enter_context(frozen_inference_tables(a.agent, amp=a.amp))
+        if isinstance(b, PolicyPlayer):
+            stack.enter_context(frozen_inference_tables(b.agent, amp=b.amp))
+        while arena.running:
+            acted, finished = arena.round()
+            if style_a is not None and a in acted:
+                style_a.record_round_decisions(acted[a])
+            if style_b is not None and not isinstance(b, str) and b in acted:
+                style_b.record_round_decisions(acted[b])
+            for f in finished:
+                if f.reason == "panic":
+                    panics += 1
+                a_side = 0 if f.players[0] is a else 1
+                if f.winner is None:
+                    draws += 1
+                    score = 0.5
+                elif f.winner == a_side:
+                    wins += 1
+                    score = 1.0
+                else:
+                    losses += 1
+                    score = 0.0
+                if paired and f.pair_id is not None:
+                    pair_scores.setdefault(f.pair_id, []).append(score)
     out = summarize_match(wins, losses, draws, panics, pair_scores if paired else None, paired=paired)
     if style_a is not None and style_a.turns > 0:
         out["move_style"] = (
