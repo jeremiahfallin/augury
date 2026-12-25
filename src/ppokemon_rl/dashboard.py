@@ -71,6 +71,7 @@ SERIES_KEYS = (
     "decisions",
     "battles",
     "mean_turns",
+    "midgame_share",
     "decision_limit",
     "collect_s",
     "train_s",

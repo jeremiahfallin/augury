@@ -24,6 +24,7 @@ from .auxiliary import FieldNames
 from .cts import CTSTargets, VecCTSTracker
 from .engine import random_seed
 from .features import OBS_LEN
+from .midgame import MidgameStarts
 from .move_style import merge_move_style_dicts
 from .samples import SampleWriter
 from .structured import StructuredBuffers, StructuredObs, inject_world_stats
@@ -216,6 +217,7 @@ class Finished:
     turn: int
     last_obs: tuple[np.ndarray | None, np.ndarray | None]
     pair_id: int | None = None
+    midgame: bool = False  # it was restarted from the middle of an earlier game (midgame.py)
 
 
 def summarize_match(
@@ -425,6 +427,7 @@ class Arena:
         builtin_archetype: str | None = None,
         player_archetypes: dict | None = None,
         capture_omniscient: bool = False,
+        midgame_frac: float = 0.0,
     ):
         if builtin_opponent is not None and learner is None:
             raise ValueError("Arena with builtin_opponent requires learner=")
@@ -487,6 +490,8 @@ class Arena:
             and not fast_rng
             and species_overrides is None
         )
+        if midgame_frac > 0 and (total is not None or builtin_opponent is not None or want_record):
+            raise ValueError("midgame_frac needs a training Arena (no total=) with Python players and no recorded samples")
         self._fast_rng = fast_rng
         self._record = want_record
         # Per-side archetype team slices require Python-side reset_done_pool dispatch.
@@ -673,6 +678,8 @@ class Arena:
         self.total_rows = self.venv.legal_actions_into(self.rows, self.offsets)
         self.field.learn_batch(self.venv, self.obs)
 
+        self.midgame = MidgameStarts(self.venv, self._slot_archetypes, midgame_frac, rng) if midgame_frac > 0 else None
+
         self._struct_bufs: StructuredBuffers | None = None
         self._struct_obs: StructuredObs | None = None
         self._priv_struct_obs: StructuredObs | None = None
@@ -806,8 +813,9 @@ class Arena:
         t_enc0 = time.perf_counter()
         counts = self.offsets[1:] - self.offsets[:-1]
         active_mask = counts > 0
-        # Ignore slots that finished past `total` (in bounded eval runs).
-        slot_battle_active = np.repeat(self.slot_active, 2)
+        # Ignore slots that finished past `total` (in bounded eval runs) or replay an earlier game.
+        asked = self.slot_active if self.midgame is None else self.slot_active & ~self.midgame.replaying
+        slot_battle_active = np.repeat(asked, 2)
         live_slots = np.flatnonzero(active_mask & slot_battle_active)
 
         flat_comps = encode_vec_rows(self.rows, self.offsets, self.obs[:, REQUEST_STATE] == TEAM_PREVIEW)
@@ -918,7 +926,11 @@ class Arena:
         was_running = self.slot_active & (self.ended == 0 if not self._same_step else True)
 
         t_sim = time.perf_counter()
+        if self.midgame is not None:
+            self.midgame.before_step(self.actions)
         self.total_rows = self.venv.step_bound(self.actions)
+        if self.midgame is not None:
+            self.midgame.after_step(self.obs)
         self.timings["sim_s"] += time.perf_counter() - t_sim
         self.slot_rounds[was_running] += 1
 
@@ -950,6 +962,7 @@ class Arena:
             finished.append(Finished(
                 i, self.players[i], winner, reason, int(self.turns[i]), last_obs,
                 pair_id=self._slot_pair_id[i],
+                midgame=self.midgame is not None and bool(self.midgame.midgame[i]),
             ))
             if not is_panic and self._record and self.samples is not None:
                 self.samples.maybe_save(self.venv.env(i))
@@ -967,6 +980,7 @@ class Arena:
             finished.append(Finished(
                 i, self.players[i], None, "limit", int(self.turns[i]), last_obs,
                 pair_id=self._slot_pair_id[i],
+                midgame=self.midgame is not None and bool(self.midgame.midgame[i]),
             ))
             self.slot_rounds[i] = 0
 
@@ -1136,6 +1150,15 @@ class Arena:
                     self._assign_players(i)
                     self.started += 1
                     need_refresh = True
+
+        if self.midgame is not None:
+            for f in finished:
+                p0, p1 = self.players[f.battle]
+                self._slot_archetypes[f.battle] = self.midgame.next_game(
+                    f.battle, f.reason == "end", self._slot_archetypes[f.battle],
+                    (self._player_arch(p0), self._player_arch(p1)),
+                )
+                need_refresh |= bool(self.midgame.midgame[f.battle])
 
         if self._cts_tracker is not None:
             if len(done_slots):

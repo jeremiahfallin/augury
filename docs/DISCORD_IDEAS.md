@@ -39,7 +39,7 @@ Code locations are as of commit 2364e50.
 | 11 | KataGo-style terminal aux targets, with a loss budget | Shao, nessiedev | `auxiliary.py` | M–H | L |
 | 12 | A critic (or teacher) that sees both teams, for CTS | batista, cryolite, open-cover | `ppo.py`, `exit_distill.py` | H (CTS) | M |
 | 13 | Treat team preview as its own problem | nessiedev, sauce, Braindean | `search.py:180`, pairwise head | M–H | M |
-| 14 | Start games from mid-game and rare positions | nessiedev, LordNimnim, batista | needs an engine request | M | M |
+| 14 | Start games from mid-game and rare positions | nessiedev, LordNimnim, batista | mid-game: `--midgame-frac`; rare: needs an engine request | M | M |
 | 15 | Carry what was revealed across a Bo3 | Ostro, batista, nessiedev | `belief.py`, `showdown.py` | M (Bo3) | M |
 
 The first five are cheap and mostly checks of what we already have; I'd start there. Items 7, 13
@@ -350,8 +350,9 @@ boosts ("gets you off the ground faster"), and seeded Perish Song games with cou
 until "it learned to play perish well from both sides". His advice: don't force the bot to click
 the move and train on the decisions before it. LordNimnim and Spreek start episodes from replay
 positions and from positions in lost games. batista found rare multi-turn plans (Perish trap,
-Trick Room) need help to be learned at all. This needs a way to build or restore arbitrary states
-through `ppk_py`; if it doesn't exist, it's a request to the engine supervisor.
+Trick Room) need help to be learned at all. `--midgame-frac` restarts our own games midway by
+replaying them. `Env.from_state` builds made-up positions, but nothing loads one into a single
+`VecEnv` slot; that's a request to the engine supervisor.
 
 ### 15. Carry what was revealed across a Bo3
 

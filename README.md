@@ -83,6 +83,11 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
   `simple_heuristics` baselines plus its previous evaluation snapshot (and random-team
   generalization `vs_heuristic_random` when training on meta/mix pools). The learning rate falls
   linearly from `--lr` to `--lr-end` (3e-4 to 3e-5).
+- `midgame.py`: with `--midgame-frac 0.15` (off by default), 15% of the learner's training games
+  restart at turn 4-9 of a full game their slot played, by replaying its choices, then go on with
+  new luck. They don't count towards league win rates or `train_win_rate`. Replays take rounds
+  without decisions: with gen 8, 0.15 moves turns 4-9 from 38% to 41% of an update's decisions
+  and leaves about 11% fewer of them (0.5: 48%, 31% fewer).
 - `league.py`, `exploiter.py`: with `--opponent league`, half the training battles are against
   frozen snapshots of the learner, picked by PFSP (`(1 - p)²`) and evaluated in one `torch.vmap`
   pass (including per-snapshot pairwise embeddings). Adding `--exploiter-frac 0.25` enables a

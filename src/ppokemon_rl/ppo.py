@@ -53,6 +53,7 @@ from .evaluate import ALL_BASELINES, play_match
 from .exploiter import ExploiterManager
 from .features import check_engine
 from .league import League, Snapshot
+from .midgame import START_TURNS
 from .move_style import MoveStyleCounter
 from .samples import SampleWriter
 from .structured import StructuredObs, check_structured_engine
@@ -109,6 +110,7 @@ class Config:
     threads: int = 0  # Rust VecEnv threads (0 = auto)
     fast_rng: bool = True  # use R12 xoshiro256++ PRNG for training rollouts
     max_decisions: int = 400  # a battle that hasn't ended after this many rounds is a draw
+    midgame_frac: float = 0.0  # share of games restarted at turn 4-9 of an earlier one (midgame.py; 0 disables)
     gamma: float = 0.995
     gae_lambda: float = 0.95
     lr: float = 3e-4
@@ -566,7 +568,7 @@ def collect(
     roll = Rollout()
     style = MoveStyleCounter()
     use_amp = resolve_amp(cfg.device, cfg.amp)
-    battles = turns = wins = losses = draws = limits = panics = 0
+    battles = turns = wins = losses = draws = limits = panics = midgame = 0
     with ExitStack() as stack:
         stack.enter_context(frozen_inference_tables(learner.agent, amp=use_amp))
         if priv_critic is not None:
@@ -621,7 +623,8 @@ def collect(
                             roll.priv_bootstrap.append(0.0)
             for f in finished:
                 battles += 1
-                turns += f.turn if f.reason != "panic" else 0
+                midgame += f.midgame
+                turns += f.turn if f.reason != "panic" and not f.midgame else 0
                 limits += f.reason == "limit"
                 panics += f.reason == "panic"
                 for side in SIDES:
@@ -633,8 +636,9 @@ def collect(
                     roll.finish(f.battle, side, reward, f.last_obs[side],
                                 f.turn if f.reason == "end" else None)
                     other = f.players[1 - side]
-                    score = None if f.reason == "panic" else (reward + 1) / 2
-                    if other is not learner:  # learner vs someone else: score it
+                    # A game that started midway, often with one side ahead, is no measure of strength.
+                    score = None if f.reason == "panic" or f.midgame else (reward + 1) / 2
+                    if other is not learner and not f.midgame:  # learner vs someone else: score it
                         wins += reward > 0
                         losses += reward < 0
                         draws += reward == 0
@@ -675,8 +679,10 @@ def collect(
         timings["wf_learner_s"] = t_lrn
         timings["wf_league_s"] = t_lg
         timings["wf_rollout_s"] = max(0.0, col_tot - (t_sim + t_enc + t_lrn + t_lg))
-    stats = {"battles": battles, "mean_turns": turns / max(battles - panics, 1), "decision_limit": limits,
+    stats = {"battles": battles, "mean_turns": turns / max(battles - panics - midgame, 1), "decision_limit": limits,
              "panics": panics}
+    if cfg.midgame_frac > 0:
+        stats["midgame_share"] = midgame / max(battles, 1)
     if wins + losses + draws:
         stats["train_win_rate"] = (wins + 0.5 * draws) / (wins + losses + draws)
     stats |= style.flat_metrics()
@@ -1231,6 +1237,7 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
         team_slices=team_slices,
         team_archetypes=team_archetypes,
         capture_omniscient=bool(cfg.omniscient_critic and cfg.arch == "transformer"),
+        midgame_frac=cfg.midgame_frac,
     )
 
 
@@ -1523,6 +1530,12 @@ def parse_args() -> Config:
         ap.error("--ht-low-frac must be in [0, 1]")
     if cfg.ht_subsample and cfg.ht_top_frac < 1.0 and cfg.ht_low_frac <= 0.0:
         ap.error("--ht-low-frac must be > 0 when --ht-subsample is enabled and --ht-top-frac < 1.0")
+    if not (0.0 <= cfg.midgame_frac <= 0.5):
+        ap.error("--midgame-frac must be in [0, 0.5]: each restarted game needs a full one to restart from")
+    if cfg.midgame_frac > 0 and cfg.opponent not in ("self", "league"):
+        ap.error("--midgame-frac needs --opponent self or league: the engine's own bots don't report their choices")
+    if cfg.midgame_frac > 0 and not cfg.fast_rng:
+        ap.error("--midgame-frac needs --fast-rng: it reseeds battles, so none could be saved as a sample")
     if cfg.preview_ent_coef < 0.0:
         ap.error("--preview-ent-coef must be >= 0")
     if cfg.preview_magnet_mult < 0.0:
@@ -1810,6 +1823,9 @@ def main() -> None:
         est_kept = cfg.ht_top_frac + (1.0 - cfg.ht_top_frac) * cfg.ht_low_frac
         log(f"Horvitz-Thompson subsampling enabled: top={cfg.ht_top_frac:.0%}, low={cfg.ht_low_frac:.0%} "
             f"(~{est_kept:.1%} rows/update)")
+    if cfg.midgame_frac > 0.0:
+        lo, hi = START_TURNS
+        log(f"Mid-game starts: {cfg.midgame_frac:.0%} of games restart at turn {lo}-{hi} of an earlier one")
     total_decisions = 0
     t_start = time.perf_counter()
     gc_frozen = False
@@ -2026,6 +2042,8 @@ def main() -> None:
             line += f"  fkl {stats['floor_kl']:.2f}"
         if "priv_evar" in stats:
             line += f"  priv[evar={stats['priv_evar']:+.2f} bce={stats['priv_val_bce']:.3f}]"
+        if "midgame_share" in stats:
+            line += f"  mid {stats['midgame_share']:.0%}"
         if "train_win_rate" in stats:
             line += f"  train {stats['train_win_rate']:.1%}"
         if "aux_opp_acc" in stats:

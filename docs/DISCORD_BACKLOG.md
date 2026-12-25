@@ -15,6 +15,7 @@ A prioritized backlog of **unimplemented** ideas from the pkmn.ai Discord archiv
 | Risk-averse endgame closer (`--search-closer`) & capped multi-world ply-2 deepening (Search v5) | `search.py` |
 | Ataraxos PPO dynamic damping (`--magnet-coef`) & MIRAS Huber loss (`--huber-delta`) | `ppo.py`, `value_ft.py` |
 | Floor under every legal move (`--floor-coef`, MewsTruck uses 0.001) & higher upper PPO clip (`--clip-high`, MewsTruck uses 0.28), off by default ([V10 guide](https://gist.github.com/pkmnbotguy/0fab9f6127cadce3fdd7310567206f04)) | `ppo.py` |
+| Mid-game starts from our own games (`--midgame-frac`, MewsTruck uses 0.15), off by default | `midgame.py`, `arena.py`, `ppo.py` |
 | Gen-5 archetype specialists (Perish Trap + Hard TR) + RAM-backed multi-gen League (`--seed-league`) | `specialist.py`, `league.py`, `ppo.py` |
 | Expanded & engine-validated 520-team Reg M-D pool (96 species, 24 Perish Trap, 19 Hard TR) | `pools/teams_regmd.json` |
 | Paired 1,000-game parallel team-swapped evals (`ppk-eval`, `ppk-showdown`, Hibiki runner) | `arena.py`, `evaluate.py`, `showdown_bench.py` |
@@ -218,7 +219,7 @@ A prioritized backlog of **unimplemented** ideas from the pkmn.ai Discord archiv
 
 1. **Exact chance-branching hook:** force misses, secondary effects, KO vs. median non-KO damage roll, and >20–30% HP crits (Nessie achieved ~0.3% RMS vs. full enumeration without random seeds).
 2. **Speed-comparison & activation-order events:** emit an event at every site the engine compares/reads speed or ability activation order so the Python belief tracker can be fuzzed for 100% coverage (`nessiedev` 11-07).
-3. **Batch arbitrary mid-game state seeding in `VecEnv`:** enables fast mid-game / Perish / lost-game curriculum starts inside PPO rollouts.
+3. **Load a position into one `VecEnv` slot** (`fork_from` fills every slot with the same one): for made-up starts such as 3v2 or a Perish Song about to go off, and to skip the replays of `--midgame-frac`, which already restarts our own games without it.
 4. **Nasty mechanic torture tests to forward:** Metal Burst / Comeuppance non-integer damage into Substitute; Mega Absol Curse vs. Good as Gold on same turn; Normal Gem boosting landing Future Sight; Flash Fire partner accuracy check vs. spread Fire moves; Perish Song + Eject Button + Dondozo interactions; `partiallytrapped` / `lockedmove` `from_state` counter resampling without losing packed move/source metadata.
 
 ---
