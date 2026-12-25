@@ -22,4 +22,6 @@ exec docker run --rm $TTY --user 1000:1000 --hostname tower-rl \
   -v /mnt/user/transfer/ppk-samples:/samples -e PPK_SAMPLES_DIR=/samples \
   -e HOME=/work/cache/home -e UV_CACHE_DIR=/work/cache/uv -e CARGO_HOME=/work/cache/cargo \
   -e UV_PYTHON_INSTALL_DIR=/work/cache/python \
+  -e TORCHINDUCTOR_CACHE_DIR=/work/cache/inductor -e TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+  -e TRITON_CACHE_DIR=/work/cache/triton \
   -w /work/ppokemon-rl ppk-rl "$@"

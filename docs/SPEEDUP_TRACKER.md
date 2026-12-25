@@ -22,6 +22,19 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 
 ---
 
+## Measured Cumulative Throughput on `tower` (`12.04M` Gen-9 `movepool` + 72-snap GPU League + CTS + `hl_gauss` + `all,cts`, Linux RTX 4060 Ti 16 GB, `ep=3, mb=1536, lr=3e-5`, Triton `torch.compile` active)
+
+| Milestone / Arm (`tower` RTX 4060 Ti) | `collect_s` | `train_s` | Wall / update | Throughput | Speedup | Peak VRAM (alloc / res) |
+|---|---:|---:|---:|---:|---:|---:|
+| Pre-speedup `xformer-md-cts-009` baseline (`256×64`, full PPO) | `12.60 s` | `25.60 s` | `38.20 s` | `~630 dec/s` | `1.00×` | `~13.2 GiB` |
+| **Arm A:** Exact packs v1+v2+P1b (`--no-compile`, full PPO, `256×64`) | `9.39 s` | `20.60 s` | `29.99 s` | `796 dec/s` | **`1.27×`** | `10.47 / 10.79 GiB` |
+| **Arm B:** + `--ht-subsample` + `512×32` (`--no-compile`) | `6.76 s` | `10.82 s` | `17.57 s` | `1,343 dec/s` | **`2.17×`** | `10.12 / 10.44 GiB` |
+| **Arm C:** + Linux `--compile` (`agent` + `magnet` + static `K`-bucket `BatchedTransformerRunner`, warm `u=7..9`) | **`4.77 s`** | **`6.66 s`** | **`11.43 s`** | **`~2,070 dec/s`** | **`3.34×`** | **`8.03 / 8.35 GiB`** (`-4.9 GiB`!) |
+
+*`tower` warm Arm C waterfall (`11.43 s/u`): `wf_grad_s 5.94 s` (52%) · `wf_league_s 1.96 s` (17%) · `wf_learner_s 1.47 s` (13%) · `wf_rollout_s 0.97 s` (8%) · `wf_prep_s 0.72 s` (6%) · `wf_encode_s 0.36 s` (3%) · `wf_sim_s 0.13 s` (1%). A 3,000-update Gen-9 run drops from **`38.6 h` → `~11.5 h`** with **`~8 GiB` free VRAM headroom** on the 16 GB 4060 Ti. One-time cold Triton compile across `u=1..6` took `~6 min` (zero recompiles from `u=7` onward).*
+
+---
+
 ## Shipped & Verified
 
 | # | Speedup | Status | Type | Measured Impact | Where It Lives |
@@ -34,13 +47,14 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 | 6 | **Batched GPU `assert_model_finite()` checkpoint gate** | **Shipped** (`5b61d9c`) | Exact | Single GPU sync before saving; blocks NaN-poisoned checkpoints | `ppo.py` |
 | 7 | **League exact forced-single-action skip** (`n_legal == 1`) | **Shipped** (`5b61d9c`) | Exact | Skips GPU forward on forced 1-choice turns (`logp = 0.0`) | `league.py` |
 | 8 | **League 2-tier count-sorted split + cached `vmap` + zero-copy full-group gather** (`k >= 4`, pad `>= 12%`, `saved >= 100`, rel `>= 8%`) | **Shipped** (`5b61d9c`) | Exact | Cuts skewed-tail padding without thrashing flat tails | `league.py` |
-| 9 | **`--compile`** (`torch.compile(..., dynamic=True)` on CUDA when Triton is available; auto-skips on Windows) | **Shipped** (`5b61d9c`) | Exact | Default ON; ready to benchmark live on `tower` (Linux) | `ppo.py`, `arena.py` |
+| 9 | **`--compile`** (`torch.compile(..., dynamic=True)` on CUDA when Triton is available; auto-skips on Windows) | **Shipped** (`5b61d9c`) | Exact | Verified on `tower` Linux (RTX 4060 Ti): `wf_grad_s 9.61 → 5.94 s` (`1.62×`), `wf_learner_s 2.48 → 1.47 s` (`1.69×`), `wf_league_s 2.85 → 1.96 s` (`1.45×`), peak VRAM `10.44 → 8.35 GiB` (`-2.1 GiB`) | `ppo.py`, `arena.py`, `batched_transformer.py` |
 | 10 | **`--gc-freeze`** (`gc.collect()` + `gc.freeze()` after update 1 + 30-min sweeps) | **Shipped** (`5b61d9c`) | Exact | Eliminates Python gen-2 GC pauses | `ppo.py` |
 | 11 | **7-part waterfall telemetry** (`wf_sim/encode/learner/league/rollout/prep/grad_s`) + `expandable_segments:True` | **Shipped** (`5b61d9c`) | Exact / Infra | Live bottleneck visibility in `metrics.jsonl` + dashboard; cuts VRAM fragmentation | `arena.py`, `ppo.py`, `dashboard.py`, `dashboard.html`, `server/run.sh` |
 | 12 | **Unbiased `1/p` Horvitz-Thompson advantage subsampling** (`--ht-subsample`, `35%` top + `25%` low → `~51.25%` rows) | **Shipped** (`5b61d9c`, opt-in) | Non-exact (**Tier-3 PASS**) | `train_s` `11.07 → 5.80 s` (`-47.6%`), total **`1.47×`**; 200u A/B H2H `50.3% ± 1.4%` (`meta`, 4,000g), `ppk-panel` beat/tied Full on **5/5 pools** | `ppo.py`, `auxiliary.py` |
 | 13 | **Frozen static `MoveEncoder`/`movepool` table caching** (`frozen_inference_tables()` + precomputed stacked tables in `League._restack()`) | **Shipped** (`444d88e`) | Exact | `-8.4%` League `vmap` fwd + faster learner & eval inference; auto-disabled under grad | `transformer.py`, `league.py`, `ppo.py`, `evaluate.py` |
 | 14 | **Chunked `Rollout` obs/struct/CTS (`Rollout.add_round`) + direct `opp_comps` packing in `auxiliary.targets`** | **Shipped** (`444d88e`) | Exact | Eliminates per-decision Python boxing in `collect()`; `-23%` aux target prep | `ppo.py`, `cts.py`, `auxiliary.py` |
-| 15 | **Explicit `(K, B)` `bmm` stacked `League` tail + static `K`-buckets + `aux.*` weight pruning** (`BatchedTransformerRunner`, `dynamic=None` + `mark_static(K)` + `mark_dynamic(B)` on Linux CUDA, persistent across `_restack()`) | **Shipped** | Exact | `1.43×–1.49×` faster League fwd (`wf_league_s 1.61 → 1.13 s`, `-30%`, `collect_s 4.01 → 3.52 s`) even eager on Windows; compiles cleanly on Linux; drops `aux.*`/table weights from League GPU VRAM | `batched_transformer.py`, `league.py`, `ppo.py` |
+| 15 | **Explicit `(K, B)` `bmm` stacked `League` tail + static `K`-buckets + `aux.*` weight pruning** (`BatchedTransformerRunner`, `dynamic=None` + `mark_static(K)` + `mark_dynamic(B)` on Linux CUDA, persistent across `_restack()`) | **Shipped** (`2950973`) | Exact | `1.43×–1.49×` faster League fwd (`wf_league_s 1.61 → 1.13 s`, `-30%`, `collect_s 4.01 → 3.52 s`) even eager on Windows; `1.45×` faster again compiled on Linux (`wf_league_s 1.96 s` on 72-snap GPU League); drops `aux.*`/table weights from League GPU VRAM | `batched_transformer.py`, `league.py`, `ppo.py` |
+| 16 | **Persistent NVMe Inductor & Triton kernel cache in `server/run.sh`** (`TORCHINDUCTOR_CACHE_DIR=/work/cache/inductor`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1`, `TRITON_CACHE_DIR=/work/cache/triton`) | **Shipped** | Exact / Infra | Persists compiled Triton/Inductor graphs across `--rm` Docker runs on `tower`, eliminating the `~6 min` cold compile warmup on restarts | `server/run.sh` |
 
 ---
 
@@ -63,8 +77,7 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 
 | Priority | Idea | Expected Impact | Effort | Target Bottleneck / Notes |
 |---|---|---|---|---|
-| **P0** | **Measure `--compile` (`torch.compile`) + `--ht-subsample` + `512×32` on `tower` (Linux)** | High (`~1.2–1.5×` extra on top of `1.93×`) | Trivial (already implemented) | Windows lacked Triton so `--compile` auto-skipped locally. `xformer-md-cts-009` baseline on `tower` RTX 4060 Ti was **`~38.0 s/u`** (`collect 12.6 s` + `train 25.6 s`, `~630 dec/s`). Waiting for Stage 3c Hibiki evals to finish before pulling & benchmarking. |
-| **P1** | **2-D `envs × rounds × minibatch` sweep on `tower` (16 GB 4060 Ti) & local (24 GB 3090)** | Low–Medium (`~5–15%` speed, up to `-3.8 GiB` VRAM via smaller `mb`) | Low | VRAM profiling showed `7.65 GiB` of peak `9.26 GiB` is `TransformerBlock` activations (`0.86 GiB/block × 8` at `mb=1536`). Once P0 (`--compile` + HT) is measured on `tower`, sweep `(envs, rounds, minibatch)` jointly (`mb=1024/1536/2048`). |
+| **P1** | **2-D `envs × rounds × minibatch` sweep on `tower` (16 GB 4060 Ti) & local (24 GB 3090)** | Low–Medium (`~5–15%` speed) | Low | With compiled Arm C using only `8.35 / 16.4 GiB` on `tower`, we now have **`~8 GiB` free VRAM** — worth sweeping `minibatch` (`1536 → 2048/3072`) and `(envs, rounds)` (`512×32` vs `768×22`) to squeeze even more GPU utilization on `tower`. |
 | **P2** | **Promote `--ht-subsample` to default ON (or standard preset in run scripts)** | Ergonomic / Ops | Trivial | Already passed 200-update Tier-3 A/B + 4,000g H2H + 5/5 `ppk-panel` pools (`-47.6%` `train_s`). Keep flag toggleable via `--no-ht-subsample`. |
 | **P3** | **Sync-free GPU-side `optimizer.found_inf` NaN guard** | Low (safety + tiny sync savings) | Low | Only needed if we add per-minibatch NaN-skipping or static CUDA graphs; our current once-per-save `assert_model_finite()` already avoids per-step syncs. |
 | **P3** | **2-GPU actor/learner overlap** (`collect` on GPU 1, `ppo_update` on GPU 0 + fresh BF16 critic pass) | High (`~1.35–1.5×`) **only on 2+ GPUs** | Medium | Single-GPU overlap stalled at `1.09×` due to SM contention; on dedicated 2-GPU hardware there is zero SM contention and `collect_s` hides completely behind `train_s`. |
