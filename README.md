@@ -126,6 +126,10 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `showdown.py`, `showdown_bench.py`: `ppk-showdown`, a checkpoint against poke-env Showdown
   bots or external challengers (`--challenge`, e.g. Foul Play Doubles) on a local server (supports
   `--teams` and `--search`).
+- `turn_edge.py`: `python -m ppokemon_rl.turn_edge <replays> --checkpoint <ckpt>` shows at which turns
+  games saved with `ppk-showdown --save-replays all` are won and lost: on reaching a turn, our win
+  chance if both sides played like us from there, against the actual score. What it showed against
+  Hibiki is in `docs/HIBIKI_FINDINGS.md`.
 
 A run writes `runs/<run>/`: `config.json` with the engine commit, `train.log`, `metrics.jsonl`,
 checkpoints (`latest.pt`, `update_NNNN.pt`), and `panics.jsonl` if any `VecEnv` slot panicked.
