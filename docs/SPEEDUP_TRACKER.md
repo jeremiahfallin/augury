@@ -86,6 +86,7 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 | 6 | **Blanket Linux THP disable (`NUMPY_MADVISE_HUGEPAGE=0`)** | **Rejected** (gist Section 3B/4) | Flat (`1.005×`) to `-18%` slower on healthy hosts; only use if a specific machine shows multi-second THP compaction stalls. |
 | 7 | **Unfused math attention (`Q@K^T + masked_fill + softmax`) replacing PyTorch SDPA** | **Rejected** (gist Section 3B) | `-21.5%` slower on BF16 consumer GPUs. |
 | 8 | **Full-batch pre-tokenization when `--ht-subsample` is active** | **Rejected** (gist Section 3C) | Wastes GPU work tokenizing the ~49% of rows HT immediately discards before backward. |
+| 9 | **Dropping `--epochs 3 → 2` (with `--ht-subsample`)** | **Tested & rejected (Tier-3 A/B FAIL)** | Matched-seed 200-update A/B (`ep2-ab-ht-200` vs `ht-ab-ht-200`, RTX 3090, `lr=3e-5`): saved only `15.3%` wall (`2,459 → 2,082 s`, `1.18×`; `~1.22×` on `tower`) while halving `approx_kl` (`0.0042 → 0.0022`) and `clip_frac` (`4.6% → 2.3%`) and **losing on 5/5 `ppk-panel` pools** (`random -0.8±1.0`, `vgc -0.1±1.1`, `meta_mc -1.5±1.2`, `hibiki20 -1.1±1.2`, `regmd_new -1.1±1.2`; avg **`-0.92 pp`**) plus 4,000g paired H2H **`48.9% ± 1.5%`** vs `ht-ab-ht-200` (`49.3% ± 1.5%` vs `ht-ab-full-200`, `52.3%` vs `53.5%` against donor). Keep `--epochs 3`. |
 
 ---
 
@@ -93,8 +94,7 @@ Living tracker of systems, GPU, and algorithmic training speedups evaluated for 
 
 | Priority | Idea | Expected Impact | Effort | Target Bottleneck / Notes |
 |---|---|---|---|---|
-| **P2** | **Bake `--ht-subsample --envs 1024 --rounds 16 --minibatch 2048` into Gen-10+ run scripts** | Ergonomic / Ops | Trivial | `--ht-subsample` stays opt-in in `Config()` (preserving deterministic unit tests like `test_off_by_default`) and is enabled explicitly in production training scripts. |
-| **P3** | **`epochs=2` vs `3` (non-exact, requires Tier-3 200u A/B + `ppk-panel`)** | Medium (`~-2.0 s/u`, `-18%` wall) | Low code / ~40 min A/B | `wf_grad_s` is `5.98 s` (`54%` of wall); dropping 3 → 2 epochs is the only remaining large single-GPU lever, but is algorithmic/non-exact and needs a full Tier-3 gameplay parity gate. |
+| **P2** | **Bake `--ht-subsample --envs 1024 --rounds 16 --minibatch 2048 --epochs 3` into Gen-10+ run scripts** | Ergonomic / Ops | Trivial | `--ht-subsample` stays opt-in in `Config()` (preserving deterministic unit tests like `test_off_by_default`) and is enabled explicitly in production training scripts. |
 | **P3** | **FP8 matmuls on Ada Lovelace (`RTX 4060 Ti`)** | Uncertain (`~10–25%` on `wf_grad_s`) | High (+ Tier-3 A/B) | Ada supports FP8 Tensor Cores, but `d=384` RL Transformers are small/overhead-sensitive and require careful scaling + full Tier-3 stability validation. |
 | **P3** | **Sync-free GPU-side `optimizer.found_inf` NaN guard** | Low (safety + tiny sync savings) | Low | Only needed if we add per-minibatch NaN-skipping or static CUDA graphs; our current once-per-save `assert_model_finite()` already avoids per-step syncs. |
 | **P3** | **2-GPU actor/learner overlap** (`collect` on GPU 1, `ppo_update` on GPU 0 + fresh BF16 critic pass) | High (`~1.35–1.5×`) **only on 2+ GPUs** | Medium | Single-GPU overlap stalled at `1.09×` due to SM contention; on dedicated 2-GPU hardware there is zero SM contention and `collect_s` hides completely behind `train_s`. |
