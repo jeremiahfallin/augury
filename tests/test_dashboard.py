@@ -124,9 +124,11 @@ def test_http_endpoints_serve_strict_json_and_html(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as exc:
             opener.open(f"{base}/api/run/missing")
         assert exc.value.code == 404
+        exc.value.close()
         with pytest.raises(urllib.error.HTTPError) as exc:
             opener.open(f"{base}/api/tournament/missing")
         assert exc.value.code == 404
+        exc.value.close()
     finally:
         server.shutdown()
         server.server_close()
@@ -308,6 +310,7 @@ def test_dashboard_serves_discord_docs(tmp_path):
             with pytest.raises(urllib.error.HTTPError) as exc:
                 opener.open(f"{base}/api/doc/{bad}")
             assert exc.value.code == 404
+            exc.value.close()
     finally:
         server.shutdown()
         server.server_close()
@@ -396,6 +399,7 @@ def test_dashboard_serves_species_report(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as exc:
             opener.open(f"{base}/api/species/..%2Fescape")
         assert exc.value.code == 404
+        exc.value.close()
     finally:
         server.shutdown()
         server.server_close()
@@ -405,4 +409,105 @@ def test_dashboard_style_keys_match_move_style_without_numpy_import():
     from ppokemon_rl import dashboard, move_style
 
     assert dashboard.STYLE_SERIES_KEYS == move_style.STYLE_SERIES_KEYS
+
+
+def test_dashboard_sanitizes_nan_in_config_tournament_species_and_showdown(tmp_path):
+    run_dir = tmp_path / "nan-run"
+    run_dir.mkdir()
+    (run_dir / "config.json").write_text('{"config": {"updates": 10, "lr": NaN, "nested": [Infinity, 1.0]}}')
+    (run_dir / "metrics.jsonl").write_text('{"update": 1, "decisions": 100, "elapsed_s": 1.0}\n')
+    (run_dir / "tournament.json").write_text(
+        '{"teams": "meta", "standings": [{"name": "a", "elo": NaN, "ci95": Infinity}], "matrix": [[NaN]]}'
+    )
+    (run_dir / "species.json").write_text(
+        '{"battles": "bad_int", "summary": {"corr_impact": NaN}, "species": [{"name": "Pikachu", "win_rate": NaN}]}'
+    )
+    sd_dir = tmp_path / "showdown-nan"
+    sd_dir.mkdir()
+    (sd_dir / "config.json").write_text('{"checkpoint": "a.pt", "bad": NaN}')
+    (sd_dir / "summary.json").write_text('{"win_rate": NaN, "ci95": NaN, "nested": {"x": Infinity}}')
+
+    server = create_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{base}/api/runs") as r:
+            listing = json.loads(r.read())
+        assert listing["runs"][0]["config"]["lr"] is None
+        assert listing["runs"][0]["config"]["nested"] == [None, 1.0]
+        assert listing["showdown"][0]["summary"]["win_rate"] is None
+        assert listing["showdown"][0]["summary"]["nested"]["x"] is None
+        assert listing["species_reports"][0]["battles"] == 0
+        with opener.open(f"{base}/api/tournament/nan-run") as r:
+            td = json.loads(r.read())
+        assert td["standings"][0]["elo"] is None
+        assert td["matrix"] == [[None]]
+        with opener.open(f"{base}/api/species/nan-run") as r:
+            sp = json.loads(r.read())
+        assert sp["species"][0]["win_rate"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_resumed_run_eta_and_cache_eviction(tmp_path):
+    # Simulate a --resume appending metrics where elapsed_s resets to 0.0
+    rows = [
+        {"update": 1, "decisions": 1000, "collect_s": 2.0, "train_s": 3.0, "elapsed_s": 5.0},
+        {"update": 2, "decisions": 1000, "collect_s": 2.0, "train_s": 3.0, "elapsed_s": 10.0},
+        {"update": 3, "decisions": 1000, "collect_s": 2.0, "train_s": 3.0, "elapsed_s": 15.0},
+        # Resumed at update 4: elapsed_s restarted at 5.0 (< 15.0)
+        {"update": 4, "decisions": 1000, "collect_s": 2.0, "train_s": 3.0, "elapsed_s": 5.0},
+    ]
+    _write_run(tmp_path, "resumed-run", updates=100, rows=rows)
+    store = RunStore(tmp_path)
+    summary = store.list_all()["runs"][0]
+    assert summary["sec_per_update"] == pytest.approx(5.0)
+    assert summary["eta_s"] == pytest.approx(96 * 5.0)
+    assert len(store._metrics_cache) == 1
+
+    # Add a second resumed update (elapsed_s now increases 5.0 -> 11.0 => 6.0 s/u)
+    with (tmp_path / "resumed-run" / "metrics.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"update": 5, "decisions": 1000, "collect_s": 2.5, "train_s": 3.5, "elapsed_s": 11.0}) + "\n")
+    summary2 = store.list_all()["runs"][0]
+    assert summary2["sec_per_update"] == pytest.approx(6.0)
+    assert summary2["eta_s"] == pytest.approx(95 * 6.0)
+
+    # Deleting the run evicts its stale cache entry on next list_all()
+    import shutil
+    shutil.rmtree(tmp_path / "resumed-run")
+    assert store.list_all()["runs"] == []
+    assert len(store._metrics_cache) == 0
+
+
+def test_dashboard_query_system_ttl_cache_and_na_fields(monkeypatch):
+    from types import SimpleNamespace
+    from ppokemon_rl import dashboard
+
+    calls = 0
+
+    def fake_run(cmd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if "--query-gpu=" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="NVIDIA RTX 4060 Ti, 42, [N/A], 16384, [N/A]\n")
+        return SimpleNamespace(returncode=0, stdout="1234, /usr/bin/python3, [N/A]\n")
+
+    monkeypatch.setattr(dashboard.subprocess, "run", fake_run)
+    r1 = dashboard.query_system(force=True)
+    assert r1["gpu"]["name"] == "NVIDIA RTX 4060 Ti"
+    assert r1["gpu"]["util_pct"] == 42.0
+    assert r1["gpu"]["mem_used_mib"] is None
+    assert r1["gpu"]["mem_total_mib"] == 16384
+    assert r1["gpu"]["temp_c"] is None
+    assert r1["gpu"]["processes"] == [{"pid": "1234", "name": "python3", "mem_mib": 0}]
+    assert calls == 2
+
+    # Second call within TTL uses cache (no additional subprocess calls)
+    r2 = dashboard.query_system()
+    assert r2["gpu"]["name"] == "NVIDIA RTX 4060 Ti"
+    assert calls == 2
 

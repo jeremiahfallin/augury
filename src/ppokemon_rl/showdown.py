@@ -128,7 +128,7 @@ def summarize_showdown_results(results: list[dict]) -> dict:
     losses = sum(r["won"] is False for r in clean)
     ties = len(clean) - wins - losses
     n = len(clean)
-    p = (wins + 0.5 * ties) / n if n else float("nan")
+    p: float | None = (wins + 0.5 * ties) / n if n else None
 
     unmatched: dict[tuple[str, str], list[float]] = {}
     pair_means: list[float] = []
@@ -153,14 +153,22 @@ def summarize_showdown_results(results: list[dict]) -> dict:
             unmatched.setdefault((oh, th), []).append(sc)
 
     n_pairs = len(pair_means)
+    ci: float | None
     if n_pairs >= 2 and 2 * n_pairs == n:
         mean_s = sum(pair_means) / n_pairs
         var_s = sum((x - mean_s) ** 2 for x in pair_means) / (n_pairs - 1)
         ci = 1.96 * math.sqrt(var_s / n_pairs)
         paired_ci = True
-    else:
-        ci = 1.96 * math.sqrt(p * (1 - p) / n) if n else float("nan")
+    elif n and p is not None:
+        ci = 1.96 * math.sqrt(max(0.0, p * (1.0 - p)) / n)
         paired_ci = False
+    else:
+        ci = None
+        paired_ci = False
+    if p is not None and not math.isfinite(p):
+        p = None
+    if ci is not None and not math.isfinite(ci):
+        ci = None
 
     out: dict = {
         "battles": len(results),
@@ -248,11 +256,17 @@ def merge_showdown_worker_outputs(
             src = w_dir / "battles.jsonl"
             if not src.is_file():
                 continue
-            for line in src.read_text(encoding="utf-8").splitlines():
+            for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.strip():
                     continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
                 dst.write(line + "\n")
-                all_rows.append(json.loads(line))
+                all_rows.append(row)
 
     for idx, w_dir in enumerate(worker_dirs, start=1):
         for pat in ("desync-*.json", "stall-*.json"):
@@ -284,30 +298,39 @@ def merge_showdown_worker_outputs(
     parse_opp = 0
     has_parse_opp = False
     worker_summaries: list[dict] = []
+    worker_styles: list[dict | None] = []
 
     for meta, w_dir in zip(worker_meta, worker_dirs):
         ws_path = w_dir / "summary.json"
-        ws = json.loads(ws_path.read_text(encoding="utf-8")) if ws_path.is_file() else {}
-        dec = int(ws.get("search_decisions", 0))
+        ws: dict = {}
+        if ws_path.is_file():
+            try:
+                loaded = json.loads(ws_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    ws = loaded
+            except (OSError, json.JSONDecodeError):
+                ws = {}
+        worker_styles.append(ws.get("move_style") if isinstance(ws.get("move_style"), dict) else None)
+        dec = int(ws.get("search_decisions", 0) or 0)
         if dec > 0:
             total_search_dec += dec
-            total_search_ms += float(ws.get("avg_search_ms", 0.0)) * dec
-            total_search_leaves += float(ws.get("avg_search_leaves", 0.0)) * dec
+            total_search_ms += float(ws.get("avg_search_ms", 0.0) or 0.0) * dec
+            total_search_leaves += float(ws.get("avg_search_leaves", 0.0) or 0.0) * dec
         if "opponent_defaults_replaced" in ws:
             has_opp_defaults = True
-            total_opp_defaults += int(ws["opponent_defaults_replaced"])
+            total_opp_defaults += int(ws["opponent_defaults_replaced"] or 0)
         pe = ws.get("poke_env_parse_errors") or {}
-        parse_ours += int(pe.get("ours", 0))
+        parse_ours += int(pe.get("ours", 0) or 0)
         if "opponent" in pe:
             has_parse_opp = True
-            parse_opp += int(pe["opponent"])
+            parse_opp += int(pe["opponent"] or 0)
         worker_summaries.append({
             **meta,
-            "counted": int(ws.get("counted", 0)),
-            "wins": int(ws.get("wins", 0)),
-            "losses": int(ws.get("losses", 0)),
-            "ties": int(ws.get("ties", 0)),
-            "desyncs": int(ws.get("desyncs", 0)),
+            "counted": int(ws.get("counted", 0) or 0),
+            "wins": int(ws.get("wins", 0) or 0),
+            "losses": int(ws.get("losses", 0) or 0),
+            "ties": int(ws.get("ties", 0) or 0),
+            "desyncs": int(ws.get("desyncs", 0) or 0),
             "seconds": ws.get("seconds"),
         })
 
@@ -315,11 +338,7 @@ def merge_showdown_worker_outputs(
         s["search_decisions"] = total_search_dec
         s["avg_search_ms"] = round(total_search_ms / total_search_dec, 2)
         s["avg_search_leaves"] = round(total_search_leaves / total_search_dec, 1)
-    merged_style = merge_move_style_dicts([
-        json.loads((w_dir / "summary.json").read_text(encoding="utf-8")).get("move_style")
-        if (w_dir / "summary.json").is_file() else None
-        for w_dir in worker_dirs
-    ])
+    merged_style = merge_move_style_dicts(worker_styles)
     if merged_style is not None:
         s["move_style"] = merged_style
     if has_opp_defaults:

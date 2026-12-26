@@ -20,20 +20,41 @@ PORT=${PPK_SHOWDOWN_PORT:-8018}
 NAME=ppk-showdown
 IMAGE=ppk-agent
 
-as_user() { docker run --rm --network none -u 1000:1000 --cpuset-cpus=0-9,12-19 -v "$DIR:/w" -w /w/showdown "$IMAGE" "$@"; }
+patch_hash() {
+  sha256sum "$PATCH" 2>/dev/null | awk '{print $1}'
+}
+
+image_id() {
+  docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo ""
+}
+
+engine_pin() {
+  tr -d '[:space:]' < "$ROOT/ppokemon-engine/SHOWDOWN_PIN" 2>/dev/null || echo ""
+}
 
 build() {
   mkdir -p "$DIR"
-  rm -rf "$DIR/showdown"
+  rm -rf "$DIR/showdown.tmp"
   # As root: a few of the image's .git files aren't readable by uid 1000.
-  docker run --rm --network none -u 0 -v "$DIR:/w" "$IMAGE" \
-    sh -c 'cp -a /opt/showdown /w/showdown && chown -R 1000:1000 /w/showdown && chmod -R u+w /w/showdown'
+  docker run --rm --network none -u 0 --cpuset-cpus=0-9,12-19 -v "$DIR:/w" "$IMAGE" \
+    sh -c 'cp -a /opt/showdown /w/showdown.tmp && chown -R 1000:1000 /w/showdown.tmp && chmod -R u+w /w/showdown.tmp'
   cp "$PATCH" "$DIR/ppk-mirror.patch"
   chown 1000:1000 "$DIR" "$DIR/ppk-mirror.patch"
-  as_user sh -c 'git -c safe.directory="*" apply /w/ppk-mirror.patch && node build >/dev/null'
-  as_user grep -q ppkMirror dist/sim/battle.js
-  have=$(as_user git -c safe.directory="*" rev-parse HEAD)
-  pin=$(cat "$ROOT/ppokemon-engine/SHOWDOWN_PIN" 2>/dev/null || echo "")
+  docker run --rm --network none -u 1000:1000 --cpuset-cpus=0-9,12-19 -v "$DIR:/w" -w /w/showdown.tmp "$IMAGE" \
+    sh -c 'git -c safe.directory="*" apply /w/ppk-mirror.patch && node build >/dev/null && grep -q ppkMirror dist/sim/battle.js'
+  have=$(docker run --rm --network none -u 1000:1000 --cpuset-cpus=0-9,12-19 -v "$DIR:/w" -w /w/showdown.tmp "$IMAGE" \
+    git -c safe.directory="*" rev-parse HEAD)
+  pin=$(engine_pin)
+  ph=$(patch_hash)
+  img=$(image_id)
+  printf '%s %s %s\n' "$ph" "$have" "$img" > "$DIR/showdown.tmp/.ppk-stamp"
+  chown 1000:1000 "$DIR/showdown.tmp/.ppk-stamp"
+  rm -rf "$DIR/showdown.old"
+  if [ -d "$DIR/showdown" ]; then
+    mv "$DIR/showdown" "$DIR/showdown.old"
+  fi
+  mv "$DIR/showdown.tmp" "$DIR/showdown"
+  rm -rf "$DIR/showdown.old"
   echo "Built Showdown $have with the mirror patch."
   if [ -n "$pin" ] && [ "$pin" != "$have" ]; then
     echo "WARNING: the training engine (../ppokemon-engine) is pinned to Showdown $pin."
@@ -41,8 +62,23 @@ build() {
   fi
 }
 
+needs_build() {
+  [ -f "$DIR/showdown/dist/sim/battle.js" ] || return 0
+  grep -q ppkMirror "$DIR/showdown/dist/sim/battle.js" || return 0
+  [ -f "$DIR/showdown/.ppk-stamp" ] || return 0
+  want_ph=$(patch_hash)
+  have_ph=$(awk '{print $1}' "$DIR/showdown/.ppk-stamp" 2>/dev/null || echo "")
+  [ -n "$want_ph" ] && [ "$want_ph" = "$have_ph" ] || return 0
+  want_img=$(image_id)
+  have_img=$(awk '{print $3}' "$DIR/showdown/.ppk-stamp" 2>/dev/null || echo "")
+  if [ -n "$want_img" ] && [ "$want_img" != "$have_img" ]; then
+    return 0
+  fi
+  return 1
+}
+
 start() {
-  [ -f "$DIR/showdown/dist/sim/battle.js" ] && grep -q ppkMirror "$DIR/showdown/dist/sim/battle.js" || build
+  if needs_build; then build; fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   docker run -d --name "$NAME" -u 1000:1000 --cpuset-cpus=0-9,12-19 --memory 2g -p "$PORT:$PORT" \
     -v "$DIR:/w" -w /w/showdown "$IMAGE" node pokemon-showdown start --skip-build --no-security "$PORT" >/dev/null

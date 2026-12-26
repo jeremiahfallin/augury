@@ -17,7 +17,7 @@ RUN mkdir /packages && \
     /venv/bin/pip install -v --target /packages /src/poke-engine-doubles/poke-engine-py \
         --config-settings="build-args=--features poke-engine/${GEN} --no-default-features"
 
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
 WORKDIR /foul-play
 COPY foul-play-doubles/config.py /foul-play/config.py

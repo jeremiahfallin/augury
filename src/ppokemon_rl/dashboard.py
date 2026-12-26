@@ -14,6 +14,7 @@ import json
 import math
 import statistics
 import subprocess
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -190,6 +191,29 @@ def _clean_num(val: Any) -> int | float | None:
     if isinstance(val, float):
         return val if math.isfinite(val) else None
     return None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+        return int(f) if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -615,7 +639,20 @@ class RunStore:
 
     def __init__(self, runs_dir: Path):
         self.runs_dir = runs_dir
+        self._lock = threading.Lock()
         self._metrics_cache: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+
+    def _safe_run_dir(self, name: str) -> Path | None:
+        if not name or name != Path(name).name or name.startswith("."):
+            return None
+        try:
+            root = self.runs_dir.resolve()
+            candidate = (self.runs_dir / name).resolve()
+            if not candidate.is_relative_to(root) or candidate == root:
+                return None
+            return candidate
+        except (OSError, ValueError):
+            return None
 
     def _load_metrics(self, run_dir: Path) -> dict[str, Any]:
         metrics_path = run_dir / "metrics.jsonl"
@@ -625,9 +662,10 @@ class RunStore:
             st = metrics_path.stat()
         except OSError:
             return {"rows": 0, "mtime": 0.0, "series": {}, "latest": {}, "sec_per_update": None}
-        cached = self._metrics_cache.get(metrics_path)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2]
+        with self._lock:
+            cached = self._metrics_cache.get(metrics_path)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
 
         cols: dict[str, list[int | float | None]] = {k: [] for k in SERIES_KEYS}
         cols["cum_battles"] = []
@@ -678,14 +716,39 @@ class RunStore:
         latest["cum_battles"] = cum_battles
         latest["total_panics"] = total_panics
 
-        # Recent decisions/s and per-update wall speed for ETA estimation.
+        # Recent per-update wall speed for ETA estimation (immune to elapsed_s resets on --resume).
         eta_per_update_s = None
         if rows >= 2:
-            span = min(rows - 1, 20)
-            u0, u1 = cols["update"][-1 - span], cols["update"][-1]
-            e0, e1 = cols["elapsed_s"][-1 - span], cols["elapsed_s"][-1]
-            if u0 is not None and u1 is not None and e0 is not None and e1 is not None and u1 > u0:
-                eta_per_update_s = max(0.0, (e1 - e0) / (u1 - u0))
+            # Walk back up to 20 rows within the latest monotonically increasing (update, elapsed_s) run.
+            end_i = rows - 1
+            u_end = cols["update"][end_i]
+            e_end = cols["elapsed_s"][end_i]
+            if u_end is not None and e_end is not None:
+                start_i = end_i
+                min_i = max(0, end_i - 20)
+                cur_u, cur_e = u_end, e_end
+                for idx in range(end_i - 1, min_i - 1, -1):
+                    u_i = cols["update"][idx]
+                    e_i = cols["elapsed_s"][idx]
+                    if u_i is None or e_i is None or u_i >= cur_u or e_i > cur_e:
+                        break
+                    start_i = idx
+                    cur_u, cur_e = u_i, e_i
+                if start_i < end_i and u_end > cur_u:
+                    eta_per_update_s = max(0.0, (e_end - cur_e) / (u_end - cur_u))
+        if eta_per_update_s is None and rows >= 1:
+            # Fallback right after a --resume boundary: sum recent per-update step timings.
+            recent_wall = []
+            for idx in range(max(0, rows - 10), rows):
+                parts = [
+                    cols[k][idx]
+                    for k in ("collect_s", "train_s", "eval_s", "exploiter_s", "tourney_s")
+                    if cols[k][idx] is not None
+                ]
+                if parts:
+                    recent_wall.append(float(sum(parts)))
+            if recent_wall:
+                eta_per_update_s = float(statistics.median(recent_wall))
 
         parsed = {
             "rows": rows,
@@ -694,7 +757,8 @@ class RunStore:
             "latest": latest,
             "sec_per_update": eta_per_update_s,
         }
-        self._metrics_cache[metrics_path] = (st.st_mtime_ns, st.st_size, parsed)
+        with self._lock:
+            self._metrics_cache[metrics_path] = (st.st_mtime_ns, st.st_size, parsed)
         return parsed
 
     def _run_summary(self, run_dir: Path, now: float) -> dict[str, Any]:
@@ -721,6 +785,10 @@ class RunStore:
 
         panics_logged = max(int(latest.get("total_panics") or 0), _count_lines(run_dir / "panics.jsonl"))
         health = assess_run_health(cfg, m["series"], latest, m["rows"], panics_logged)
+        try:
+            dir_mtime = run_dir.stat().st_mtime
+        except OSError:
+            dir_mtime = 0.0
         return {
             "name": run_dir.name,
             "kind": health["kind"],
@@ -729,7 +797,7 @@ class RunStore:
             "host": cfg_file.get("host") or "",
             "torch": cfg_file.get("torch") or "",
             "engine_commit": cfg_file.get("engine_commit") or "",
-            "mtime": m["mtime"] or run_dir.stat().st_mtime,
+            "mtime": m["mtime"] or dir_mtime,
             "rows": m["rows"],
             "update": cur_update,
             "target_updates": target_updates,
@@ -747,58 +815,74 @@ class RunStore:
         showdown: list[dict[str, Any]] = []
         tournaments: list[dict[str, Any]] = []
         species_reports: list[dict[str, Any]] = []
+        seen_metrics: set[Path] = set()
         if self.runs_dir.is_dir():
-            for child in sorted(self.runs_dir.iterdir()):
-                if not child.is_dir() or child.name.startswith("."):
+            try:
+                children = sorted(self.runs_dir.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                try:
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    has_metrics = (child / "metrics.jsonl").is_file()
+                    has_summary = (child / "summary.json").is_file()
+                    has_config = (child / "config.json").is_file()
+                    if has_metrics:
+                        seen_metrics.add(child / "metrics.jsonl")
+                    tourney_path = child / "tournament.json"
+                    if tourney_path.is_file():
+                        tdata = _read_json(tourney_path)
+                        standings = tdata.get("standings") if isinstance(tdata.get("standings"), list) else []
+                        top = standings[0] if (standings and isinstance(standings[0], dict)) else {}
+                        hist = tdata.get("history") if isinstance(tdata.get("history"), list) else []
+                        tournaments.append({
+                            "name": child.name,
+                            "mtime": tourney_path.stat().st_mtime,
+                            "teams": tdata.get("teams", ""),
+                            "n_participants": len(standings),
+                            "top_name": top.get("name", ""),
+                            "top_elo": _clean_num(top.get("elo")),
+                            "has_history": len(hist) >= 2,
+                        })
+                    species_path = child / "species.json"
+                    if species_path.is_file():
+                        sdata = _read_json(species_path)
+                        ssum = sdata.get("summary") if isinstance(sdata.get("summary"), dict) else {}
+                        sp_list = sdata.get("species") if isinstance(sdata.get("species"), list) else []
+                        species_reports.append({
+                            "name": child.name,
+                            "mtime": species_path.stat().st_mtime,
+                            "checkpoint": sdata.get("checkpoint", ""),
+                            "opponent": sdata.get("opponent", ""),
+                            "teams": sdata.get("teams", ""),
+                            "cts": bool(sdata.get("cts", False)),
+                            "species_mode": sdata.get("species_mode", ""),
+                            "battles": _safe_int(sdata.get("battles"), 0),
+                            "species_count": _safe_int(ssum.get("species_count"), len(sp_list)),
+                            "corr_impact": _clean_num(ssum.get("corr_impact")),
+                        })
+                    if has_summary and not has_metrics:
+                        cfg = _read_json(child / "config.json")
+                        summary = _read_json(child / "summary.json")
+                        showdown.append({
+                            "name": child.name,
+                            "mtime": (child / "summary.json").stat().st_mtime,
+                            "config": _sanitize_json(cfg),
+                            "summary": _sanitize_json(summary),
+                        })
+                    elif has_metrics or has_config:
+                        summary_obj = self._run_summary(child, now)
+                        summary_obj["has_tournament"] = tourney_path.is_file()
+                        summary_obj["has_species"] = species_path.is_file()
+                        runs.append(summary_obj)
+                except OSError:
                     continue
-                has_metrics = (child / "metrics.jsonl").is_file()
-                has_summary = (child / "summary.json").is_file()
-                has_config = (child / "config.json").is_file()
-                tourney_path = child / "tournament.json"
-                if tourney_path.is_file():
-                    tdata = _read_json(tourney_path)
-                    standings = tdata.get("standings") if isinstance(tdata.get("standings"), list) else []
-                    top = standings[0] if standings else {}
-                    tournaments.append({
-                        "name": child.name,
-                        "mtime": tourney_path.stat().st_mtime,
-                        "teams": tdata.get("teams", ""),
-                        "n_participants": len(standings),
-                        "top_name": top.get("name", ""),
-                        "top_elo": _clean_num(top.get("elo")),
-                        "has_history": len(tdata.get("history") or []) >= 2,
-                    })
-                species_path = child / "species.json"
-                if species_path.is_file():
-                    sdata = _read_json(species_path)
-                    ssum = sdata.get("summary") if isinstance(sdata.get("summary"), dict) else {}
-                    species_reports.append({
-                        "name": child.name,
-                        "mtime": species_path.stat().st_mtime,
-                        "checkpoint": sdata.get("checkpoint", ""),
-                        "opponent": sdata.get("opponent", ""),
-                        "teams": sdata.get("teams", ""),
-                        "cts": bool(sdata.get("cts", False)),
-                        "species_mode": sdata.get("species_mode", ""),
-                        "battles": int(sdata.get("battles") or 0),
-                        "species_count": int(ssum.get("species_count") or len(sdata.get("species") or [])),
-                        "corr_impact": _clean_num(ssum.get("corr_impact")),
-                    })
-                if has_summary and not has_metrics:
-                    cfg = _read_json(child / "config.json")
-                    summary = _read_json(child / "summary.json")
-                    showdown.append({
-                        "name": child.name,
-                        "mtime": (child / "summary.json").stat().st_mtime,
-                        "config": cfg,
-                        "summary": {k: (_clean_num(v) if isinstance(v, (int, float)) else v)
-                                    for k, v in summary.items()},
-                    })
-                elif has_metrics or has_config:
-                    summary_obj = self._run_summary(child, now)
-                    summary_obj["has_tournament"] = tourney_path.is_file()
-                    summary_obj["has_species"] = species_path.is_file()
-                    runs.append(summary_obj)
+
+        with self._lock:
+            stale = [p for p in self._metrics_cache if p not in seen_metrics]
+            for p in stale:
+                self._metrics_cache.pop(p, None)
 
         # Running first, then newest mtime first.
         runs.sort(key=lambda r: (0 if r["status"] == "running" else 1, -r["mtime"]))
@@ -815,10 +899,8 @@ class RunStore:
         }
 
     def get_run(self, name: str) -> dict[str, Any] | None:
-        if not name or name != Path(name).name or name.startswith("."):
-            return None
-        run_dir = self.runs_dir / name
-        if not run_dir.is_dir():
+        run_dir = self._safe_run_dir(name)
+        if run_dir is None or not run_dir.is_dir():
             return None
         now = time.time()
         summary = self._run_summary(run_dir, now)
@@ -830,26 +912,53 @@ class RunStore:
         return summary
 
     def get_tournament(self, name: str) -> dict[str, Any] | None:
-        if not name or name != Path(name).name or name.startswith("."):
+        run_dir = self._safe_run_dir(name)
+        if run_dir is None:
             return None
-        path = self.runs_dir / name / "tournament.json"
+        path = run_dir / "tournament.json"
         if not path.is_file():
             return None
         data = _read_json(path)
         return data if data else None
 
     def get_species_report(self, name: str) -> dict[str, Any] | None:
-        if not name or name != Path(name).name or name.startswith("."):
+        run_dir = self._safe_run_dir(name)
+        if run_dir is None:
             return None
-        path = self.runs_dir / name / "species.json"
+        path = run_dir / "species.json"
         if not path.is_file():
             return None
         data = _read_json(path)
         return data if data else None
 
 
-def query_system() -> dict[str, Any]:
-    """Optional GPU telemetry via `nvidia-smi` (returns `gpu: None` if unavailable)."""
+_SYSTEM_CACHE_TTL_S = 3.0
+_system_cache_lock = threading.Lock()
+_system_cache_ts: float = 0.0
+_system_cache_val: dict[str, Any] | None = None
+
+
+def _parse_optional_float(raw: str) -> float | None:
+    try:
+        v = float(raw.strip())
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _parse_optional_int(raw: str) -> int | None:
+    v = _parse_optional_float(raw)
+    return int(v) if v is not None else None
+
+
+def query_system(*, force: bool = False) -> dict[str, Any]:
+    """Optional GPU telemetry via `nvidia-smi` (returns `gpu: None` if unavailable; 3s TTL cached)."""
+    global _system_cache_ts, _system_cache_val
+    now_mono = time.monotonic()
+    with _system_cache_lock:
+        if not force and _system_cache_val is not None and (now_mono - _system_cache_ts) < _SYSTEM_CACHE_TTL_S:
+            return dict(_system_cache_val)
+
     gpu = None
     try:
         res = subprocess.run(
@@ -862,10 +971,10 @@ def query_system() -> dict[str, Any]:
             if len(parts) >= 5:
                 gpu = {
                     "name": parts[0],
-                    "util_pct": _clean_num(float(parts[1])) if parts[1].replace(".", "", 1).isdigit() else None,
-                    "mem_used_mib": int(float(parts[2])),
-                    "mem_total_mib": int(float(parts[3])),
-                    "temp_c": int(float(parts[4])) if parts[4].replace(".", "", 1).isdigit() else None,
+                    "util_pct": _parse_optional_float(parts[1]),
+                    "mem_used_mib": _parse_optional_int(parts[2]),
+                    "mem_total_mib": _parse_optional_int(parts[3]),
+                    "temp_c": _parse_optional_int(parts[4]),
                     "processes": [],
                 }
         if gpu is not None:
@@ -881,11 +990,15 @@ def query_system() -> dict[str, Any]:
                         gpu["processes"].append({
                             "pid": bits[0],
                             "name": Path(bits[1]).name,
-                            "mem_mib": int(float(bits[2])) if bits[2].replace(".", "", 1).isdigit() else 0,
+                            "mem_mib": _parse_optional_int(bits[2]) or 0,
                         })
     except (OSError, subprocess.TimeoutExpired, ValueError):
         gpu = None
-    return {"gpu": gpu, "server_time": time.time()}
+    result = {"gpu": gpu, "server_time": time.time()}
+    with _system_cache_lock:
+        _system_cache_ts = time.monotonic()
+        _system_cache_val = result
+    return dict(result)
 
 
 def list_discord_docs(docs_dir: Path = DOCS_DIR) -> list[dict[str, Any]]:
@@ -945,7 +1058,7 @@ def make_handler(store: RunStore, html_bytes: bytes, docs_dir: Path = DOCS_DIR):
             self.wfile.write(body)
 
         def _send_json(self, obj: Any, code: int = HTTPStatus.OK) -> None:
-            payload = json.dumps(obj, allow_nan=False).encode("utf-8")
+            payload = json.dumps(_sanitize_json(obj), allow_nan=False).encode("utf-8")
             self._send(code, payload, "application/json; charset=utf-8")
 
         def do_GET(self) -> None:

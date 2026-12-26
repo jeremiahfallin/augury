@@ -48,7 +48,7 @@ build() {
     rm -f "$ROOT/hibiki_models.zip"
   fi
   echo "Building openVGCengine Python venv + Rust vgc_engine binding..."
-  docker run --rm --cpuset-cpus=0-9,12-19 \
+  docker run --rm --gpus all --cpuset-cpus=0-9,12-19 \
     -e UV_CACHE_DIR=/cache \
     -v "$SRC:/hibiki" \
     -v "$VENV:/venv" \
@@ -63,7 +63,7 @@ build() {
       uv pip install --python /venv/bin/python numpy websockets jinja2 maturin
       cd /hibiki/crates/engine-py
       VIRTUAL_ENV=/venv /venv/bin/maturin develop --release
-      /venv/bin/python -c "import torch, vgc_engine; print(\"vgc_engine OK, cuda:\", torch.cuda.is_available())"
+      /venv/bin/python -c "import torch, vgc_engine; print(\"vgc_engine OK, cuda:\", torch.cuda.is_available(), \"ver:\", torch.version.cuda); assert torch.version.cuda is not None and torch.cuda.is_available(), \"CUDA PyTorch build and GPU required\""
     '
   git -C "$SRC" rev-parse HEAD > "$STAMP"
   echo "Built Hibiki openVGCengine ($(git -C "$SRC" rev-parse --short HEAD)) in $VENV"
@@ -82,10 +82,33 @@ stop_all() {
 start() {
   [ -f "$STAMP" ] || build
   n="$WORKERS"
-  case "${1:-}" in
-    --workers) n="$2"; shift 2 ;;
-    --workers=*) n="${1#--workers=}"; shift 1 ;;
+  argc=$#
+  idx=0
+  while [ "$idx" -lt "$argc" ]; do
+    a=$1
+    shift
+    idx=$((idx + 1))
+    case "$a" in
+      --workers)
+        [ "$idx" -lt "$argc" ] || { echo "error: --workers requires a value" >&2; exit 2; }
+        n=$1
+        shift
+        idx=$((idx + 1))
+        ;;
+      --workers=*)
+        n=${a#--workers=}
+        ;;
+      *)
+        set -- "$@" "$a"
+        ;;
+    esac
+  done
+  case "$n" in
+    ''|*[!0-9]*) echo "error: --workers must be a positive integer (got '$n')" >&2; exit 2 ;;
   esac
+  if [ "$n" -lt 1 ]; then
+    echo "error: --workers must be a positive integer (got '$n')" >&2; exit 2
+  fi
   has_user=0
   for a in "$@"; do
     case "$a" in

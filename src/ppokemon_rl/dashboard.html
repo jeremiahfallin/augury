@@ -713,12 +713,25 @@ const CHART_GROUPS = [
       { key: "entropy", title: "Policy Entropy", goal: "avoid <0.20",
         zones: [{ from: 0, to: 0.20, color: "rgba(248,81,73,0.11)" }, { from: 0.20, to: 0.45, color: "rgba(210,153,34,0.07)" }] },
       { key: "approx_kl", title: "Approx KL", goal: "stay <target_kl", dir: "down", sci: true, refFromCfg: "target_kl", refDefault: 0.05, refLabel: "target" },
+      { key: "preview_approx_kl", title: "Preview Approx KL", goal: "↓ lower", dir: "down", sci: true },
       { key: "clip_frac", title: "Clip Fraction", goal: "healthy <20%", dir: "down", pct: true,
         zones: [{ from: 0.20, to: 0.30, color: "rgba(210,153,34,0.07)" }, { from: 0.30, to: 1.0, color: "rgba(248,81,73,0.10)" }] },
+      { key: "preview_entropy", title: "Team Preview Entropy", goal: "exploration" },
+      { key: "battle_entropy", title: "Battle Turn Entropy", goal: "exploration" },
       { key: "value_loss", title: "Value Loss", goal: "↓ lower", dir: "down" },
+      { key: "val_bce", title: "Value BCE (Calibration)", goal: "↓ lower", dir: "down" },
+      { key: "priv_evar", title: "Asym Critic Explained Var", goal: "↑ higher", dir: "up" },
+      { key: "priv_vloss", title: "Asym Critic Value Loss", goal: "↓ lower", dir: "down" },
+      { key: "priv_val_bce", title: "Asym Critic Value BCE", goal: "↓ lower", dir: "down" },
       { key: "magnet_kl", title: "Ataraxos Magnet KL", goal: "EMA anchor drift" },
+      { key: "preview_magnet_kl", title: "Preview Magnet KL", goal: "EMA anchor drift" },
+      { key: "battle_magnet_kl", title: "Battle Magnet KL", goal: "EMA anchor drift" },
+      { key: "magnet_coef", title: "Magnet Coef", sci: true },
       { key: "floor_kl", title: "Move Floor KL", goal: "KL(uniform ‖ π)" },
       { key: "spec_kl", title: "Specialist Teacher KL", goal: "↓ lower", dir: "down" },
+      { key: "spec_kl_coef", title: "Specialist KL Coef", sci: true },
+      { key: "spec_frac", title: "Specialist Sample Share", pct: true, yRange: [0, 1] },
+      { key: "ht_kept_frac", title: "HT Subsample Kept Frac", pct: true, yRange: [0, 1] },
       { key: "epochs", title: "PPO Epochs Completed", goal: "early-stop if <cfg", int: true },
       { key: "policy_loss", title: "Policy Loss", goal: "near 0" },
       { key: "top1_agree", title: "Distill Top-1 Agreement", goal: "↑ higher", dir: "up", pct: true, yRange: [0, 1] },
@@ -734,12 +747,15 @@ const CHART_GROUPS = [
       { key: "league_hardest_win_rate", title: "Main vs Hardest League Member", goal: "↑ ≥42%", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
       { key: "main_vs_specialists", title: "Main vs Specialists", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
       { key: "exploiter_live_wr", title: "Exploiter vs Live Main", goal: "≥55% archives", pct: true, ref: 0.55, refLabel: "55%", yRange: [0, 1] },
+      { key: "exploiter_cur_wr", title: "Exploiter vs Current Victim", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
       { key: "exploiter_level", title: "Exploiter Victim Curriculum", goal: "→100% live main", pct: true, yRange: [0, 1] },
+      { key: "exploiter_cycle", title: "Exploiter Cycle", int: true },
       { key: "exploiter_archived", title: "Exploiters Archived", goal: "cumulative", int: true },
       { key: "league_size", title: "League Archive Size", int: true },
       { key: "league_active", title: "Active GPU League Working Set", int: true },
       { key: "victim_base_wr", title: "Specialist Train Win Rate vs Base", goal: "↑ higher", dir: "up", pct: true, ref: 0.5, refLabel: "50%", yRange: [0, 1] },
       { key: "shaping_scale", title: "Specialist Shaping Scale", goal: "decays →0" },
+      { key: "perish_songs", title: "Perish Songs Used / update", int: true },
       { key: "perish_kos", title: "Perish Song KOs / update", int: true },
     ]
   },
@@ -757,6 +773,7 @@ const CHART_GROUPS = [
       { key: "aux_faint", title: "Faint BCE Loss", goal: "↓ lower", dir: "down" },
       { key: "aux_turns", title: "Turns Left Loss", goal: "↓ lower", dir: "down" },
       { key: "aux_weather", title: "Weather Loss", goal: "↓ lower", dir: "down" },
+      { key: "aux_terrain", title: "Terrain Loss", goal: "↓ lower", dir: "down" },
     ]
   },
   {
@@ -788,6 +805,9 @@ const CHART_GROUPS = [
       { key: "collect_dps", title: "Collection Speed (decisions/s)", goal: "↑ higher", dir: "up", int: true },
       { key: "collect_s", title: "Collect Time (s / update)", goal: "↓ lower", dir: "down" },
       { key: "train_s", title: "Train Time (s / update)", goal: "↓ lower", dir: "down" },
+      { key: "eval_s", title: "Eval Time (s / eval)", goal: "↓ lower", dir: "down" },
+      { key: "exploiter_s", title: "Exploiter Time (s / update)", goal: "↓ lower", dir: "down" },
+      { key: "tourney_s", title: "Tournament Time (s)", goal: "↓ lower", dir: "down" },
       { key: "wf_sim_s", title: "Waterfall: Rust Sim Step (s)", goal: "↓ lower", dir: "down" },
       { key: "wf_encode_s", title: "Waterfall: Obs/Action Encode (s)", goal: "↓ lower", dir: "down" },
       { key: "wf_learner_s", title: "Waterfall: Learner Inference (s)", goal: "↓ lower", dir: "down" },
@@ -848,6 +868,7 @@ const state = {
   sortDir: -1,
   logRun: null,
   chartMeta: new Map(),
+  lastChartsKey: "",
   docsMeta: [],
   docCache: new Map(),
   docId: localStorage.getItem("ppk_doc_id") || "backlog",
@@ -986,8 +1007,12 @@ async function fetchAll() {
     for (const r of state.runs) colorFor(r.name);
 
     if (!state.initialized) {
-      state.initialized = true;
-      const saved = JSON.parse(localStorage.getItem("ppk_selected") || "null");
+      let saved = null;
+      try {
+        saved = JSON.parse(localStorage.getItem("ppk_selected") || "null");
+      } catch (_err) {
+        localStorage.removeItem("ppk_selected");
+      }
       const names = new Set(state.runs.map(r => r.name));
       if (Array.isArray(saved) && saved.some(n => names.has(n))) {
         saved.filter(n => names.has(n)).forEach(n => state.selected.add(n));
@@ -1008,10 +1033,25 @@ async function fetchAll() {
         setFocusRun(firstSel ? firstSel.name : null);
       }
       if (!state.logRun && state.runs.length) state.logRun = state.runs[0].name;
+      state.initialized = true;
     }
 
-    const toFetch = new Set(state.selected);
-    if (state.logRun && state.runs.some(r => r.name === state.logRun)) toFetch.add(state.logRun);
+    const byName = new Map(state.runs.map(r => [r.name, r]));
+    const toFetch = new Set();
+    for (const name of state.selected) {
+      const meta = byName.get(name);
+      const cached = state.details.get(name);
+      if (meta && (!cached || cached.rows !== meta.rows || cached.mtime !== meta.mtime || cached.status !== meta.status)) {
+        toFetch.add(name);
+      }
+    }
+    if (state.logRun && byName.has(state.logRun)) {
+      const meta = byName.get(state.logRun);
+      const cached = state.details.get(state.logRun);
+      if (state.tab === "logs" || !cached || cached.rows !== meta.rows || cached.mtime !== meta.mtime || cached.status !== meta.status) {
+        toFetch.add(state.logRun);
+      }
+    }
     await Promise.all([
       ...[...toFetch].map(async name => {
         const r = await fetch(`/api/run/${encodeURIComponent(name)}`);
@@ -1040,14 +1080,15 @@ function renderGpu(gpu) {
   const el = document.getElementById("gpuBar");
   if (!gpu) { el.classList.add("hidden"); return; }
   el.classList.remove("hidden");
-  const pct = gpu.mem_total_mib ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0;
+  const hasMem = gpu.mem_used_mib != null && gpu.mem_total_mib != null && gpu.mem_total_mib > 0;
+  const pct = hasMem ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0;
   const cls = pct > 90 ? "crit" : pct > 75 ? "warn" : "";
   const procs = (gpu.processes || []).map(p => `${esc(p.name)} ${(p.mem_mib/1024).toFixed(1)}G`).join(" · ");
   el.innerHTML = `
     <strong>${esc(gpu.name.replace("NVIDIA GeForce ", ""))}</strong>
     <span>${gpu.util_pct ?? "—"}%</span>
     <span class="vram-track"><span class="vram-fill ${cls}" style="width:${Math.min(100, pct).toFixed(1)}%"></span></span>
-    <span>${(gpu.mem_used_mib/1024).toFixed(1)}/${(gpu.mem_total_mib/1024).toFixed(0)}G</span>
+    <span>${hasMem ? `${(gpu.mem_used_mib/1024).toFixed(1)}/${(gpu.mem_total_mib/1024).toFixed(0)}G` : "—"}</span>
     ${gpu.temp_c != null ? `<span>${gpu.temp_c}°C</span>` : ""}
     ${procs ? `<span style="color:#6e7681" title="Active GPU processes">(${procs})</span>` : ""}
   `;
@@ -1430,15 +1471,27 @@ function renderViewBar(runs) {
   });
 }
 
-function renderCharts() {
+function renderCharts(force = false) {
   const runs = selectedDetails();
   const focus = getFocusRun(runs);
+  const chartsKey = JSON.stringify([
+    focus?.name || "",
+    state.group,
+    state.xAxis,
+    state.smooth,
+    state.zoomY,
+    runs.map(r => [r.name, r.rows, r.mtime, r.status]),
+  ]);
+  const container = document.getElementById("chartsContainer");
+  if (!force && chartsKey === state.lastChartsKey && container.childElementCount > 0) {
+    return;
+  }
+  state.lastChartsKey = chartsKey;
   renderLegendBar(runs, focus);
   renderHealthBanner(focus);
   renderKpis(focus);
   renderViewBar(runs);
 
-  const container = document.getElementById("chartsContainer");
   if (!runs.length) {
     container.innerHTML = `<div class="empty">Select one or more runs from the sidebar to inspect training progress.</div>`;
     return;
@@ -1524,7 +1577,9 @@ function renderCharts() {
 function drawRunChart(canvas, spec, runs, focus) {
   const seriesList = [];
   for (const r of runs) {
-    const xsRaw = r.series[state.xAxis] || r.series.update || [];
+    const primaryXs = r.series[state.xAxis];
+    const hasPrimary = Array.isArray(primaryXs) && primaryXs.some(v => v !== null && v !== undefined);
+    const xsRaw = hasPrimary ? primaryXs : (r.series.update || []);
     const ysRaw = r.series[spec.key] || [];
     const xs = [], ys = [];
     for (let i = 0; i < ysRaw.length; i++) {
@@ -1768,16 +1823,17 @@ function onChartHover(canvas, ev) {
       raw: s.ys[best], smooth: s.smoothYs[best], hasSmooth: state.smooth > 0 && s.xs.length > 5
     });
   }
-  meta.hoverX = rows[0]?.x ?? xTarget;
+  const hoverX = rows[0]?.x ?? xTarget;
+  meta.hoverX = hoverX;
   renderSeriesCanvas(canvas, meta);
 
   rows.sort((a, b) => b.raw - a.raw);
   const xLabel = spec.key === "tourney_elo" ? "Update" : document.getElementById("xAxis").selectedOptions[0].text;
   tt.innerHTML = `
-    <div class="tt-x">${esc(xLabel)}: ${fmtCompact(rows[0]?.x)}</div>
+    <div class="tt-x">${esc(xLabel)}: ${fmtCompact(hoverX)}</div>
     ${rows.map(r => `
       <div class="tt-row">
-        <span class="tt-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.name)}</span>
+        <span class="tt-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.name)}${r.x !== hoverX ? ` <span style="color:var(--muted)">@${fmtCompact(r.x)}</span>` : ""}</span>
         <span>${fmtNum(r.hasSmooth ? r.smooth : r.raw, spec)}${r.hasSmooth ? ` <span style="color:var(--muted)">(${fmtNum(r.raw, spec)})</span>` : ""}</span>
       </div>
     `).join("")}
@@ -2051,10 +2107,20 @@ function renderShowdown() {
     return;
   }
   tb.innerHTML = `
-    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Teams</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Move Style (Ours vs Opp)</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
+    <thead><tr><th>Benchmark</th><th>Checkpoint</th><th>Opponent</th><th>Mode</th><th>Teams</th><th>Win Rate (±95%)</th><th>W-L-T</th><th>Move Style (Ours vs Opp)</th><th>Desyncs</th><th>Time</th><th>Engine</th></tr></thead>
     <tbody>${state.showdown.map(b => {
       const s = b.summary || {}, c = b.config || {};
       const wr = s.win_rate != null ? `${(s.win_rate*100).toFixed(1)}% ± ${((s.ci95||0)*100).toFixed(1)}%` : "—";
+      const badges = [];
+      if (c.cts != null) badges.push(`<span class="sp-badge ${c.cts ? "accent" : ""}">${c.cts ? "CTS" : "OTS"}</span>`);
+      if (c.search) {
+        const msTxt = s.avg_search_ms != null ? ` ${Math.round(s.avg_search_ms)}ms` : "";
+        badges.push(`<span class="sp-badge good">search${msTxt}</span>`);
+      }
+      if (s.pairs) badges.push(`<span class="sp-badge">${s.pairs}p (${s.pair_wins ?? 0}-${s.pair_splits ?? 0}-${s.pair_losses ?? 0})</span>`);
+      else if (c.paired) badges.push(`<span class="sp-badge">paired</span>`);
+      const nWorkers = c.workers || (Array.isArray(s.workers) ? s.workers.length : 0);
+      if (nWorkers > 1) badges.push(`<span class="sp-badge">${nWorkers}w</span>`);
       const ms = s.move_style || null;
       const styleCell = ms && ms.ours
         ? `<div style="font-size:11px;line-height:1.4;white-space:nowrap">${fmtStyleLine("Ours", ms.ours.rates)}${ms.opponent ? fmtStyleLine("Opp", ms.opponent.rates) : ""}</div>`
@@ -2063,6 +2129,7 @@ function renderShowdown() {
         <td>${esc(b.name)}</td>
         <td>${esc(c.checkpoint || "—")}</td>
         <td>${esc(c.opponent || "—")}</td>
+        <td>${badges.length ? badges.join(" ") : "—"}</td>
         <td>${esc(c.teams || "—")}</td>
         <td style="font-weight:600">${wr}</td>
         <td>${s.wins ?? 0}-${s.losses ?? 0}-${s.ties ?? 0}</td>
@@ -2933,15 +3000,23 @@ document.querySelectorAll("#speciesPresets .sp-preset").forEach(btn => {
   sc.addEventListener("mousemove", e => {
     const rect = sc.getBoundingClientRect();
     const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-    let best = null, bestD = 18;
+    let best = null, bestEff = Infinity, bestD = Infinity;
     for (const p of state.speciesPoints) {
       const d = Math.hypot(p.px - mx, p.py - my);
-      if (d <= Math.max(bestD, p.rad + 5) && d < bestD + p.rad) { best = p; bestD = d; }
+      const hitR = Math.max(12, p.rad + 5);
+      if (d <= hitR) {
+        const eff = Math.max(0, d - p.rad);
+        if (eff < bestEff || (eff === bestEff && d < bestD)) {
+          best = p;
+          bestEff = eff;
+          bestD = d;
+        }
+      }
     }
     if (!best) { tt.style.display = "none"; return; }
     const r = best.r;
     tt.innerHTML = `
-      <div class="tt-x" style="color:var(--text);font-weight:700">${esc(r.name)} ${(r.types || []).join("/")}</div>
+      <div class="tt-x" style="color:var(--text);font-weight:700">${esc(r.name)} ${esc((r.types || []).join("/"))}</div>
       <div class="tt-row"><span style="color:var(--muted)">Non-mirror games</span><span>${r.non_mirror_games} (${(r.usage_pct || 0).toFixed(1)}%)</span></div>
       <div class="tt-row"><span style="color:var(--muted)">Actual WR</span><span>${fmtPct1(r.win_rate)}${r.ci95 != null ? ` ± ${(r.ci95 * 100).toFixed(1)}%` : ""}</span></div>
       <div class="tt-row"><span style="color:var(--muted)">Model Pred WR</span><span style="color:#79c0ff">${fmtPct1(r.model_pred_wr)}</span></div>
@@ -2994,7 +3069,7 @@ document.getElementById("btnAuto").addEventListener("click", () => {
 });
 
 window.addEventListener("resize", () => {
-  if (state.tab === "charts") renderCharts();
+  if (state.tab === "charts") renderCharts(true);
   else if (state.tab === "tourney") renderTourney();
   else if (state.tab === "species") renderSpecies();
 });

@@ -25,7 +25,19 @@ start() {
     -w /work/ppokemon-rl \
     "$IMAGE" \
     python3 -m ppokemon_rl.dashboard --host 0.0.0.0 --port "$PORT" --runs /work/ppokemon-rl/runs >/dev/null
-  sleep 1
+  ready=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if docker exec "$NAME" python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=2).read()" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ready" -ne 1 ]; then
+    echo "ERROR: $NAME failed /health check on port $PORT" >&2
+    docker logs --tail 20 "$NAME" 1>&2 || true
+    exit 1
+  fi
   docker ps --filter "name=^/$NAME\$" --format '{{.Names}} {{.Status}} {{.Ports}}'
   echo "Dashboard ready at http://192.168.1.49:$PORT"
 }

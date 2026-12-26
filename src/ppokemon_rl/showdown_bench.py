@@ -24,9 +24,9 @@ rate. Results go to `<out>/battles.jsonl`.
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
-import math
 import random
 import secrets
 import subprocess
@@ -63,17 +63,25 @@ from .showdown import (
     canonical_request,
     challenge_label,
     merge_showdown_worker_outputs,
+    pack_name,
     pack_team,
     paired_team_index,
     parse_mirror_line,
-    resolve_challenge_targets,
     resolve_showdown_workers,
     summarize_showdown_results,
     team_fingerprint,
     validator_refuses,
 )
 from .structured import check_structured_engine, observe_env_structured
-from .teams import META_POOL_PATH, REGMD_META_POOL_PATH, active_meta_pool_path, build_team_pool, load_teams_json
+from .teams import (
+    LIMITLESS_REGMD_POOL_PATH,
+    META_POOL_PATH,
+    REGMD_META_POOL_PATH,
+    active_meta_pool_path,
+    build_team_pool,
+    load_teams_json,
+)
+from .transformer import frozen_inference_tables
 
 FORMAT = active_format_id()
 DEFAULT_SERVER = "ws://192.168.1.49:8018/showdown/websocket"  # server/showdown.sh on tower
@@ -93,8 +101,11 @@ class PoolTeams(Teambuilder):
 
     def yield_team(self) -> str:
         if self.team_pool is not None:
-            team = self.team_pool.team(self.rng.randrange(len(self.team_pool)))
-            return pack_team(team)
+            for _ in range(64):
+                team = self.team_pool.team(self.rng.randrange(len(self.team_pool)))
+                if not validator_refuses(team):
+                    return pack_team(team)
+            return pack_team(self.team_pool.team(self.rng.randrange(len(self.team_pool))))
         while validator_refuses(team := ppk_py.random_team(random_seed(self.rng))):
             pass
         return pack_team(team)
@@ -138,6 +149,8 @@ def _build_paired_showdown_teams(
         json_path = META_POOL_PATH
     elif teams_spec == "meta_md":
         json_path = REGMD_META_POOL_PATH
+    elif teams_spec == "limitless":
+        json_path = LIMITLESS_REGMD_POOL_PATH
     elif teams_spec not in ("random", "mix", "vgc", "vgc_mix") and Path(teams_spec).is_file():
         json_path = Path(teams_spec)
     else:
@@ -222,6 +235,7 @@ class MirrorPlayer(TolerantParsing, Player):
         self._pending_lines: dict[str, list[str]] = {}
         self._ots_rejected: set[str] = set()
         self._preview_sent: set[str] = set()
+        self._forfeit_sent: set[str] = set()
         self.results: list[dict] = []
         self.style_ours = MoveStyleCounter()
         self.style_opp = MoveStyleCounter()
@@ -306,10 +320,19 @@ class MirrorPlayer(TolerantParsing, Player):
         return self._order(battle)
 
     def teampreview(self, battle) -> str:
-        if battle.battle_tag in self._preview_sent:
+        tag = battle.battle_tag
+        if tag in self.failures:
+            if tag in self._forfeit_sent:
+                return ""
+            self._forfeit_sent.add(tag)
+            return ForfeitBattleOrder().message
+        if tag in self._preview_sent:
             return ""
-        self._preview_sent.add(battle.battle_tag)
-        return self._order(battle).message
+        self._preview_sent.add(tag)
+        order = self._order(battle)
+        if isinstance(order, ForfeitBattleOrder):
+            self._forfeit_sent.add(tag)
+        return order.message
 
     def _battle_finished_callback(self, battle) -> None:
         tag = battle.battle_tag
@@ -349,6 +372,7 @@ class MirrorPlayer(TolerantParsing, Player):
         self._pending_lines.pop(tag, None)
         self._ots_rejected.discard(tag)
         self._preview_sent.discard(tag)
+        self._forfeit_sent.discard(tag)
         if mirror is not None and self.cts_cleanup is not None:
             self.cts_cleanup(mirror.env)
         self.results.append(result)
@@ -427,6 +451,7 @@ def policy_decider(
     use_cts = bool(getattr(agent, "cts", False)) if cts is None else bool(cts)
     info["_cts_active"] = use_cts
     val_agent = load_agent(value_checkpoint, device)[0] if value_checkpoint else None
+    info["_frozen_models"] = [m for m in (agent, val_agent) if m is not None]
     belief_model = load_belief_model(belief_checkpoint, device)[0] if belief_checkpoint else None
     bring_model = load_bring_model(bring_checkpoint, device)[0] if bring_checkpoint else None
     if getattr(agent, "needs_structured", False) or getattr(val_agent, "needs_structured", False) or bring_model is not None:
@@ -520,25 +545,72 @@ def dump_stall(ours: MirrorPlayer, them: Player | None, out: Path) -> Path:
     return path
 
 
+def _fmt_win_rate(s: dict) -> str:
+    wr = s.get("win_rate")
+    ci = s.get("ci95")
+    if wr is None:
+        return "n/a"
+    if ci is None:
+        return f"{wr:.1%}"
+    return f"{wr:.1%} +/- {ci:.1%}"
+
+
+async def _forfeit_and_disconnect(ours: MirrorPlayer, them: Player | None) -> None:
+    """Best-effort forfeit unfinished battles and close client sockets on stall."""
+    for player in (ours, them):
+        if player is None:
+            continue
+        ps = getattr(player, "ps_client", None)
+        if ps is None or getattr(ps, "loop", None) is None:
+            continue
+        for tag, battle in list(getattr(player, "battles", {}).items()):
+            if not getattr(battle, "finished", True):
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(ps.send_message("/forfeit", tag), ps.loop)
+                    await asyncio.wait_for(asyncio.wrap_future(fut), timeout=2.0)
+                except Exception:
+                    pass
+        try:
+            stop_fn = getattr(ps, "stop_listening", None)
+            if callable(stop_fn):
+                fut = asyncio.run_coroutine_threadsafe(stop_fn(), ps.loop)
+                await asyncio.wait_for(asyncio.wrap_future(fut), timeout=2.0)
+        except Exception:
+            pass
+
+
 async def _wait_with_stall_guard(task: asyncio.Task, ours: MirrorPlayer, them: Player | None,
                                  out: Path, stall_seconds: float, log_progress: bool = False,
                                  total: int = 0) -> None:
     done, idle = 0, 0.0
+    stalled = False
     while not task.done():
         await asyncio.sleep(1)
         if len(ours.results) != done:
             done, idle = len(ours.results), 0.0
             if log_progress:
                 s = summarize(ours.results)
+                wr_txt = f"{s['win_rate']:.1%}" if s.get("win_rate") is not None else "n/a"
                 print(f"  [{done}/{total}] {s['wins']}-{s['losses']}-{s['ties']} "
-                      f"({s['win_rate']:.1%}, desyncs={s['desyncs']})", flush=True)
+                      f"({wr_txt}, desyncs={s['desyncs']})", flush=True)
             continue
         idle += 1
         if idle >= stall_seconds:
+            stalled = True
             path = dump_stall(ours, them, out)
             print(f"No battle finished in {stall_seconds:.0f} s: stopping; open battles in {path}", flush=True)
             task.cancel()
             break
+    if stalled:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"Stalled battle task ended with {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        await _forfeit_and_disconnect(ours, them)
+    else:
+        await task
 
 
 async def play(decide: Decide, opponent: str, battles: int, server: str, concurrent: int, out: Path,
@@ -573,6 +645,54 @@ async def play(decide: Decide, opponent: str, battles: int, server: str, concurr
     return ours, them
 
 
+async def _send_pair_pm_and_wait_ack(
+    ours: MirrorPlayer,
+    opponent_user: str,
+    cmd: str,
+    expected_ack: str,
+    timeout: float = 5.0,
+) -> bool:
+    """Send a `ppk-pair` / `ppk-unpair` PM and wait briefly for the runner's ack PM."""
+    ps = ours.ps_client
+    want_sender = pack_name(opponent_user).lower()
+    ack_event = asyncio.Event()
+    main_loop = asyncio.get_running_loop()
+    orig_handle = ps._handle_message
+
+    async def _wrapped_handle(message: str):
+        for line in message.splitlines():
+            parts = line.split("|")
+            if (
+                len(parts) >= 5
+                and parts[1] == "pm"
+                and pack_name(parts[2]).lower() == want_sender
+                and "|".join(parts[4:]).strip() == expected_ack
+            ):
+                main_loop.call_soon_threadsafe(ack_event.set)
+        return await orig_handle(message)
+
+    ps._handle_message = _wrapped_handle
+    try:
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+            ps.send_message(f"/pm {opponent_user}, {cmd}", ""), ps.loop,
+        ))
+        try:
+            await asyncio.wait_for(ack_event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            print(
+                f"WARN: {opponent_user} did not acknowledge '{cmd}' (expected '{expected_ack}') "
+                f"within {timeout:.1f}s; paired team schedule may be out of sync "
+                f"(verify server/chat.ts PM patch and runner status)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+    finally:
+        if ps._handle_message is _wrapped_handle:
+            ps._handle_message = orig_handle
+
+
 async def play_external(decide: Decide, opponent_user: str, battles: int, server: str, concurrent: int, out: Path,
                         rng: random.Random, log_level: int, stall_seconds: float = 300,
                         team_pool: ppk_py.TeamPool | None = None, username: str = "",
@@ -601,15 +721,9 @@ async def play_external(decide: Decide, opponent_user: str, battles: int, server
     if paired and uses_json:
         # Coordinate paired team-swap schedule with `server/foulplay/run_bo1.py` and
         # `server/hibiki/run_bo1.py` (ignored by other bots).
-        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-            ours.ps_client.send_message(f"/pm {opponent_user}, ppk-pair {seed}", ""), ours.ps_client.loop,
-        ))
-        await asyncio.sleep(0.5)
+        await _send_pair_pm_and_wait_ack(ours, opponent_user, f"ppk-pair {seed}", f"ppk-pair-ack {seed}")
     elif not paired:
-        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-            ours.ps_client.send_message(f"/pm {opponent_user}, ppk-unpair", ""), ours.ps_client.loop,
-        ))
-        await asyncio.sleep(0.2)
+        await _send_pair_pm_and_wait_ack(ours, opponent_user, "ppk-unpair", "ppk-unpair-ack", timeout=3.0)
     task = asyncio.ensure_future(ours.send_challenges(opponent_user, n_challenges=battles))
     await _wait_with_stall_guard(task, ours, None, out, stall_seconds, log_progress=True, total=battles)
     return ours
@@ -728,7 +842,7 @@ def _run_parallel_showdown(
     (out / "config.json").write_text(json.dumps(base_cfg, indent=1))
 
     s = merge_showdown_worker_outputs(out, worker_dirs, worker_meta, wall_s)
-    (out / "summary.json").write_text(json.dumps(s, indent=1))
+    (out / "summary.json").write_text(json.dumps(s, indent=1, allow_nan=False))
 
     failed = [m["worker"] for m in worker_meta if m["rc"] != 0]
     fail_note = f"; WARN workers {failed} exited nonzero" if failed else ""
@@ -737,7 +851,7 @@ def _run_parallel_showdown(
     pair_info = (f" [pairs {s['pair_wins']}W-{s['pair_splits']}S-{s['pair_losses']}L]"
                  if s.get("pairs") else "")
     print(f"{args.checkpoint} vs {opp_label} ({len(shards)} workers): {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
-          f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}{pair_info}; "
+          f"in {s['counted']} battles: {_fmt_win_rate(s)}{pair_info}; "
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
           f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; "
           f"{s['seconds']} s{search_info}{fail_note}", flush=True)
@@ -747,7 +861,7 @@ def _run_parallel_showdown(
         tbl = format_style_table(ms["ours"], ms.get("opponent"), ours_label=ours_lbl, opp_label=opp_label)
         if tbl:
             print(tbl, flush=True)
-    if all(rc != 0 for rc in rcs) and s["counted"] == 0:
+    if failed:
         raise SystemExit(1)
 
 
@@ -923,23 +1037,27 @@ def main() -> None:
     log_level = logging.INFO if args.verbose else logging.WARNING
     cts_ingest = info.get("_cts_ingest")
     cts_cleanup = info.get("_cts_cleanup")
-    if challenge_user:
-        player = asyncio.run(play_external(decide, challenge_user, args.battles, args.server, concurrent, out,
-                                           rng, log_level, stall_seconds=args.stall_seconds,
-                                           team_pool=team_pool, username=args.username,
-                                           battle_format=args.format, save_replays=args.save_replays,
-                                           paired=args.paired, teams_spec=args.teams, seed=args.seed,
-                                           cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
-                                           accept_open_team_sheet=accept_ots))
-        opponent = None
-    else:
-        player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
-                                            rng, log_level, stall_seconds=args.stall_seconds,
-                                            team_pool=team_pool, username=args.username,
-                                            battle_format=args.format, save_replays=args.save_replays,
-                                            paired=args.paired, teams_spec=args.teams, seed=args.seed,
-                                            cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
-                                            accept_open_team_sheet=accept_ots))
+    with contextlib.ExitStack() as stack:
+        use_amp = torch.device(args.device).type == "cuda"
+        for m in info.get("_frozen_models") or ():
+            stack.enter_context(frozen_inference_tables(m, amp=use_amp))
+        if challenge_user:
+            player = asyncio.run(play_external(decide, challenge_user, args.battles, args.server, concurrent, out,
+                                               rng, log_level, stall_seconds=args.stall_seconds,
+                                               team_pool=team_pool, username=args.username,
+                                               battle_format=args.format, save_replays=args.save_replays,
+                                               paired=args.paired, teams_spec=args.teams, seed=args.seed,
+                                               cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
+                                               accept_open_team_sheet=accept_ots))
+            opponent = None
+        else:
+            player, opponent = asyncio.run(play(decide, args.opponent, args.battles, args.server, concurrent, out,
+                                                rng, log_level, stall_seconds=args.stall_seconds,
+                                                team_pool=team_pool, username=args.username,
+                                                battle_format=args.format, save_replays=args.save_replays,
+                                                paired=args.paired, teams_spec=args.teams, seed=args.seed,
+                                                cts_ingest=cts_ingest, cts_cleanup=cts_cleanup,
+                                                accept_open_team_sheet=accept_ots))
     s = summarize(player.results)
     s["seconds"] = round(time.time() - t0, 1)
     if "_search_stats" in info and info["_search_stats"]["decisions"] > 0:
@@ -957,13 +1075,13 @@ def main() -> None:
         s["poke_env_parse_errors"] = {"ours": player.parse_errors, "opponent": opponent.parse_errors}
     else:
         s["poke_env_parse_errors"] = {"ours": player.parse_errors}
-    (out / "summary.json").write_text(json.dumps(s, indent=1))
+    (out / "summary.json").write_text(json.dumps(s, indent=1, allow_nan=False))
     search_info = (f"; search {s['avg_search_ms']:.1f} ms/dec ({s['avg_search_leaves']:.0f} leaves)"
                    if "avg_search_ms" in s else "")
     pair_info = (f" [pairs {s['pair_wins']}W-{s['pair_splits']}S-{s['pair_losses']}L]"
                  if s.get("pairs") else "")
     print(f"{args.checkpoint} vs {opp_label}: {s['wins']} wins, {s['losses']} losses, {s['ties']} ties "
-          f"in {s['counted']} battles: {s['win_rate']:.1%} +/- {s['ci95']:.1%}{pair_info}; "
+          f"in {s['counted']} battles: {_fmt_win_rate(s)}{pair_info}; "
           f"{s['desyncs']} battles the mirror couldn't follow (see {out}); "
           f"{s.get('opponent_defaults_replaced', 0)} opponent 'default' choices replaced; {s['seconds']} s{search_info}")
     if player.style_ours.turns > 0:

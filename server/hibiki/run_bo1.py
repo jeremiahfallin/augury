@@ -222,21 +222,51 @@ async def main_async(args: argparse.Namespace) -> None:
     await client.connect()
     print(f"[Hibiki] logged in as {args.ps_username} on {args.websocket_uri}", flush=True)
 
-    wins = losses = errors = 0
+    wins = losses = ties = errors = 0
 
-    def _next_team() -> tuple[list[dict[str, Any]], str, str]:
+    def _peek_team() -> tuple[list[dict[str, Any]], str, str, bool]:
         if pair_state["enabled"]:
             pair_idx, leg = divmod(pair_state["step"], 2)
             # Challenger (`ppk-showdown`) plays slot 0 then slot 1; acceptor plays slot 1 then slot 0.
             slot = 1 - leg
             idx_t = paired_team_index(pair_state["seed"], pair_idx, slot, weights)
-            pair_state["step"] += 1
             sets, label = pool[idx_t]
-            return sets, label, f" pair={pair_idx}/L{leg}"
+            return sets, label, f" pair={pair_idx}/L{leg}", True
         sets, label = rng.choices(pool, weights=weights, k=1)[0]
-        return sets, label, ""
+        return sets, label, "", False
+
+    async def _reconnect() -> None:
+        ws = getattr(client, "ws", None)
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        for delay in (1.0, 2.0, 4.0, 8.0, 15.0):
+            try:
+                await client.connect()
+                print(f"[Hibiki] reconnected as {args.ps_username} on {args.websocket_uri}", flush=True)
+                return
+            except Exception as rec_err:
+                print(
+                    f"[Hibiki] reconnect failed ({type(rec_err).__name__}: {rec_err}); retrying in {delay:.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                await asyncio.sleep(delay)
+        await client.connect()
+
+    def _ws_disconnected() -> bool:
+        ws = getattr(client, "ws", None)
+        if ws is None:
+            return True
+        if getattr(ws, "closed", False):
+            return True
+        state = getattr(ws, "state", None)
+        return str(state).upper().endswith("CLOSED")
 
     for game_idx in range(1, args.run_count + 1):
+        battle = None
         try:
             # Wait for the next challenge, skipping duplicate queue entries from |updatechallenges| + |pm|
             user, fmt = await client.challenges.get()
@@ -245,7 +275,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 if to_id(u2) != to_id(user):
                     await client.challenges.put((u2, f2))
                     break
-            sets, label, pair_tag = _next_team()
+            sets, label, pair_tag, was_paired = _peek_team()
             client.team = sets
             client.ots_for[to_id(user)] = bool(args.ots)
             client.started = True
@@ -253,6 +283,8 @@ async def main_async(args: argparse.Namespace) -> None:
             await client.send(f"|/utm {pack(sets)}")
             await client.send(f"|/accept {user}")
             battle = await asyncio.wait_for(client.new_battle.get(), 30.0)
+            if was_paired and pair_state["enabled"]:
+                pair_state["step"] += 1
             if not args.ots:
                 # Skip the 15-tick OTS wait timer since we intentionally reject OTS in CTS mode.
                 battle.ots = False
@@ -264,25 +296,37 @@ async def main_async(args: argparse.Namespace) -> None:
                 if to_id(u2) != to_id(user):
                     await client.challenges.put((u2, f2))
                     break
-            result = await asyncio.wait_for(battle.done, args.battle_timeout)
-            await client.leave(battle)
-            if to_id(result.winner or "") == to_id(args.ps_username):
+            try:
+                result = await asyncio.wait_for(battle.done, args.battle_timeout)
+            finally:
+                try:
+                    await client.leave(battle)
+                except Exception:
+                    pass
+            winner_id = to_id(result.winner or "")
+            if winner_id == to_id(args.ps_username):
                 wins += 1
                 outcome = "WIN"
+            elif not winner_id:
+                ties += 1
+                outcome = "TIE"
             else:
                 losses += 1
                 outcome = "LOSS"
             err_note = f" errs={len(result.errors)}" if result.errors else ""
             print(
                 f"[Hibiki #{game_idx}] {outcome} vs {user} (t={result.turns}, ots={battle.ots}, "
-                f"team={label}{pair_tag}{err_note}) total={wins}-{losses}",
+                f"team={label}{pair_tag}{err_note}) total={wins}-{losses}-{ties}",
                 flush=True,
             )
         except Exception as e:
             errors += 1
             print(f"[Hibiki #{game_idx}] ERROR: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             traceback.print_exc()
-            await asyncio.sleep(1.0)
+            if isinstance(e, (ConnectionError, OSError)) or "closed" in str(e).lower() or _ws_disconnected():
+                await _reconnect()
+            else:
+                await asyncio.sleep(1.0)
 
 
 def main() -> None:

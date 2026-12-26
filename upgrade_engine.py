@@ -36,11 +36,40 @@ def describe(commit: str) -> str:
     return git("log", "-1", "--format=%h %ad %s", "--date=format:%Y-%m-%d %H:%M", commit)
 
 
+def read_showdown_pin() -> str:
+    pin_path = ENGINE / "SHOWDOWN_PIN"
+    if not pin_path.is_file():
+        return ""
+    try:
+        return pin_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def validate_bindings() -> tuple[bool, str]:
+    r = subprocess.run(
+        [
+            "uv", "run", "python", "-c",
+            "from ppokemon_rl.features import check_engine; "
+            "from ppokemon_rl.structured import check_structured_engine; "
+            "check_engine(); check_structured_engine()",
+        ],
+        cwd=PROJECT,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        return False, msg
+    return True, ""
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("commit", nargs="?", help="an engine commit (default: rl-stable)")
     ap.add_argument("--latest", action="store_true", help="the latest accepted engine instead of rl-stable")
     ap.add_argument("--status", action="store_true", help="show where things are; change nothing")
+    ap.add_argument("--no-rollback", action="store_true", help="keep the new checkout even if rebuild/validation fails")
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # in order with uv's output
     if not (ENGINE / ".git").exists():
@@ -52,8 +81,17 @@ def main() -> None:
         print(f"Engine checkout: {describe(current)}")
         for name, ref in (("rl-stable", STABLE), ("latest accepted", LATEST)):
             if exists(ref):
-                ahead = git("rev-list", "--count", f"{current}..{ref}")
-                print(f"{name}: {describe(ref)} ({ahead} commit(s) newer than the checkout)")
+                behind = int(git("rev-list", "--count", f"{current}..{ref}"))
+                ahead = int(git("rev-list", "--count", f"{ref}..{current}"))
+                if behind == 0 and ahead == 0:
+                    rel = "up to date"
+                elif behind > 0 and ahead == 0:
+                    rel = f"{behind} commit(s) newer than the checkout"
+                elif ahead > 0 and behind == 0:
+                    rel = f"checkout is {ahead} commit(s) ahead"
+                else:
+                    rel = f"{behind} newer, checkout {ahead} ahead (diverged)"
+                print(f"{name}: {describe(ref)} ({rel})")
             else:
                 print(f"{name}: not set yet")
         return
@@ -70,15 +108,40 @@ def main() -> None:
             print("rl-stable isn't set yet, so using the latest accepted engine.")
         target = LATEST
     new = git("rev-parse", f"{target}^{{commit}}")
-    if new == current:
+    old_pin = read_showdown_pin()
+    moved = new != current
+    if not moved:
         print(f"Already on {describe(new)}; rebuilding the bindings anyway.")
     else:
         git("checkout", "-q", "--detach", new)
         print(f"Engine: {describe(current)}\n     -> {describe(new)}")
+
+    def _rollback(reason: str, *, rebuild: bool = False) -> None:
+        if moved and not args.no_rollback:
+            git("checkout", "-q", "--detach", current)
+            if rebuild:
+                restore = subprocess.run(["uv", "sync", "--reinstall-package", "ppk-py"], cwd=PROJECT)
+                if restore.returncode != 0:
+                    sys.exit(
+                        f"{reason} Rolled engine checkout back to {current[:10]}, "
+                        "but restoring previous ppk-py bindings via `uv sync` failed — rerun `uv sync --reinstall-package ppk-py`."
+                    )
+            sys.exit(f"{reason} Rolled engine checkout back to {current[:10]} so engine_commit() stays accurate.")
+        sys.exit(f"{reason} (engine checkout left at {new[:10]}; bindings may be stale).")
+
     # Rebuild: uv doesn't notice Rust source changes in a path dependency by itself.
     r = subprocess.run(["uv", "sync", "--reinstall-package", "ppk-py"], cwd=PROJECT)
     if r.returncode != 0:
-        sys.exit("uv sync failed; the engine checkout has moved, the bindings may be stale. Fix and rerun.")
+        _rollback("uv sync failed.")
+    ok, err = validate_bindings()
+    if not ok:
+        _rollback(f"Engine compatibility check failed after rebuild:\n{err}\n", rebuild=True)
+    new_pin = read_showdown_pin()
+    if old_pin and new_pin and old_pin != new_pin:
+        print(
+            f"WARNING: SHOWDOWN_PIN changed ({old_pin[:10]} -> {new_pin[:10]}). "
+            "Rebuild the local Showdown container (`server/showdown.sh rebuild`) before running ppk-showdown."
+        )
     print(f"Done. Training now uses engine {new}.")
 
 

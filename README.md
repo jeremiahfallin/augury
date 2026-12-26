@@ -1,7 +1,7 @@
 # ppokemon-rl
 
 Reinforcement learning on the ppokemon battle engine: a Rust engine for Pokémon Champions
-doubles (Regulation M-C) that matches Pokémon Showdown bug-for-bug, written by an unattended
+doubles (Regulation M-C / M-D) that matches Pokémon Showdown bug-for-bug, written by an unattended
 coding agent on the server (tower) and checked against Showdown around the clock.
 
 ## Layout
@@ -21,10 +21,20 @@ The engine's Python bindings (`ppk_py`) are built from `../ppokemon-engine/crate
 ```
 uv run ppk-example                          # a short tour of the engine API (src/ppokemon_rl/example.py)
 uv run ppk-train                            # train the PPO agent by self-play on VecEnv (see below)
-uv run ppk-train --teams meta --mutate-frac 0.5   # Reg M-C tournament pool + Nessie mutations
+uv run ppk-train --teams meta --mutate-frac 0.5   # Reg M-C/M-D tournament pool + Nessie mutations
+uv run ppk-specialist --help                # train archetype specialists (e.g. Perish Trap, Hard TR)
+uv run ppk-distill --help                   # policy/value distillation from a teacher checkpoint
+uv run ppk-exit --help                      # Expert Iteration (ExIt) distillation from search trajectories
+uv run ppk-value-ft --help                  # value-head / search-critic calibration fine-tuning
+uv run ppk-belief --help                    # train autoregressive CTSBeliefTransformer
+uv run ppk-bring --help                     # train dedicated CTS BringValueTransformer (Team Preview)
 uv run ppk-eval runs/<run>/latest.pt        # evaluate against Rust random, maxbp and heuristic bots
 uv run ppk-tourney --run-dir runs/<run>     # round-robin Bradley-Terry Elo tournament + heatmap
 uv run ppk-panel runs/<run>/latest.pt       # rate a generation against the fixed panel (see below)
+uv run ppk-species runs/<run>/latest.pt     # per-species win rate and model valuation report
+uv run ppk-lying-test runs/<run>/latest.pt  # species-ID perturbation / generalization probe
+uv run ppk-limitless --help                 # scrape Limitless Reg M-D OTS tournament team pools
+uv run --group showdown ppk-showdown --help # benchmark on local Showdown vs poke-env / Hibiki / Foul Play
 uv run ppk-dash                             # live read-only training dashboard (http://127.0.0.1:8019)
 uv run pytest                               # tests, including the observation v2 & action parity checks
 uv run --no-project upgrade_engine.py       # move to the newest stable engine and rebuild
@@ -162,13 +172,18 @@ uv run ppk-panel runs/<distill>/best.pt --pools random --compare-to 004 --max-dr
 ## Benchmarks against Showdown bots
 
 `ppk-showdown` plays a checkpoint on a local Pokémon Showdown server against poke-env's
-baselines, which play doubles: `random`, `maxbp` (strongest move by base power) and
-`heuristic` (`SimpleHeuristicsPlayer`). Both sides get new `random_team` teams every battle.
+baselines (`random`, `maxbp`, `heuristic`) or external bots via `--challenge` (e.g. `hibiki`
+via `server/hibiki.sh start`, or `foulplay` via `server/foulplay.sh start`). It defaults to
+1,000 paired team-swapped battles (`--battles 1000 --paired`), supports `--teams`
+(`random`, `meta`, `meta_mc`, `meta_md`, `limitless`, or a JSON pool), `--search`, `--cts`
+(auto-enabled for CTS checkpoints), and parallel `--workers` (auto-sharding `--challenge hibiki`
+across `hibiki1..hibiki4` and merging into one `battles.jsonl` and `summary.json`).
 
 ```
 ssh root@tower /mnt/nvme/appdata/ppokemon-rl/ppokemon-rl/server/showdown.sh start   # once; stays up
-uv run --group showdown ppk-showdown runs/<run>/latest.pt --opponent heuristic --battles 500
-uv run --group showdown ppk-showdown random --opponent maxbp --battles 50          # the bridge alone
+uv run --group showdown ppk-showdown runs/<run>/latest.pt --opponent heuristic
+uv run --group showdown ppk-showdown runs/<run>/latest.pt --challenge hibiki --teams runs/hibiki_pool_regmd.json --search
+uv run --group showdown ppk-showdown random --opponent maxbp --battles 50           # the bridge alone
 ```
 
 How the agent sees the battle: the engine matches Showdown exactly, so a `ppk_py.Env` given a
@@ -195,8 +210,9 @@ No battle in those 3,000 lost the mirror. 500 battles take about a minute (8 at 
   Showdown's `default`, which the engine doesn't take and Showdown's own input log can't
   replay. In both cases the bench has the baseline play a random legal choice instead;
   `summary.json` counts these (`opponent_defaults_replaced`).
-- Teams with Battle Bond Greninja are drawn again: the engine's generator makes them, but
-  Showdown's validator refuses them (it turns them into Greninja-Bond), which would stall a run.
+- Under Regulation M-C, teams with Battle Bond Greninja are drawn again: the engine's generator
+  makes them, but Showdown's M-C validator refuses them (it turns them into Greninja-Bond), which
+  would stall a run. Under Regulation M-D, Greninja-Bond is legal and allowed automatically.
 - The server runs with `--no-security` (any name, no passwords) on port 8018: LAN only.
 - It must be at the same Showdown commit as the training engine (`../ppokemon-engine/SHOWDOWN_PIN`);
   `server/showdown.sh rebuild` warns when they differ.

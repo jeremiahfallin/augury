@@ -78,7 +78,7 @@ def team_dicts_to_export(team: list[dict]) -> str:
         if mon.get("nature"):
             lines.append(f"{mon['nature']} Nature")
         ivs = mon.get("ivs") or {}
-        iv_parts = [f"{ivs[k]} {lbl}" for k, lbl in STAT_LABELS if k in ivs and ivs[k] != 31]
+        iv_parts = [f"{ivs[k]} {lbl}" for k, lbl in STAT_LABELS if ivs.get(k) is not None and ivs[k] != 31]
         if iv_parts:
             lines.append("IVs: " + " / ".join(iv_parts))
         for move in mon.get("moves") or []:
@@ -215,12 +215,18 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
         want_opp = _norm(opponent_name)
         want_self = _norm(FoulPlayConfig.username)
         buffered = []
+        deadline = asyncio.get_running_loop().time() + 30.0
         while True:
-            msg = await ps_websocket_client.receive_message()
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for |player| in {battle_tag}")
+            msg = await asyncio.wait_for(ps_websocket_client.receive_message(), timeout=rem)
             buffered.append(msg)
             found = None
             for line in msg.split("\n"):
                 parts = line.split("|")
+                if len(parts) >= 2 and parts[1] in ("win", "tie", "deinit"):
+                    raise RuntimeError(f"Battle {battle_tag} ended before |player| ({parts[1]})")
                 if len(parts) >= 4 and parts[1] == "player":
                     who = _norm(parts[3])
                     if who == want_opp:
@@ -250,13 +256,50 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
         prefix = f"|showteam|{battle.opponent.name}|"
         saw_tp = constants.START_TEAM_PREVIEW in msg
         showteam_line = next((l for l in msg.split("\n") if l.startswith(prefix)), None)
+        deadline = asyncio.get_running_loop().time() + 30.0
+
+        def _check_startup_abort(text: str) -> str | None:
+            for line in text.split("\n"):
+                if "rejected open team sheets" in line.lower():
+                    return "ots_rejected"
+                parts = line.split("|")
+                if len(parts) >= 2 and parts[1] in ("win", "tie", "deinit"):
+                    return f"ended:{parts[1]}"
+            return None
+
+        abort = _check_startup_abort(msg)
         while not (saw_tp and showteam_line is not None):
-            msg = await ps_websocket_client.receive_message()
+            if abort is not None:
+                break
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                abort = "timeout"
+                break
+            try:
+                msg = await asyncio.wait_for(ps_websocket_client.receive_message(), timeout=rem)
+            except asyncio.TimeoutError:
+                abort = "timeout"
+                break
             frames.append(msg)
             if constants.START_TEAM_PREVIEW in msg:
                 saw_tp = True
             if showteam_line is None:
                 showteam_line = next((l for l in msg.split("\n") if l.startswith(prefix)), None)
+            abort = _check_startup_abort(msg)
+
+        if abort is not None or showteam_line is None or not saw_tp:
+            try:
+                await ps_websocket_client.send_message(battle.battle_tag, ["/forfeit"])
+                await ps_websocket_client.send_message("", [f"/leave {battle.battle_tag}"])
+            except Exception:
+                pass
+            if abort == "ots_rejected":
+                raise RuntimeError(
+                    f"Battle {battle.battle_tag}: opponent rejected Open Team Sheets "
+                    "(foul-play-doubles requires OTS; pass --no-cts to ppk-showdown)"
+                )
+            reason = abort or ("missing_showteam" if showteam_line is None else "missing_teampreview")
+            raise RuntimeError(f"Battle {battle.battle_tag} aborted before battle start ({reason})")
 
         all_lines = "\n".join(frames).split("\n")
         battle.opponent.from_packed_string(showteam_line[len(prefix):])
@@ -414,7 +457,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 ws,
                 FoulPlayConfig.pokemon_format,
                 "__bo1_no_room__",
-                True,
+                idx == 1,
                 [],
                 deepcopy(team_dict),
             )

@@ -14,7 +14,7 @@ ROOT=/mnt/nvme/appdata/ppokemon-rl
 ENGINE_REPO=/mnt/nvme/appdata/ppokemon/repo
 TTY=""
 [ -t 0 ] && [ -t 1 ] && TTY="-it"
-exec docker run --rm $TTY --user 1000:1000 --hostname tower-rl \
+exec docker run --rm --init --shm-size=1g $TTY --user 1000:1000 --hostname tower-rl \
   --cpuset-cpus=0-9,12-19 \
   --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
