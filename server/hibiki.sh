@@ -107,6 +107,7 @@ start() {
         -v "$VENV:/venv:ro" \
         -v "$RUNNER:/run_bo1.py:ro" \
         -v "$TEAMS:/teams/teams_meta.json:ro" \
+        -v "$ROOT/ppokemon-rl/runs:/runs:ro" \
         "$IMAGE" /venv/bin/python /run_bo1.py "$@" >/dev/null
     else
       docker run -d --name "$cname" --gpus all --cpuset-cpus=0-9,12-19 --memory "$MEM_PER_WORKER" \
@@ -115,6 +116,7 @@ start() {
         -v "$VENV:/venv:ro" \
         -v "$RUNNER:/run_bo1.py:ro" \
         -v "$TEAMS:/teams/teams_meta.json:ro" \
+        -v "$ROOT/ppokemon-rl/runs:/runs:ro" \
         "$IMAGE" /venv/bin/python /run_bo1.py --ps-username "hibiki${i}" --seed "$i" "$@" >/dev/null
     fi
     i=$((i + 1))
