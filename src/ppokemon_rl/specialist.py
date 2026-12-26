@@ -37,12 +37,14 @@ from .engine import PROJECT_DIR, active_dex_vocab, engine_commit
 from .evaluate import play_match
 from .features import check_engine
 from .league import League
-from .ppo import Config as PPOConfig, collect, ppo_update, resolve_amp, update_ema
+from .ppo import (Config as PPOConfig, assert_model_finite, collect, make_adam, maybe_compile,
+                  ppo_update, resolve_amp, update_ema)
 from .structured import (MON_ACTIVE_A_COL, MON_ACTIVE_B_COL, MON_FAINTED_COL,
                          MON_PERISH_DURATION_COL, StructuredObs, check_structured_engine)
 from .teams import (VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list,
                     build_team_pool)
 from .tournament import discover_run_checkpoints
+from .value_loss import VALID_VALUE_LOSSES, default_value_loss_for_mode
 
 
 @lru_cache(maxsize=1)
@@ -185,6 +187,9 @@ class SpecialistConfig:
     seed: int = 1
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     amp: bool = True
+    compile: bool = True  # torch.compile inner forward (dynamic=True) on CUDA when Triton is available
+    value_loss: str = "auto"  # "auto" (match --base value_mode), "mse", "huber", "bce", or "hl_gauss"
+    huber_delta: float = 0.5
     cts: bool | None = None  # default: inherit from `--base` checkpoint
 
 
@@ -265,11 +270,20 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
     if needs_struct:
         check_structured_engine()
     use_cts = bool(getattr(base_agent, "cts", False)) if cfg.cts is None else bool(cfg.cts)
+    base_vmode = str(getattr(base_agent.config, "value_mode", "scalar"))
+    eff_vloss = (
+        default_value_loss_for_mode(base_vmode)
+        if cfg.value_loss == "auto"
+        else str(cfg.value_loss).lower().strip()
+    )
+    if eff_vloss not in VALID_VALUE_LOSSES:
+        raise ValueError(f"Unknown value_loss {cfg.value_loss!r}; expected 'auto' or one of {VALID_VALUE_LOSSES}")
 
     agent = copy.deepcopy(base_agent).to(cfg.device).train()
     for p in agent.parameters():
         p.requires_grad_(True)
-    opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
+    opt = make_adam(agent.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
+    compiled_agent, compile_active = maybe_compile(agent, enabled=cfg.compile, device=cfg.device)
 
     commit = engine_commit()
     log(
@@ -306,7 +320,10 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
         log(f"Loaded {n_v} extra victim snapshot(s) from {cfg.victim_dir} (base_share={cfg.victim_base_share:.0%})")
     victim_league.refresh_working_set(rng)
 
-    learner = PolicyPlayer(agent, cfg.device, amp=use_amp, archetype=cfg.archetype)
+    learner = PolicyPlayer(
+        agent, cfg.device, amp=use_amp, archetype=cfg.archetype,
+        forward_model=compiled_agent if compile_active else None,
+    )
     base_eval_player = PolicyPlayer(base_agent, cfg.device, amp=use_amp)
 
     eval_spec_pool, _ = build_team_pool(
@@ -353,6 +370,10 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
         max_grad_norm=cfg.max_grad_norm,
         target_kl=cfg.target_kl,
         cts=use_cts,
+        value_loss=eff_vloss,
+        value_bins=int(getattr(base_agent.config, "value_bins", 51)),
+        hl_gauss_sigma=float(getattr(base_agent.config, "hl_gauss_sigma", 0.75)),
+        huber_delta=cfg.huber_delta,
     )
 
     arena = _build_specialist_arena(cfg, learner, victim_league, base_snap, rng, use_cts, run_dir / "panics.jsonl")
@@ -379,7 +400,11 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
         t0 = time.perf_counter()
         roll, stats = collect(arena, learner, ppo_cfg, shaping_tracker=shaping)
         t1 = time.perf_counter()
-        stats |= ppo_update(agent, opt, roll, ppo_cfg, magnet_agent=magnet_agent, magnet_coef=magnet_t)
+        stats |= ppo_update(
+            agent, opt, roll, ppo_cfg,
+            magnet_agent=magnet_agent, magnet_coef=magnet_t,
+            compiled_agent=compiled_agent if compile_active else None,
+        )
         if magnet_agent is not None:
             update_ema(magnet_agent, agent, cfg.magnet_tau)
             stats["magnet_coef"] = magnet_t
@@ -415,6 +440,7 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
         }
         if is_eval and cfg.eval_battles > 0:
             t_ev = time.perf_counter()
+            agent.eval()
             eval_rng = random.Random(f"{cfg.seed}-spec-eval-{update}")
             eval_player = PolicyPlayer(agent, cfg.device, amp=use_amp)
             res = play_match(
@@ -429,11 +455,13 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
             # Prefer post-shaping best checkpoints once shaping reaches 0; fall back on final update.
             shaping_done = (shaping is None) or (shaping.scale <= 1e-9)
             if (shaping_done and res["win_rate"] >= best_wr) or (update == cfg.updates and not saved_best):
+                assert_model_finite(agent, "specialist")
                 best_wr = res["win_rate"]
                 saved_best = True
                 save_agent(run_dir / "best.pt", agent, vs_base=best_wr, **meta_extra)
 
         if is_save or is_eval:
+            assert_model_finite(agent, "specialist")
             if is_save:
                 save_agent(run_dir / f"update_{update:04d}.pt", agent, **meta_extra)
             save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **meta_extra)
@@ -465,6 +493,7 @@ def train_specialist(cfg: SpecialistConfig) -> Path:
             log(f"Refreshed specialist & opponent pools after update {update} ({time.perf_counter() - t_ref:.2f}s)")
 
     if not saved_best:
+        assert_model_finite(agent, "specialist")
         save_agent(
             run_dir / "best.pt", agent,
             update=cfg.updates, engine_commit=commit, run=run_name,
@@ -494,6 +523,8 @@ def parse_args() -> SpecialistConfig:
         ap.error(f"--victim-dir not found: {cfg.victim_dir}")
     if not (0.0 <= cfg.victim_base_share <= 1.0):
         ap.error("--victim-base-share must be in [0, 1]")
+    if cfg.value_loss != "auto" and cfg.value_loss not in VALID_VALUE_LOSSES:
+        ap.error(f"--value-loss must be 'auto' or one of {', '.join(VALID_VALUE_LOSSES)}")
     return cfg
 
 

@@ -41,6 +41,7 @@ from .cts import SingleEnvCTSTracker, VecCTSTracker
 from .engine import engine_commit, random_seed
 from .features import OBS_LEN, REQUEST_STATE, check_engine
 from .structured import StructuredBuffers, StructuredObs, check_structured_engine, extract_extra
+from .transformer import frozen_inference_tables
 
 DEFAULT_TURNS = (1, 4, 6, 8, 10)
 MAX_ROUNDS = 400  # decision rounds per playout, as in `play_match`; an unfinished one counts as a tie
@@ -112,8 +113,13 @@ class EvenPlay:
         self.tracker = VecCTSTracker(n) if (cts and self.structured) else None
 
     def __call__(self, positions: list[Position]) -> np.ndarray:
-        parts = [self._batch(positions[i:i + self.batch]) for i in range(0, len(positions), self.batch)]
-        return np.concatenate(parts) if parts else np.zeros(0)
+        if not positions:
+            return np.zeros(0)
+        agent = getattr(self.player, "agent", None) if isinstance(self.player, PolicyPlayer) else None
+        amp = bool(getattr(self.player, "amp", False)) if isinstance(self.player, PolicyPlayer) else False
+        with frozen_inference_tables(agent, amp=amp):
+            parts = [self._batch(positions[i:i + self.batch]) for i in range(0, len(positions), self.batch)]
+        return np.concatenate(parts)
 
     def _fork(self, k: int, pos: Position) -> None:
         if k == len(self.venvs):

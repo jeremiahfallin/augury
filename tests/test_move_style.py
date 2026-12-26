@@ -31,7 +31,7 @@ from ppokemon_rl.showdown import Mirror, merge_showdown_worker_outputs
 
 
 def _load_regmd_teams(n: int = 8) -> list[list[dict]]:
-    raw = json.loads(Path("pools/teams_regmd.json").read_text(encoding="utf-8"))["teams"]
+    raw = json.loads((Path(__file__).resolve().parent.parent / "pools" / "teams_regmd.json").read_text(encoding="utf-8"))["teams"]
     out: list[list[dict]] = []
     for item in raw[:n]:
         out.append(item["team"] if isinstance(item, dict) else item)

@@ -19,7 +19,7 @@ import ppk_py
 import torch
 
 from .actions import COMPONENTS, NULL, PREVIEW, REQUEST_STATE, TEAM_PREVIEW, encode_vec_rows
-from .agent import Agent, choice_logits, pad_flat_choices
+from .agent import choice_logits, pad_flat_choices
 from .auxiliary import FieldNames
 from .cts import CTSTargets, VecCTSTracker
 from .engine import random_seed
@@ -428,6 +428,7 @@ class Arena:
         builtin_archetype: str | None = None,
         player_archetypes: dict | None = None,
         capture_omniscient: bool = False,
+        capture_structured: bool = False,
         midgame_frac: float = 0.0,
         midgame_rare_frac: float = 0.75,
     ):
@@ -690,6 +691,7 @@ class Arena:
         self._struct_obs: StructuredObs | None = None
         self._priv_struct_obs: StructuredObs | None = None
         self._capture_omniscient = bool(capture_omniscient)
+        self._capture_structured = bool(capture_structured)
         self._cts_all = bool(cts)
         self._cts_players: set = set(cts_players) if cts_players else set()
         self._cts_tracker: VecCTSTracker | None = (
@@ -705,6 +707,8 @@ class Arena:
             self.timings[k] = 0.0
 
     def _any_player_needs_structured(self) -> bool:
+        if self._capture_structured or self._capture_omniscient:
+            return True
         if self.learner is not None and getattr(self.learner, "needs_structured", False):
             return True
         for pair in self.players:
@@ -843,7 +847,8 @@ class Arena:
         acted: dict[Player, RoundDecisions] = {}
         if len(live_slots):
             if self.builtin_opponent is not None:
-                if getattr(self.learner, "needs_structured", False):
+                learner_struct = bool(getattr(self.learner, "needs_structured", False))
+                if learner_struct or self._capture_structured:
                     s_snap = self._ensure_structured().slice_rows(live_slots)
                     p_snap = (
                         self._priv_struct_obs.slice_rows(live_slots)
@@ -851,16 +856,15 @@ class Arena:
                         else None
                     )
                     c_snap = self._cts_targets.slice_rows(live_slots) if self._cts_targets is not None else None
-                    t_inf = time.perf_counter()
-                    idx, extra = self.learner.act_vec(s_snap, flat_comps, self.offsets, live_slots)
-                    self.timings["learner_s"] += time.perf_counter() - t_inf
                 else:
                     s_snap = None
                     p_snap = None
                     c_snap = None
-                    t_inf = time.perf_counter()
-                    idx, extra = self.learner.act_vec(obs_snap, flat_comps, self.offsets, live_slots)
-                    self.timings["learner_s"] += time.perf_counter() - t_inf
+                t_inf = time.perf_counter()
+                idx, extra = self.learner.act_vec(
+                    s_snap if learner_struct else obs_snap, flat_comps, self.offsets, live_slots
+                )
+                self.timings["learner_s"] += time.perf_counter() - t_inf
                 self.actions[live_slots // 2] = idx
                 comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in live_slots]
                 t_arch = (
@@ -884,7 +888,8 @@ class Arena:
                     pos_arr = np.array(pos_list, dtype=np.int64)
                     sl = live_slots[pos_arr]
                     if pool is None:
-                        if getattr(player, "needs_structured", False):
+                        player_struct = bool(getattr(player, "needs_structured", False))
+                        if player_struct or self._capture_structured:
                             s_slice = self._ensure_structured().slice_rows(sl)
                             p_slice = (
                                 self._priv_struct_obs.slice_rows(sl)
@@ -892,16 +897,15 @@ class Arena:
                                 else None
                             )
                             c_slice = self._cts_targets.slice_rows(sl) if self._cts_targets is not None else None
-                            t_inf = time.perf_counter()
-                            idx, extra = player.act_vec(s_slice, flat_comps, self.offsets, sl)
-                            self.timings["learner_s"] += time.perf_counter() - t_inf
                         else:
                             s_slice = None
                             p_slice = None
                             c_slice = None
-                            t_inf = time.perf_counter()
-                            idx, extra = player.act_vec(obs_snap[pos_arr], flat_comps, self.offsets, sl)
-                            self.timings["learner_s"] += time.perf_counter() - t_inf
+                        t_inf = time.perf_counter()
+                        idx, extra = player.act_vec(
+                            s_slice if player_struct else obs_snap[pos_arr], flat_comps, self.offsets, sl
+                        )
+                        self.timings["learner_s"] += time.perf_counter() - t_inf
                         self.actions[sl] = idx
                         comps = [flat_comps[self.offsets[s]:self.offsets[s + 1]] for s in sl]
                         t_arch = (

@@ -39,7 +39,7 @@ class SampleWriter:
             self.folder = None
         self.rate = rate
         self.max_per_hour = max_per_hour
-        self.prefix = f"{socket.gethostname()}-{run or time.strftime('%Y%m%d-%H%M%S')}"
+        self.prefix = f"{socket.gethostname()}-{os.getpid()}-{run or time.strftime('%Y%m%d-%H%M%S')}"
         self.rng = rng or random.Random()
         self.saved = 0
         self.skipped = 0

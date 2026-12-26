@@ -27,13 +27,13 @@ Supports three fine-tuning modes on a strict battle-ID train/val split:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import copy
 import glob
 import json
 import math
 import random
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -68,9 +68,11 @@ from .value_loss import (
     VALID_VALUE_LOSSES,
     compute_static_bce,
     compute_value_loss,
+    default_value_loss_for_mode,
     value_mode_for_loss,
 )
 from .teams import build_team_pool
+from .transformer import frozen_inference_tables
 
 SRC_OFFPOLICY = 0
 SRC_SEARCH_TRAJ = 1
@@ -322,112 +324,116 @@ def collect_offpolicy_vec(
     bid = next_battle_id
     step = 0
 
-    while done_battles < battles and step < max_steps:
-        step += 1
-        s_raw = sbuf.observe(venv, obs)
-        s_cts = cts_vec.update_and_mask(s_raw, obs)[0] if cts_vec is not None else s_raw
-        s_rec = s_cts if cts else s_raw
-        s_opp = s_cts if opp_is_cts else s_raw
-        counts = np.diff(offsets)
-        is_preview = obs[:, REQUEST_STATE] == TEAM_PREVIEW
-        flat_comps = encode_vec_rows(rows, offsets, is_preview)
+    with ExitStack() as stack:
+        stack.enter_context(frozen_inference_tables(agent, amp=amp))
+        if isinstance(opponent, torch.nn.Module) and opponent is not agent:
+            stack.enter_context(frozen_inference_tables(opponent, amp=amp))
+        while done_battles < battles and step < max_steps:
+            step += 1
+            s_raw = sbuf.observe(venv, obs)
+            s_cts = cts_vec.update_and_mask(s_raw, obs)[0] if cts_vec is not None else s_raw
+            s_rec = s_cts if cts else s_raw
+            s_opp = s_cts if opp_is_cts else s_raw
+            counts = np.diff(offsets)
+            is_preview = obs[:, REQUEST_STATE] == TEAM_PREVIEW
+            flat_comps = encode_vec_rows(rows, offsets, is_preview)
 
-        # Evaluate our agent's value on all Move-turn slots for TD(λ) bootstrap + action selection
-        req0 = obs[0::2, REQUEST_STATE]
-        req1 = obs[1::2, REQUEST_STATE]
-        both_move = (req0 == 3.0) & (req1 == 3.0)
+            # Evaluate our agent's value on all Move-turn slots for TD(λ) bootstrap + action selection
+            req0 = obs[0::2, REQUEST_STATE]
+            req1 = obs[1::2, REQUEST_STATE]
+            both_move = (req0 == 3.0) & (req1 == 3.0)
 
-        if builtin is not None:
-            bot_sides = np.frombuffer(venv.builtin_sides(), dtype=np.uint8)
-            my_sides = 1 - bot_sides
-            my_rows = 2 * np.arange(n_envs, dtype=np.int64) + my_sides
-            active_mask = counts[my_rows] > 0
-            act_rows = my_rows[active_mask]
-            picks, vals_me = _sample_actions_vec(
-                agent, obs, s_rec, flat_comps, offsets, act_rows, device,
-                temp=temp_me, perturb_prob=perturb_me, amp=amp, loops=loops, rng=rng,
-            )
-            val_map = np.zeros(2 * n_envs, dtype=np.float32)
-            val_map[act_rows] = vals_me
-            # Estimate opponent-side value as -v_me for TD bootstrap on Move turns
-            if both_move.any():
-                mv_slots = np.where(both_move)[0]
-                for i in mv_slots:
-                    s_me = int(my_sides[i])
-                    v_m = float(val_map[2 * i + s_me])
-                    v0 = v_m if s_me == 0 else -v_m
-                    ep_buf[i].append((_copy_row(s_rec, 2 * i), _copy_row(s_rec, 2 * i + 1), v0, -v0))
-            actions = np.full(n_envs, -1, dtype=np.int32)
-            actions[active_mask] = picks
-        else:
-            assert isinstance(opponent, torch.nn.Module)
-            # Seat assignment: even slots have agent on p0, odd slots have agent on p1
-            my_sides = (np.arange(n_envs, dtype=np.int64) & 1)
-            opp_sides = 1 - my_sides
-            my_rows = 2 * np.arange(n_envs, dtype=np.int64) + my_sides
-            opp_rows = 2 * np.arange(n_envs, dtype=np.int64) + opp_sides
-
-            my_act_mask = counts[my_rows] > 0
-            opp_act_mask = counts[opp_rows] > 0
-            my_act_rows = my_rows[my_act_mask]
-            opp_act_rows = opp_rows[opp_act_mask]
-
-            my_picks, vals_me = _sample_actions_vec(
-                agent, obs, s_rec, flat_comps, offsets, my_act_rows, device,
-                temp=temp_me, perturb_prob=perturb_me, amp=amp, loops=loops, rng=rng,
-            )
-            opp_picks, _ = _sample_actions_vec(
-                opponent, obs, s_opp, flat_comps, offsets, opp_act_rows, device,
-                temp=temp_opp, perturb_prob=perturb_opp, amp=amp, loops=loops, rng=rng,
-            )
-
-            val_map = np.zeros(2 * n_envs, dtype=np.float32)
-            val_map[my_act_rows] = vals_me
-            if both_move.any():
-                mv_slots = np.where(both_move)[0]
-                for i in mv_slots:
-                    s_me = int(my_sides[i])
-                    v_m = float(val_map[2 * i + s_me])
-                    v0 = v_m if s_me == 0 else -v_m
-                    ep_buf[i].append((_copy_row(s_rec, 2 * i), _copy_row(s_rec, 2 * i + 1), v0, -v0))
-
-            actions = np.full(2 * n_envs, -1, dtype=np.int32)
-            actions[my_act_rows] = my_picks
-            actions[opp_act_rows] = opp_picks
-
-        venv.step_bound(actions)
-        failed = np.frombuffer(venv.failed(), dtype=np.uint8)
-        if failed.any():
-            venv.take_errors()
-
-        done_slots = np.where(ended != 0)[0]
-        if cts_vec is not None and len(done_slots) > 0:
-            cts_vec.reset_envs(done_slots)
-        for i in done_slots:
-            ep = ep_buf[i]
-            ep_buf[i] = []
-            if failed[i] or not ep or done_battles >= battles:
-                continue
-            w = int(winners[i])
-            z0 = 1.0 if w == 0 else (-1.0 if w == 1 else 0.0)
-            z1 = -z0
-            v0_list = [x[2] for x in ep]
-            td0 = _td_lambda_returns(v0_list, z0, lam=td_lambda)
-            # Subsample uniformly if battle exceeded max_turns_per_battle
-            indices = list(range(len(ep)))
-            if len(indices) > max_turns_per_battle:
-                indices = sorted(rng.sample(indices, max_turns_per_battle))
-            for k in indices:
-                o0, o1, _, _ = ep[k]
-                t0 = z_weight * z0 + (1.0 - z_weight) * td0[k]
-                buf.add_pair(
-                    o0, o1,
-                    target0=t0, target1=-t0,
-                    z0=z0, z1=z1,
-                    weight=weight, source=SRC_OFFPOLICY, battle_id=bid,
+            if builtin is not None:
+                bot_sides = np.frombuffer(venv.builtin_sides(), dtype=np.uint8)
+                my_sides = 1 - bot_sides
+                my_rows = 2 * np.arange(n_envs, dtype=np.int64) + my_sides
+                active_mask = counts[my_rows] > 0
+                act_rows = my_rows[active_mask]
+                picks, vals_me = _sample_actions_vec(
+                    agent, obs, s_rec, flat_comps, offsets, act_rows, device,
+                    temp=temp_me, perturb_prob=perturb_me, amp=amp, loops=loops, rng=rng,
                 )
-            bid += 1
-            done_battles += 1
+                val_map = np.zeros(2 * n_envs, dtype=np.float32)
+                val_map[act_rows] = vals_me
+                # Estimate opponent-side value as -v_me for TD bootstrap on Move turns
+                if both_move.any():
+                    mv_slots = np.where(both_move)[0]
+                    for i in mv_slots:
+                        s_me = int(my_sides[i])
+                        v_m = float(val_map[2 * i + s_me])
+                        v0 = v_m if s_me == 0 else -v_m
+                        ep_buf[i].append((_copy_row(s_rec, 2 * i), _copy_row(s_rec, 2 * i + 1), v0, -v0))
+                actions = np.full(n_envs, -1, dtype=np.int32)
+                actions[active_mask] = picks
+            else:
+                assert isinstance(opponent, torch.nn.Module)
+                # Seat assignment: even slots have agent on p0, odd slots have agent on p1
+                my_sides = (np.arange(n_envs, dtype=np.int64) & 1)
+                opp_sides = 1 - my_sides
+                my_rows = 2 * np.arange(n_envs, dtype=np.int64) + my_sides
+                opp_rows = 2 * np.arange(n_envs, dtype=np.int64) + opp_sides
+
+                my_act_mask = counts[my_rows] > 0
+                opp_act_mask = counts[opp_rows] > 0
+                my_act_rows = my_rows[my_act_mask]
+                opp_act_rows = opp_rows[opp_act_mask]
+
+                my_picks, vals_me = _sample_actions_vec(
+                    agent, obs, s_rec, flat_comps, offsets, my_act_rows, device,
+                    temp=temp_me, perturb_prob=perturb_me, amp=amp, loops=loops, rng=rng,
+                )
+                opp_picks, _ = _sample_actions_vec(
+                    opponent, obs, s_opp, flat_comps, offsets, opp_act_rows, device,
+                    temp=temp_opp, perturb_prob=perturb_opp, amp=amp, loops=loops, rng=rng,
+                )
+
+                val_map = np.zeros(2 * n_envs, dtype=np.float32)
+                val_map[my_act_rows] = vals_me
+                if both_move.any():
+                    mv_slots = np.where(both_move)[0]
+                    for i in mv_slots:
+                        s_me = int(my_sides[i])
+                        v_m = float(val_map[2 * i + s_me])
+                        v0 = v_m if s_me == 0 else -v_m
+                        ep_buf[i].append((_copy_row(s_rec, 2 * i), _copy_row(s_rec, 2 * i + 1), v0, -v0))
+
+                actions = np.full(2 * n_envs, -1, dtype=np.int32)
+                actions[my_act_rows] = my_picks
+                actions[opp_act_rows] = opp_picks
+
+            venv.step_bound(actions)
+            failed = np.frombuffer(venv.failed(), dtype=np.uint8)
+            if failed.any():
+                venv.take_errors()
+
+            done_slots = np.where(ended != 0)[0]
+            if cts_vec is not None and len(done_slots) > 0:
+                cts_vec.reset_envs(done_slots)
+            for i in done_slots:
+                ep = ep_buf[i]
+                ep_buf[i] = []
+                if failed[i] or not ep or done_battles >= battles:
+                    continue
+                w = int(winners[i])
+                z0 = 1.0 if w == 0 else (-1.0 if w == 1 else 0.0)
+                z1 = -z0
+                v0_list = [x[2] for x in ep]
+                td0 = _td_lambda_returns(v0_list, z0, lam=td_lambda)
+                # Subsample uniformly if battle exceeded max_turns_per_battle
+                indices = list(range(len(ep)))
+                if len(indices) > max_turns_per_battle:
+                    indices = sorted(rng.sample(indices, max_turns_per_battle))
+                for k in indices:
+                    o0, o1, _, _ = ep[k]
+                    t0 = z_weight * z0 + (1.0 - z_weight) * td0[k]
+                    buf.add_pair(
+                        o0, o1,
+                        target0=t0, target1=-t0,
+                        z0=z0, z1=z1,
+                        weight=weight, source=SRC_OFFPOLICY, battle_id=bid,
+                    )
+                bid += 1
+                done_battles += 1
 
     return done_battles, bid
 
@@ -512,6 +518,11 @@ class MCRolloutLabeler:
             if cts0 is not None:
                 self._cts_vec.seed_from_single(cts0, cts1, side=0)
                 if cts1 is None:
+                    self._cts_vec.rev_item[1::2] = 0
+                    self._cts_vec.rev_ability[1::2] = 0
+                    self._cts_vec.rev_moves[1::2] = 0
+                    self._cts_vec.rev_move_cnt[1::2] = 0
+                    self._cts_vec.last_turn[1::2] = -1
                     self._cts_vec.side_mask[1::2] = True
             else:
                 self._cts_vec.reset_envs(list(range(r)))
@@ -520,39 +531,40 @@ class MCRolloutLabeler:
         done_mask = np.zeros(r, dtype=bool)
         outcomes = np.zeros(r, dtype=np.float32)
 
-        for _ in range(max_steps):
-            counts = np.diff(self._offsets)
-            alive_rows = np.where((np.repeat(~done_mask, 2)) & (counts > 0))[0]
-            if len(alive_rows) == 0:
-                break
-            s_all = self._sbuf.observe(venv, self._obs) if self._sbuf is not None else None
-            if s_all is not None and self._cts_vec is not None:
-                s_all, _ = self._cts_vec.update_and_mask(s_all, self._obs)
-            is_preview = self._obs[:, REQUEST_STATE] == TEAM_PREVIEW
-            flat_comps = encode_vec_rows(self._rows, self._offsets, is_preview)
+        with frozen_inference_tables(self.agent, amp=self.amp):
+            for _ in range(max_steps):
+                counts = np.diff(self._offsets)
+                alive_rows = np.where((np.repeat(~done_mask, 2)) & (counts > 0))[0]
+                if len(alive_rows) == 0:
+                    break
+                s_all = self._sbuf.observe(venv, self._obs) if self._sbuf is not None else None
+                if s_all is not None and self._cts_vec is not None:
+                    s_all, _ = self._cts_vec.update_and_mask(s_all, self._obs)
+                is_preview = self._obs[:, REQUEST_STATE] == TEAM_PREVIEW
+                flat_comps = encode_vec_rows(self._rows, self._offsets, is_preview)
 
-            # Skip GPU forward for rows with only 1 legal choice (forced single switch/pass)
-            multi_rows = alive_rows[counts[alive_rows] > 1]
-            actions = np.full(2 * r, -1, dtype=np.int32)
-            actions[alive_rows] = 0
-            if len(multi_rows) > 0:
-                picks, _ = _sample_actions_vec(
-                    self.agent, self._obs, s_all, flat_comps, self._offsets, multi_rows,
-                    self.device, temp=1.0, amp=self.amp, loops=self.loops, rng=self.rng,
-                )
-                actions[multi_rows] = picks
-            venv.step_bound(actions)
-            failed = np.frombuffer(venv.failed(), dtype=np.uint8)
-            if failed.any():
-                venv.take_errors()
-            newly = (~done_mask) & ((self._ended != 0) | (failed != 0))
-            if newly.any():
-                w = self._winners[newly]
-                f = failed[newly]
-                outcomes[newly] = np.where(f != 0, 0.0, np.where(w == 0, 1.0, np.where(w == 1, -1.0, 0.0)))
-                done_mask[newly] = True
-            if done_mask.all():
-                break
+                # Skip GPU forward for rows with only 1 legal choice (forced single switch/pass)
+                multi_rows = alive_rows[counts[alive_rows] > 1]
+                actions = np.full(2 * r, -1, dtype=np.int32)
+                actions[alive_rows] = 0
+                if len(multi_rows) > 0:
+                    picks, _ = _sample_actions_vec(
+                        self.agent, self._obs, s_all, flat_comps, self._offsets, multi_rows,
+                        self.device, temp=1.0, amp=self.amp, loops=self.loops, rng=self.rng,
+                    )
+                    actions[multi_rows] = picks
+                venv.step_bound(actions)
+                failed = np.frombuffer(venv.failed(), dtype=np.uint8)
+                if failed.any():
+                    venv.take_errors()
+                newly = (~done_mask) & ((self._ended != 0) | (failed != 0))
+                if newly.any():
+                    w = self._winners[newly]
+                    f = failed[newly]
+                    outcomes[newly] = np.where(f != 0, 0.0, np.where(w == 0, 1.0, np.where(w == 1, -1.0, 0.0)))
+                    done_mask[newly] = True
+                if done_mask.all():
+                    break
 
         return float(outcomes.mean())
 
@@ -841,9 +853,9 @@ def collect_search_and_child_mc(
 ) -> tuple[int, int, int]:
     """Stream B (search-backed trajectories) + Stream C (exact search-child MC-R labeling).
 
-    Rotates opponents across search self-play, archived exploiters/checkpoints, Rust
-    `simple_heuristics`, and exploratory raw policy so `V_hat` calibrates across both
-    search trajectories and off-policy opponent lines.
+    Rotates opponents across search self-play and archived exploiters/checkpoints (or exploratory
+    raw policy when no opponent checkpoints are provided) so `V_hat` calibrates across strong
+    search trajectories and off-policy opponent lines without weak-opponent bias.
 
     Returns `(battles_done, child_pairs_labeled, updated_next_battle_id)`.
     """
@@ -873,29 +885,13 @@ def collect_search_and_child_mc(
         cur_bid = bid
         bid += 1
 
-        # Build battle env (use 1-slot VecEnv when playing Rust built-in simple_heuristics)
-        host = None
-        if kind == "heuristic":
-            common = dict(
-                threads=1, record=False, fast_rng=True, autoreset="off",
-                opponent="simple_heuristics", side_randomize=True, observe_builtin=False,
-            )
-            host = (
-                ppk_py.VecEnv.from_pool(1, team_pool, random_seed(rng), **common)
-                if team_pool is not None
-                else ppk_py.VecEnv.from_random(1, random_seed(rng), fast=True, **common)
-            )
-            opp_side = int(host.builtin_sides()[0])
-            my_side = 1 - opp_side
-            env = host.env(0)
+        if team_pool is not None:
+            t1 = team_pool.team(rng.randrange(len(team_pool)))
+            t2 = team_pool.team(rng.randrange(len(team_pool)))
         else:
-            if team_pool is not None:
-                t1 = team_pool.team(rng.randrange(len(team_pool)))
-                t2 = team_pool.team(rng.randrange(len(team_pool)))
-            else:
-                t1 = ppk_py.random_team(random_seed(rng), fast=True)
-                t2 = ppk_py.random_team(random_seed(rng), fast=True)
-            env = ppk_py.Env(random_seed(rng), t1, t2)
+            t1 = ppk_py.random_team(random_seed(rng), fast=True)
+            t2 = ppk_py.random_team(random_seed(rng), fast=True)
+        env = ppk_py.Env(random_seed(rng), t1, t2)
 
         opp_ckpt = rng.choice(opp_players) if (kind == "ckpt" and opp_players) else base_player
         use_cts = bool(searcher.cfg.cts)
@@ -907,11 +903,7 @@ def collect_search_and_child_mc(
         panicked = False
 
         for _ in range(max_decisions):
-            if host is not None:
-                if int(host.ended()[0]):
-                    break
-                env = host.env(0)
-            elif env.done:
+            if env.done:
                 break
 
             s_cts_step: tuple[StructuredObs, StructuredObs] | None = None
@@ -935,7 +927,7 @@ def collect_search_and_child_mc(
                     v_s0 = float(np.clip(v_raw, -0.98, 0.98)) * (1.0 if my_side == 0 else -1.0)
                     traj.append((o0, o1, v_s0))
 
-            if host is None and opp_choices:
+            if opp_choices:
                 if kind == "search":
                     res_opp = searcher.decide(env, opp_side, opp_choices)
                     c_opp = res_opp.choice
@@ -989,31 +981,17 @@ def collect_search_and_child_mc(
                     child_budget -= 1
 
             try:
-                if host is not None:
-                    act = np.array([res_me.index if res_me is not None else -1], dtype=np.int32)
-                    host.step(act)
-                else:
-                    env.step(c_me, c_opp) if my_side == 0 else env.step(c_opp, c_me)
+                env.step(c_me, c_opp) if my_side == 0 else env.step(c_opp, c_me)
             except Exception:
                 panicked = True
                 break
 
-        searcher.clear_battle(host.env(0) if host is not None else env)
+        searcher.clear_battle(env)
 
-        if host is not None:
-            if int(host.failed()[0]):
-                host.take_errors()
-                panicked = True
-            elif int(host.ended()[0]):
-                w_int = int(np.frombuffer(host.winners(), dtype=np.int8)[0])
-                z0 = 1.0 if w_int == 0 else (-1.0 if w_int == 1 else 0.0)
-            else:
-                z0 = 0.0
+        if panicked or not env.done or env.winner is None:
+            z0 = 0.0
         else:
-            if panicked or not env.done or env.winner is None:
-                z0 = 0.0
-            else:
-                z0 = 1.0 if env.winner == "p1" else (-1.0 if env.winner == "p2" else 0.0)
+            z0 = 1.0 if env.winner == "p1" else (-1.0 if env.winner == "p2" else 0.0)
 
         if not panicked and traj:
             vs_list = [x[2] for x in traj]
@@ -1223,10 +1201,9 @@ def train_value_ft(
     """Fine-tune `V_hat` on `data` in mode `'head'`, `'trunk-kl'`, or `'critic-only'`."""
     if mode not in ("head", "trunk-kl", "critic-only"):
         raise ValueError(f"unknown mode {mode!r}; expected 'head', 'trunk-kl', or 'critic-only'")
-    eff_vloss = ("huber" if huber_delta > 0.0 else "mse") if value_loss == "auto" else str(value_loss).lower().strip()
-    if eff_vloss not in VALID_VALUE_LOSSES:
+    raw_vloss = str(value_loss).lower().strip()
+    if raw_vloss != "auto" and raw_vloss not in VALID_VALUE_LOSSES:
         raise ValueError(f"unknown value_loss {value_loss!r}; expected 'auto' or one of {VALID_VALUE_LOSSES}")
-    target_vmode = value_mode_for_loss(eff_vloss)
     eff_huber_delta = float(huber_delta) if huber_delta > 0.0 else 0.5
     dev = torch.device(device)
     torch.manual_seed(seed)
@@ -1242,6 +1219,18 @@ def train_value_ft(
     agent, ckpt_info = load_agent(checkpoint, dev)
     if not getattr(agent, "needs_structured", False):
         raise ValueError("ppk-value-ft currently targets LoopedEntityTransformer checkpoints")
+    if raw_vloss == "auto":
+        eff_vloss = default_value_loss_for_mode(
+            getattr(agent.config, "value_mode", "scalar"), huber_delta=huber_delta,
+        )
+        eff_bins = int(getattr(agent.config, "value_bins", value_bins))
+        eff_sigma = float(getattr(agent.config, "hl_gauss_sigma", hl_gauss_sigma))
+    else:
+        eff_vloss = raw_vloss
+        eff_bins = int(value_bins)
+        eff_sigma = float(hl_gauss_sigma)
+    target_vmode = value_mode_for_loss(eff_vloss)
+
     ref_agent = copy.deepcopy(agent).eval()
     for p in ref_agent.parameters():
         p.requires_grad_(False)
@@ -1251,7 +1240,7 @@ def train_value_ft(
     need_world_up = bool(world_stats and not getattr(agent.config, "world_stats", False))
     need_vmode_up = bool(
         getattr(agent.config, "value_mode", "scalar") != target_vmode
-        or (target_vmode == "hl_gauss" and int(getattr(agent.config, "value_bins", 51)) != int(value_bins))
+        or (target_vmode == "hl_gauss" and int(getattr(agent.config, "value_bins", 51)) != eff_bins)
     )
     if need_world_up or need_vmode_up:
         new_cfg = copy.deepcopy(agent.config)
@@ -1259,8 +1248,8 @@ def train_value_ft(
             new_cfg.world_stats = True
         if need_vmode_up:
             new_cfg.value_mode = target_vmode
-            new_cfg.value_bins = int(value_bins)
-            new_cfg.hl_gauss_sigma = float(hl_gauss_sigma)
+            new_cfg.value_bins = eff_bins
+            new_cfg.hl_gauss_sigma = eff_sigma
         upgraded = make_agent(new_cfg).to(dev)
         src_sd = dict(agent.state_dict())
         dst_sd = upgraded.state_dict()
@@ -1405,7 +1394,7 @@ def train_value_ft(
                 err_elem = compute_value_loss(
                     v_raw.float(), y_t,
                     loss_type=eff_vloss, value_mode=target_vmode,
-                    huber_delta=eff_huber_delta, sigma_ratio=hl_gauss_sigma,
+                    huber_delta=eff_huber_delta, sigma_ratio=eff_sigma,
                 )
                 val_loss = torch.sum(w_t * err_elem) / torch.clamp(torch.sum(w_t), min=1e-6)
                 sym_loss = torch.mean((v_f[0::2] + v_f[1::2]) ** 2)

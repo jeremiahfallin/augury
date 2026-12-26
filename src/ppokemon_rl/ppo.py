@@ -43,7 +43,7 @@ import torch
 
 from . import auxiliary
 from .actions import is_preview_mask
-from .agent import (Agent, AgentConfig, choice_logits, load_agent, make_agent,
+from .agent import (AgentConfig, choice_logits, load_agent, make_agent,
                     masked_entropy, pad_choices, remap_state_dict_vocab, save_agent,
                     sync_cts_aux_widths, uniform_kl)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
@@ -571,8 +571,14 @@ def collect(
     use_amp = resolve_amp(cfg.device, cfg.amp)
     battles = turns = wins = losses = draws = limits = panics = midgame = midgame_rare = 0
     with ExitStack() as stack:
+        prev_agent_train = learner.agent.training
+        learner.agent.eval()
+        stack.callback(learner.agent.train, prev_agent_train)
         stack.enter_context(frozen_inference_tables(learner.agent, amp=use_amp))
         if priv_critic is not None:
+            prev_priv_train = priv_critic.training
+            priv_critic.eval()
+            stack.callback(priv_critic.train, prev_priv_train)
             stack.enter_context(frozen_inference_tables(priv_critic, amp=use_amp))
         for _ in range(cfg.rounds):
             acted, finished = arena.round()
@@ -807,6 +813,9 @@ def ppo_update(
     fwd_priv = priv_critic if compiled_priv_critic is None else compiled_priv_critic
     n_full = len(roll)
     use_priv = bool(priv_critic is not None and priv_opt is not None and len(roll.priv_struct) == n_full)
+    agent.train()
+    if use_priv and priv_critic is not None:
+        priv_critic.train()
     adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda, use_priv=use_priv)
 
     aux_full_totals: dict[str, float] | None = None
@@ -1284,6 +1293,16 @@ def build_training_arena(
     return arena
 
 
+def _release_arena_snapshots(arena: Arena) -> None:
+    """Decrement `in_play` counters on any `League` `Snapshot`s currently seated in `arena`."""
+    for pair in arena.players:
+        if pair is None:
+            continue
+        for p in pair:
+            if isinstance(p, Snapshot):
+                p.in_play = max(0, p.in_play - 1)
+
+
 def make_exploiter_arena(
     cfg: Config, exploiter: ExploiterManager, league: League, live_main: PolicyPlayer,
     rng: random.Random, team_pool, species_overrides, panic_log: Path | None = None, prev_field=None,
@@ -1525,6 +1544,22 @@ def parse_args() -> Config:
         ap.error("--league-gpu-size must be >= 0")
     if cfg.exploiter_gpu_size < 0:
         ap.error("--exploiter-gpu-size must be >= 0")
+    if cfg.league_size < 1:
+        ap.error("--league-size must be >= 1")
+    if cfg.exploiter_size < 1:
+        ap.error("--exploiter-size must be >= 1")
+    if cfg.league_every < 0:
+        ap.error("--league-every must be >= 0")
+    if cfg.eval_every < 0:
+        ap.error("--eval-every must be >= 0")
+    if cfg.save_every < 0:
+        ap.error("--save-every must be >= 0")
+    if cfg.seed_league_milestones < 0:
+        ap.error("--seed-league-milestones must be >= 0")
+    if cfg.seed_league_exploiters < 0:
+        ap.error("--seed-league-exploiters must be >= 0")
+    if not (0.0 <= cfg.species_dropout <= 1.0):
+        ap.error("--species-dropout must be in [0, 1]")
     if cfg.floor_coef < 0.0:
         ap.error("--floor-coef must be >= 0")
     if cfg.clip_high and cfg.clip_high < cfg.clip:
@@ -1741,11 +1776,16 @@ def main() -> None:
                 ):
                     if label.endswith(":latest"):
                         continue
+                    if kind == "exploiter" and cfg.seed_league_exploiters == 0:
+                        continue
+                    if kind != "exploiter" and cfg.seed_league_milestones == 0:
+                        continue
                     seed_agent, _ = load_agent(ckpt_path, "cpu")
                     if bool(getattr(seed_agent, "needs_structured", False)) != bool(getattr(agent, "needs_structured", False)):
                         continue
                     role = "exploiter" if kind == "exploiter" else "main"
-                    league.add(seed_agent, f"seed_{label}", role=role, restack=False)
+                    snap_name = f"seed_{sdir.name}_{label}" if len(seed_dirs) > 1 else f"seed_{label}"
+                    league.add(seed_agent, snap_name, role=role, restack=False)
                     if role == "exploiter":
                         n_seed_e += 1
                     else:
@@ -1760,11 +1800,10 @@ def main() -> None:
                 f"exp={cfg.exploiter_gpu_size or cfg.exploiter_size}/{cfg.exploiter_size}, "
                 f"stack={'bf16' if use_amp else 'fp32'})")
 
-    specialist_snaps: list[Snapshot] = []
     specialist_teachers: dict[str, torch.nn.Module] = {}
     specialist_archetypes: list[str] = []
     if cfg.specialists:
-        specialist_snaps, specialist_teachers, specialist_archetypes = load_specialists(
+        _, specialist_teachers, specialist_archetypes = load_specialists(
             cfg.specialists, cfg.device, league, needs_structured=bool(getattr(agent, "needs_structured", False)),
         )
         log(
@@ -1808,7 +1847,7 @@ def main() -> None:
         or bool(specialist_archetypes)
         or (league is not None and (cfg.league_gpu_size > 0 or cfg.exploiter_gpu_size > 0))
     )
-    previous = copy.deepcopy(agent)  # the snapshot the next evaluation plays against
+    previous = copy.deepcopy(agent).eval()  # the snapshot the next evaluation plays against
     magnet_agent: torch.nn.Module | None = None
     compiled_magnet: torch.nn.Module | None = None
     if cfg.magnet_coef > 0.0:
@@ -1915,9 +1954,24 @@ def main() -> None:
                         league, agent, run_dir, update, lr,
                         engine_commit=commit, run_name=cfg.run, reason=reason,
                     )
-                    log(f"  [exploiter] archived {ainfo['name']} ({reason}, "
-                        f"live_wr={ainfo['live_win_rate']:.1%} over {ainfo['live_games']}g, "
-                        f"cycle_u={ainfo['cycle_updates']}); reset -> cycle {exploiter.cycle}")
+                    if ainfo.get("archived", True):
+                        log(f"  [exploiter] archived {ainfo['name']} ({reason}, "
+                            f"live_wr={ainfo['live_win_rate']:.1%} over {ainfo['live_games']}g, "
+                            f"cycle_u={ainfo['cycle_updates']}); reset -> cycle {exploiter.cycle}")
+                    else:
+                        log(f"  [exploiter] skipped archiving {ainfo['name']} ({ainfo['reason']}); "
+                            f"reset -> cycle {exploiter.cycle}")
+                    # Rebuild exploiter_arena so stale in-flight battles from the previous cycle
+                    # cannot finish into the fresh cycle's curriculum stats or rollout buffer.
+                    _release_arena_snapshots(exploiter_arena)
+                    exp_field = exploiter_arena.field
+                    del exploiter_arena
+                    base_slice = arena._team_slices[None] if getattr(arena, "_team_slices", None) else None
+                    exploiter_arena = make_exploiter_arena(
+                        cfg, exploiter, league, learner, rng,
+                        arena.team_pool, arena._species_overrides, run_dir / "panics.jsonl",
+                        prev_field=exp_field, base_slice=base_slice,
+                    )
             if ran_exp:
                 stats["exploiter_s"] = time.perf_counter() - t_exp
             stats |= exploiter.metrics()
@@ -1926,7 +1980,7 @@ def main() -> None:
                 stats["main_vs_exploiters"] = float(np.mean([m.win_rate for m in exps]))
 
         if league is not None:
-            if update % cfg.league_every == 0:
+            if cfg.league_every > 0 and update % cfg.league_every == 0:
                 league.add(agent, f"update_{update:04d}", role="main")
             specs = league.members_by_role("specialist")
             if specs:
@@ -1942,13 +1996,14 @@ def main() -> None:
                 "league_hardest_win_rate": hardest.win_rate,
             }
 
-        is_eval = update % cfg.eval_every == 0 or update == cfg.updates
-        is_save = update % cfg.save_every == 0 or update == cfg.updates
+        is_eval = (cfg.eval_every > 0 and update % cfg.eval_every == 0) or update == cfg.updates
+        is_save = (cfg.save_every > 0 and update % cfg.save_every == 0) or update == cfg.updates
         is_tourney = tourney_ledger is not None and (update % cfg.tourney_every == 0 or update == cfg.updates)
         eval_loops = cfg.eval_loops or None
 
         if is_eval:
             t_eval = time.perf_counter()
+            agent.eval()
             eval_rng = random.Random(f"{cfg.seed}-eval-{update}")
             player = PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops)
             # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
@@ -1976,7 +2031,7 @@ def main() -> None:
                     player, "simple_heuristics", cfg.eval_battles, eval_rng, **vgc_kw
                 )["win_rate"]
             stats["eval_s"] = time.perf_counter() - t_eval
-            previous = copy.deepcopy(agent)
+            previous = copy.deepcopy(agent).eval()
 
         if is_save or is_eval or is_tourney:
             assert_model_finite(agent, "agent")
@@ -1993,6 +2048,7 @@ def main() -> None:
 
         if is_tourney and tourney_ledger is not None:
             t_tr = time.perf_counter()
+            agent.eval()
             tr_rng = random.Random(f"{cfg.seed}-tourney-{update}")
             parts: list[Participant] = [
                 Participant(name=b, player=b, kind="builtin", arch="builtin") for b in ALL_BASELINES
@@ -2002,22 +2058,27 @@ def main() -> None:
                     name=anchor_label, player=anchor_player, kind="anchor",
                     arch=getattr(anchor_player.agent.config, "arch", "mlp"),
                 ))
-            cur_name = f"update_{update:04d}"
+            cur_stem = f"update_{update:04d}"
+            cur_name = f"{cur_stem}[L{eval_loops}]" if (eval_loops and cfg.arch == "transformer") else cur_stem
             seen = {p.name for p in parts}
             for label, ckpt_path, kind in discover_run_checkpoints(run_dir, max_milestones=8, max_exploiters=6):
-                if label in seen or label.endswith(":latest"):
+                if label.endswith(":latest"):
                     continue
-                if label == cur_name:
-                    parts.append(Participant(
-                        name=cur_name,
-                        player=PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops),
-                        kind="milestone", arch=cfg.arch, meta={"update": update},
-                    ))
+                if label == cur_stem:
+                    if cur_name not in seen:
+                        parts.append(Participant(
+                            name=cur_name,
+                            player=PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops),
+                            kind="milestone", arch=cfg.arch, meta={"update": update},
+                        ))
+                        seen.add(cur_name)
                 else:
-                    parts.append(load_participant(
+                    part = load_participant(
                         str(ckpt_path), cfg.device, amp=use_amp, loops=eval_loops, label=label, kind=kind
-                    ))
-                seen.add(label)
+                    )
+                    if part.name not in seen:
+                        parts.append(part)
+                        seen.add(part.name)
             if cur_name not in seen:
                 parts.append(Participant(
                     name=cur_name,

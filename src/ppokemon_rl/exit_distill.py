@@ -39,7 +39,7 @@ import torch.nn.functional as F
 from . import auxiliary
 from .actions import COMPONENTS, NULL, TEAM_PREVIEW, encode_env_actions
 from .agent import choice_logits, load_agent, make_agent, pad_choices, save_agent
-from .arena import Arena, PolicyPlayer, normalize_builtin_opponent
+from .arena import Arena, PolicyPlayer
 from .cts import SingleEnvCTSTracker
 from .cts_belief import load_belief_model
 from .engine import engine_commit, random_seed
@@ -62,8 +62,8 @@ from .teams import build_species_overrides_list, build_team_pool
 from .value_ft import _discover_checkpoints, _explained_variance, _td_lambda_returns
 from .value_loss import (
     VALID_VALUE_LOSSES,
-    compute_static_bce,
     compute_value_loss,
+    default_value_loss_for_mode,
     value_mode_for_loss,
 )
 
@@ -737,16 +737,12 @@ def train_exit_distill(
     seed: int = 1,
     amp: bool = True,
     loops: int | None = None,
-    value_loss: str = "mse",
+    value_loss: str = "auto",
     value_bins: int = 51,
     hl_gauss_sigma: float = 0.75,
     huber_delta: float = 0.5,
 ) -> dict[str, Any]:
     """KL-anchored Expert Iteration distillation from Search-Nash targets into `checkpoint`."""
-    eff_vloss = str(value_loss).lower().strip()
-    if eff_vloss not in VALID_VALUE_LOSSES:
-        raise ValueError(f"unknown value_loss {value_loss!r}; expected one of {VALID_VALUE_LOSSES}")
-    target_vmode = value_mode_for_loss(eff_vloss)
     dev = torch.device(device)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -755,17 +751,30 @@ def train_exit_distill(
     student, ckpt_info = load_agent(checkpoint, dev)
     if not getattr(student, "needs_structured", False):
         raise ValueError("ppk-exit currently targets LoopedEntityTransformer checkpoints")
+    raw_vloss = str(value_loss).lower().strip()
+    if raw_vloss == "auto":
+        eff_vloss = default_value_loss_for_mode(getattr(student.config, "value_mode", "scalar"))
+        eff_bins = int(getattr(student.config, "value_bins", value_bins))
+        eff_sigma = float(getattr(student.config, "hl_gauss_sigma", hl_gauss_sigma))
+    else:
+        if raw_vloss not in VALID_VALUE_LOSSES:
+            raise ValueError(f"unknown value_loss {value_loss!r}; expected 'auto' or one of {VALID_VALUE_LOSSES}")
+        eff_vloss = raw_vloss
+        eff_bins = int(value_bins)
+        eff_sigma = float(hl_gauss_sigma)
+    target_vmode = value_mode_for_loss(eff_vloss)
+
     teacher = copy.deepcopy(student).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
     if (
         getattr(student.config, "value_mode", "scalar") != target_vmode
-        or (target_vmode == "hl_gauss" and int(getattr(student.config, "value_bins", 51)) != int(value_bins))
+        or (target_vmode == "hl_gauss" and int(getattr(student.config, "value_bins", 51)) != eff_bins)
     ):
         new_cfg = copy.deepcopy(student.config)
         new_cfg.value_mode = target_vmode
-        new_cfg.value_bins = int(value_bins)
-        new_cfg.hl_gauss_sigma = float(hl_gauss_sigma)
+        new_cfg.value_bins = eff_bins
+        new_cfg.hl_gauss_sigma = eff_sigma
         upgraded = make_agent(new_cfg).to(dev)
         src_sd = dict(student.state_dict())
         dst_sd = upgraded.state_dict()
@@ -805,8 +814,16 @@ def train_exit_distill(
     anc_pack = None
     if anchor_rollout is not None and len(anchor_rollout) > 0:
         a_comps, a_n = pad_choices(anchor_rollout.comps)
-        a_obs = StructuredObs.stack(anchor_rollout.struct).to(dev)
-        a_req = np.stack(anchor_rollout.obs)[:, REQUEST_STATE]
+        a_struct = (
+            anchor_rollout.struct.to_batch()
+            if hasattr(anchor_rollout.struct, "to_batch")
+            else StructuredObs.stack(anchor_rollout.struct)
+        )
+        a_obs = a_struct.to(dev)
+        if hasattr(anchor_rollout.obs, "extract_cols"):
+            a_req = anchor_rollout.obs.extract_cols(np.array([REQUEST_STATE], dtype=np.int64))[:, 0]
+        else:
+            a_req = np.stack(anchor_rollout.obs)[:, REQUEST_STATE]
         # Upweight Team Preview (state==1) and force-switch (state==2) frames 2× so they never drift!
         a_w = np.where((a_req == TEAM_PREVIEW) | (a_req == 2.0), 2.0, 1.0).astype(np.float32)
         anc_pack = {
@@ -899,7 +916,7 @@ def train_exit_distill(
                 v_elem = compute_value_loss(
                     s_vraw.float(), b["y_val"],
                     loss_type=eff_vloss, value_mode=target_vmode,
-                    huber_delta=huber_delta, sigma_ratio=hl_gauss_sigma,
+                    huber_delta=huber_delta, sigma_ratio=eff_sigma,
                 )
                 val_loss = (v_elem * vw).sum() / vw_sum
             else:
@@ -937,16 +954,16 @@ def train_exit_distill(
 
                 with torch.no_grad():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        at_logits, at_val, at_pair = teacher(a_obs, aux=False, loops=loops)
+                        at_logits, _, at_pair = teacher(a_obs, aux=False, loops=loops)
                     at_sc = choice_logits(at_logits.float(), a_comps, a_n, at_pair.float(), teacher.pair_emb)
                     at_logp = F.log_softmax(at_sc, dim=1)
                     at_p = torch.where(a_valid, at_logp.exp(), torch.zeros_like(at_logp))
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                     if anc_pack["targets"] is not None and student.aux:
-                        as_logits, as_val, as_pair, as_aux = student(a_obs, aux=True, loops=loops)
+                        as_logits, _, as_pair, as_aux = student(a_obs, aux=True, loops=loops)
                     else:
-                        as_logits, as_val, as_pair = student(a_obs, aux=False, loops=loops)
+                        as_logits, _, as_pair = student(a_obs, aux=False, loops=loops)
                         as_aux = None
 
                 as_sc = choice_logits(as_logits.float(), a_comps, a_n, as_pair.float(), student.pair_emb)
@@ -1079,8 +1096,8 @@ def main() -> None:
                     help="optional student entropy penalty (>0 sharpens policy to counter distillation entropy creep)")
     ap.add_argument("--value-key", choices=("v_target", "v_search", "z_outcome"), default="v_target",
                     help="which value column in the dataset to distill ('v_search' uses pure unbiased SearchResult.raw_value)")
-    ap.add_argument("--value-loss", choices=("mse", "huber", "bce", "hl_gauss"), default="mse",
-                    help="value head loss ('bce'/'hl_gauss' upgrade the value head)")
+    ap.add_argument("--value-loss", choices=("auto", "mse", "huber", "bce", "hl_gauss"), default="auto",
+                    help="value head loss ('auto' preserves checkpoint value_mode; 'bce'/'hl_gauss' upgrade the value head)")
     ap.add_argument("--value-bins", type=int, default=51, help="distributional value bins when --value-loss hl_gauss")
     ap.add_argument("--hl-gauss-sigma", type=float, default=0.75, help="HL-Gauss std in bin widths")
     ap.add_argument("--huber-delta", type=float, default=0.5, help="Huber delta when --value-loss huber")

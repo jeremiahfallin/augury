@@ -116,6 +116,12 @@ class League:
     ):
         if preview_temp <= 0.0:
             raise ValueError(f"preview_temp must be > 0, got {preview_temp}")
+        if size < 1:
+            raise ValueError(f"size must be >= 1, got {size}")
+        if exploiter_size < 1:
+            raise ValueError(f"exploiter_size must be >= 1, got {exploiter_size}")
+        if specialist_size < 1:
+            raise ValueError(f"specialist_size must be >= 1, got {specialist_size}")
         self.device, self.size, self.power = torch.device(device), size, power
         self.exploiter_size = exploiter_size
         self.specialist_size = specialist_size
@@ -219,14 +225,14 @@ class League:
             raise ValueError("All League snapshots must use the same observation mode (flat vs structured)")
         self.members.append(snap)
         cap = self._cap_for(role)
-        while len(same := self.members_by_role(role)) > cap:
+        while len(same := self.members_by_role(role)) > cap and len(same) > 1:
             idle = [m for m in same[:-1] if m.in_play == 0]
             if not idle:
                 break
             self.members.remove(max(idle, key=lambda m: m.win_rate))
         g_cap = self._gpu_cap_for(role)
         if g_cap > 0:
-            while len(same_act := self.active_members(role)) > g_cap:
+            while len(same_act := self.active_members(role)) > g_cap and len(same_act) > 1:
                 idle_act = [m for m in same_act[:-1] if m.in_play == 0]
                 if not idle_act:
                     break
@@ -371,12 +377,12 @@ class League:
         trimmed = False
         for role in ("main", "exploiter", "specialist"):
             cap = self._cap_for(role)
-            while len(same := self.members_by_role(role)) > cap:
+            while len(same := self.members_by_role(role)) > cap and len(same) > 1:
                 self.members.remove(max(same[:-1], key=lambda m: m.win_rate))
                 trimmed = True
             g_cap = self._gpu_cap_for(role)
             if g_cap > 0:
-                while len(same_act := self.active_members(role)) > g_cap:
+                while len(same_act := self.active_members(role)) > g_cap and len(same_act) > 1:
                     max(same_act[:-1], key=lambda m: m.win_rate).active = False
                     trimmed = True
         if trimmed:

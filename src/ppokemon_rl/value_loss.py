@@ -31,6 +31,18 @@ def value_mode_for_loss(loss_type: str) -> str:
     raise ValueError(f"Unknown value loss {loss_type!r}; expected one of {VALID_VALUE_LOSSES}")
 
 
+def default_value_loss_for_mode(value_mode: str, *, huber_delta: float = 0.0) -> str:
+    """Resolve the default value loss matching a checkpoint's `AgentConfig.value_mode`."""
+    vm = str(value_mode or "scalar").lower().strip()
+    if vm == "hl_gauss":
+        return "hl_gauss"
+    if vm == "bce":
+        return "bce"
+    if vm == "scalar":
+        return "huber" if float(huber_delta) > 0.0 else "mse"
+    raise ValueError(f"Unknown value_mode {value_mode!r}; expected one of {VALID_VALUE_MODES}")
+
+
 def hl_gauss_bin_edges(n_bins: int, v_min: float = -1.0, v_max: float = 1.0) -> torch.Tensor:
     """`[n_bins + 1]` uniform bin edges spanning `[v_min, v_max]`."""
     if n_bins < 2:
@@ -57,11 +69,11 @@ def expected_value_from_logits(
         return 2.0 * torch.sigmoid(v_raw.squeeze(-1)) - 1.0
     if value_mode == "hl_gauss":
         if bin_centers is None:
-            bin_centers = hl_gauss_bin_centers(v_raw.shape[-1]).to(device=v_raw.device, dtype=v_raw.dtype)
+            centers = hl_gauss_bin_centers(v_raw.shape[-1]).to(device=v_raw.device, dtype=torch.float32)
         else:
-            bin_centers = bin_centers.to(device=v_raw.device, dtype=v_raw.dtype)
-        probs = F.softmax(v_raw.float(), dim=-1).to(v_raw.dtype)
-        return (probs * bin_centers).sum(dim=-1)
+            centers = bin_centers.to(device=v_raw.device, dtype=torch.float32)
+        probs = F.softmax(v_raw.float(), dim=-1)
+        return (probs * centers).sum(dim=-1).to(v_raw.dtype)
     raise ValueError(f"Unknown value_mode {value_mode!r}; expected one of {VALID_VALUE_MODES}")
 
 
@@ -115,11 +127,12 @@ def compute_value_loss(
         return -(tgt_probs * log_probs).sum(dim=-1)
 
     if lt == "bce":
-        if value_mode == "bce":
-            logits = v_raw.float().squeeze(-1)
-        else:
-            # Allow BCE loss on a scalar head by treating raw scalar as win-prob logit when warm-starting.
-            logits = v_raw.float().squeeze(-1)
+        if v_raw.ndim >= 2 and v_raw.shape[-1] != 1:
+            raise ValueError(
+                f"loss_type='bce' requires a 1-output value head ([B] or [B, 1]), "
+                f"got shape {tuple(v_raw.shape)} (value_mode={value_mode!r})"
+            )
+        logits = v_raw.float().squeeze(-1)
         p_tgt = ((y + 1.0) * 0.5).clamp(0.0, 1.0)
         return F.binary_cross_entropy_with_logits(logits, p_tgt, reduction="none")
 

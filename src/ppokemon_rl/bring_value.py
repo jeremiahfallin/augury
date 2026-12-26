@@ -31,6 +31,7 @@ Architectural & statistical properties:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import itertools
 import json
 import math
@@ -61,7 +62,7 @@ from .structured import (
     dex_tables_arrays,
 )
 from .teams import build_species_overrides_list, build_team_pool
-from .transformer import COND_VOCAB, MoveEncoder, RMSNorm, SwiGLU
+from .transformer import COND_VOCAB, MoveEncoder, RMSNorm, SwiGLU, frozen_inference_tables
 
 # ---------------------------------------------------------------------------
 # Canonical 90 Bring-6-Pick-4 Outcomes & Lookup Tables
@@ -474,7 +475,7 @@ class BringValueTransformer(nn.Module):
         return logits.float().view(b, k_my, k_opp)
 
     @torch.no_grad()
-    def choose_preview_batch(
+    def _choose_preview_batch_impl(
         self,
         obs: StructuredObs,
         comps: np.ndarray,
@@ -489,12 +490,8 @@ class BringValueTransformer(nn.Module):
         nash_min_prob: float = 0.05,
         rng: random.Random | None = None,
         amp: bool = True,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Select Team Preview actions for a batch of `B` Bring-6-Pick-4 decisions.
-
-        Returns `(idx [B], logp [B], value [B], valid_mask [B])`. Any row where `valid_mask[i]` is
-        False (e.g. non-6-mon team or non-preview choices) should fall back to the base policy.
-        """
+        collect_choice_probs: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[np.ndarray | None] | None]:
         b = len(n_legal)
         dev = next(self.parameters()).device
         use_amp = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
@@ -504,6 +501,7 @@ class BringValueTransformer(nn.Module):
         out_logp = np.zeros(b, dtype=np.float32)
         out_val = np.zeros(b, dtype=np.float32)
         ok_mask = np.zeros(b, dtype=bool)
+        choice_probs_list: list[np.ndarray | None] | None = ([None] * b) if collect_choice_probs else None
 
         # Decode each row's legal preview choices into canonical 0..89 outcomes
         row_outcomes_list: list[np.ndarray | None] = [None] * b
@@ -527,7 +525,7 @@ class BringValueTransformer(nn.Module):
 
         valid_rows = np.flatnonzero(ok_mask)
         if len(valid_rows) == 0:
-            return out_idx, out_logp, out_val, ok_mask
+            return out_idx, out_logp, out_val, ok_mask, choice_probs_list
 
         obs_sub = obs.slice_rows(valid_rows) if isinstance(obs.mon_ids, np.ndarray) else obs.index(
             torch.from_numpy(valid_rows).to(obs.mon_ids.device)
@@ -567,6 +565,7 @@ class BringValueTransformer(nn.Module):
             u_valid = u_m[allow]
             mu = float(u_valid.mean())
             sd = max(float(u_valid.std()), 0.05)
+            p_outcome = np.zeros(NUM_OUTCOMES, dtype=np.float64) if collect_choice_probs else None
 
             if mode == "nash" and u_joint_np is not None and top_k_idx_np is not None:
                 cands = top_k_idx_np[vi]
@@ -581,11 +580,14 @@ class BringValueTransformer(nn.Module):
                 p_marg_k = np.exp(logits_p)
                 p_marg_k /= max(float(p_marg_k.sum()), 1e-12)
                 M_reg = M + float(nash_prior_bonus) * np.log(np.maximum(p_marg_k, 0.002))[:, None]
-                p_nash, _, v_nash, _ = solve_bayesian_nash_rm_plus(M_reg[None, :, :], iters=nash_iters)
+                p_nash, q_nash, _, _ = solve_bayesian_nash_rm_plus(M_reg[None, :, :], iters=nash_iters)
+                v_raw = float(p_nash @ M @ q_nash[0])
                 if greedy:
                     best_k = int(np.argmax(p_nash))
                     chosen_out = int(cands[best_k])
                     prob_out = float(max(p_nash[best_k], 1e-9))
+                    if p_outcome is not None:
+                        p_outcome[cands] = p_nash
                 else:
                     p_clean = np.where(p_nash >= float(nash_min_prob), p_nash, 0.0)
                     s_clean = float(p_clean.sum())
@@ -593,12 +595,16 @@ class BringValueTransformer(nn.Module):
                     k_pick = py_rng.choices(range(len(cands)), weights=p_clean.tolist(), k=1)[0]
                     chosen_out = int(cands[k_pick])
                     prob_out = float(max(p_clean[k_pick], 1e-9))
-                chosen_val = float(np.clip(v_nash, -1.0, 1.0))
+                    if p_outcome is not None:
+                        p_outcome[cands] = p_clean
+                chosen_val = float(np.clip(v_raw, -1.0, 1.0))
             else:
                 if greedy or temp <= 0.0:
                     masked_u = np.where(allow, u_m, -1e9)
                     chosen_out = int(np.argmax(masked_u))
                     prob_out = 1.0
+                    if p_outcome is not None:
+                        p_outcome[chosen_out] = 1.0
                 else:
                     z = np.where(allow, (u_m - mu) / sd / float(temp), -1e9)
                     z -= z.max()
@@ -606,6 +612,8 @@ class BringValueTransformer(nn.Module):
                     p_all /= max(float(p_all.sum()), 1e-12)
                     chosen_out = int(py_rng.choices(range(NUM_OUTCOMES), weights=p_all.tolist(), k=1)[0])
                     prob_out = float(max(p_all[chosen_out], 1e-9))
+                    if p_outcome is not None:
+                        p_outcome[:] = p_all
                 chosen_val = float(np.tanh(0.5 * u_m[chosen_out]))
 
             matching_rows = np.flatnonzero(ro == chosen_out)
@@ -616,7 +624,50 @@ class BringValueTransformer(nn.Module):
             out_idx[bi] = chosen_row
             out_logp[bi] = float(math.log(max(prob_out / max(len(matching_rows), 1), 1e-12)))
             out_val[bi] = chosen_val
+            if choice_probs_list is not None and p_outcome is not None:
+                c_probs = np.zeros(len(ro), dtype=np.float32)
+                for oid in np.flatnonzero(p_outcome > 0.0):
+                    rows_o = np.flatnonzero(ro == int(oid))
+                    if len(rows_o) > 0:
+                        c_probs[rows_o] = float(p_outcome[int(oid)]) / float(len(rows_o))
+                s_cp = float(c_probs.sum())
+                if s_cp > 1e-9:
+                    c_probs /= s_cp
+                else:
+                    c_probs[chosen_row] = 1.0
+                choice_probs_list[bi] = c_probs
 
+        return out_idx, out_logp, out_val, ok_mask, choice_probs_list
+
+    @torch.no_grad()
+    def choose_preview_batch(
+        self,
+        obs: StructuredObs,
+        comps: np.ndarray,
+        n_legal: np.ndarray,
+        *,
+        mode: str = "marginal",
+        temp: float = 0.25,
+        greedy: bool = False,
+        nash_k: int = 20,
+        nash_prior_bonus: float = 0.03,
+        nash_iters: int = 300,
+        nash_min_prob: float = 0.05,
+        rng: random.Random | None = None,
+        amp: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Select Team Preview actions for a batch of `B` Bring-6-Pick-4 decisions.
+
+        Returns `(idx [B], logp [B], value [B], valid_mask [B])`. Any row where `valid_mask[i]` is
+        False (e.g. non-6-mon team or non-preview choices) should fall back to the base policy.
+        """
+        out_idx, out_logp, out_val, ok_mask, _ = self._choose_preview_batch_impl(
+            obs, comps, n_legal,
+            mode=mode, temp=temp, greedy=greedy,
+            nash_k=nash_k, nash_prior_bonus=nash_prior_bonus,
+            nash_iters=nash_iters, nash_min_prob=nash_min_prob,
+            rng=rng, amp=amp, collect_choice_probs=False,
+        )
         return out_idx, out_logp, out_val, ok_mask
 
     @torch.no_grad()
@@ -645,19 +696,18 @@ class BringValueTransformer(nn.Module):
         s_batched = StructuredObs.stack([obs]) if obs.mon_ids.ndim == 2 else obs
         comps_b = np.ascontiguousarray(comps)[None, :, :]
         n_b = np.array([l_cnt], dtype=np.int64)
-        idx_b, _, val_b, ok_b = self.choose_preview_batch(
+        idx_b, _, val_b, ok_b, probs_list = self._choose_preview_batch_impl(
             s_batched, comps_b, n_b,
             mode=mode, temp=temp, greedy=greedy,
             nash_k=nash_k, nash_prior_bonus=nash_prior_bonus,
             nash_iters=nash_iters, nash_min_prob=nash_min_prob,
-            rng=rng, amp=amp,
+            rng=rng, amp=amp, collect_choice_probs=True,
         )
         if not ok_b[0]:
             return None
         idx = int(idx_b[0])
-        choice_probs = np.zeros(l_cnt, dtype=np.float32)
-        choice_probs[idx] = 1.0
-        return idx, choice_probs, float(val_b[0])
+        assert probs_list is not None and probs_list[0] is not None
+        return idx, probs_list[0], float(val_b[0])
 
 
 # ---------------------------------------------------------------------------
@@ -905,7 +955,6 @@ def collect_bring_dataset(
     """
     check_structured_engine()
     rng = random.Random(seed)
-    np_rng = np.random.default_rng(seed + 17)
     dev = torch.device(device)
 
     main_agent, _ = load_agent(policy_ckpt, dev)
@@ -983,51 +1032,55 @@ def collect_bring_dataset(
 
         ch_got = 0
         ch_t0 = time.time()
-        while ch_got < target_ch:
-            acted, done_list = arena.round()
-            for pl, rd in acted.items():
-                if rd.struct is None or len(rd.slots) == 0:
-                    continue
-                tp_mask = rd.obs[:, REQUEST_STATE] == TEAM_PREVIEW
-                if not tp_mask.any():
-                    continue
-                st = rd.struct
-                for k in np.flatnonzero(tp_mask):
-                    slot = int(rd.slots[k])
-                    b_idx = slot // 2
-                    side = slot % 2
-                    chosen_comp = rd.comps[k][int(rd.actions[k])]
-                    oid = decode_single_preview_comp(chosen_comp, st.extra[k, :TEAM_SIZE])
-                    if oid < 0 or not (st.mon_ids[k, :TEAM_SIZE, 0] > 0).all():
+        with ExitStack() as stack:
+            stack.enter_context(frozen_inference_tables(main_agent, amp=amp))
+            if strong_agent is not main_agent:
+                stack.enter_context(frozen_inference_tables(strong_agent, amp=amp))
+            while ch_got < target_ch:
+                acted, done_list = arena.round()
+                for pl, rd in acted.items():
+                    if rd.struct is None or len(rd.slots) == 0:
                         continue
-                    cur_ids[b_idx, side] = st.mon_ids[k, :TEAM_SIZE]
-                    cur_stats[b_idx, side] = np.rint(st.mon_feats[k, :TEAM_SIZE, MON_STAT_SLICE]).astype(np.int16)
-                    cur_r05[b_idx, side] = st.extra[k, 30:66].reshape(TEAM_SIZE, 6).astype(np.float16)
-                    cur_bring[b_idx, side] = oid
-                    cur_ready[b_idx, side] = True
-                    if pl is p_exp:
-                        cur_exp[b_idx] = side
+                    tp_mask = rd.obs[:, REQUEST_STATE] == TEAM_PREVIEW
+                    if not tp_mask.any():
+                        continue
+                    st = rd.struct
+                    for k in np.flatnonzero(tp_mask):
+                        slot = int(rd.slots[k])
+                        b_idx = slot // 2
+                        side = slot % 2
+                        chosen_comp = rd.comps[k][int(rd.actions[k])]
+                        oid = decode_single_preview_comp(chosen_comp, st.extra[k, :TEAM_SIZE])
+                        if oid < 0 or not (st.mon_ids[k, :TEAM_SIZE, 0] > 0).all():
+                            continue
+                        cur_ids[b_idx, side] = st.mon_ids[k, :TEAM_SIZE]
+                        cur_stats[b_idx, side] = np.rint(st.mon_feats[k, :TEAM_SIZE, MON_STAT_SLICE]).astype(np.int16)
+                        cur_r05[b_idx, side] = st.extra[k, 30:66].reshape(TEAM_SIZE, 6).astype(np.float16)
+                        cur_bring[b_idx, side] = oid
+                        cur_ready[b_idx, side] = True
+                        if pl is p_exp:
+                            cur_exp[b_idx] = side
 
-            for fin in done_list:
-                b_idx = fin.battle
-                if fin.reason == "panic":
-                    panics_dropped += 1
-                elif fin.reason != "end" or fin.winner not in (0, 1):
-                    draws_dropped += 1
-                elif cur_ready[b_idx, 0] and cur_ready[b_idx, 1] and cur_exp[b_idx] in (0, 1):
-                    if ch_got < target_ch:
-                        team_ids[collected] = cur_ids[b_idx]
-                        team_stats[collected] = cur_stats[b_idx]
-                        team_r05[collected] = cur_r05[b_idx]
-                        bring_out[collected] = cur_bring[b_idx]
-                        winner_out[collected] = int(fin.winner)
-                        exp_side_out[collected] = int(cur_exp[b_idx])
-                        chunk_out[collected] = ch
-                        collected += 1
-                        ch_got += 1
-                cur_ready[b_idx, :] = False
-                cur_bring[b_idx, :] = -1
-                cur_exp[b_idx] = -1
+                for fin in done_list:
+                    b_idx = fin.battle
+                    if fin.reason == "panic":
+                        panics_dropped += 1
+                    elif fin.reason != "end" or fin.winner not in (0, 1):
+                        draws_dropped += 1
+                    elif cur_ready[b_idx, 0] and cur_ready[b_idx, 1] and cur_exp[b_idx] in (0, 1):
+                        if ch_got < target_ch:
+                            team_ids[collected] = cur_ids[b_idx]
+                            team_stats[collected] = cur_stats[b_idx]
+                            team_r05[collected] = cur_r05[b_idx]
+                            bring_out[collected] = cur_bring[b_idx]
+                            winner_out[collected] = int(fin.winner)
+                            exp_side_out[collected] = int(cur_exp[b_idx])
+                            chunk_out[collected] = ch
+                            collected += 1
+                            ch_got += 1
+                    cur_ready[b_idx, :] = False
+                    cur_bring[b_idx, :] = -1
+                    cur_exp[b_idx] = -1
 
         dt_ch = time.time() - ch_t0
         tot_dt = time.time() - t0

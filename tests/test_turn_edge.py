@@ -20,7 +20,7 @@ from ppokemon_rl.turn_edge import EvenPlay, Rated, ground_table, main, rate_game
 
 def play_random_game(seed: int) -> tuple[dict, list[int]]:
     """A finished random game as `ppk-showdown --save-replays` stores it, and the turn of each step."""
-    raw = json.loads(Path("pools/teams_regmd.json").read_text(encoding="utf-8"))["teams"]
+    raw = json.loads((Path(__file__).resolve().parent.parent / "pools" / "teams_regmd.json").read_text(encoding="utf-8"))["teams"]
     teams = [item["team"] if isinstance(item, dict) else item for item in raw[:6]]
     rng = random.Random(seed)
     t1, t2 = rng.sample(teams, 2)

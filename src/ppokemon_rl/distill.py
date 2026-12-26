@@ -42,7 +42,7 @@ from .ppo import Rollout, collect, resolve_amp
 from .structured import StructuredObs, check_structured_engine
 from .teams import build_species_overrides_list, build_team_pool
 from .tournament import discover_run_checkpoints
-from .transformer import VALID_SPECIES_MODES
+from .transformer import VALID_SPECIES_MODES, frozen_inference_tables
 from .value_loss import VALID_VALUE_LOSSES, compute_value_loss, value_mode_for_loss
 
 
@@ -106,6 +106,37 @@ class DistillConfig:
     huber_delta: float = 0.5
 
 
+@torch.no_grad()
+def _precompute_teacher_outputs(
+    teacher: torch.nn.Module,
+    obs_dev: torch.Tensor | StructuredObs,
+    batch_size: int,
+    use_amp: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run frozen `teacher` once per chunk over all rollout rows, avoiding `cfg.epochs`x redundant forwards."""
+    is_struct = isinstance(obs_dev, StructuredObs)
+    total = len(obs_dev)
+    step = max(1, int(batch_size))
+    logits_parts: list[torch.Tensor] = []
+    val_parts: list[torch.Tensor] = []
+    pair_parts: list[torch.Tensor] = []
+    with frozen_inference_tables(teacher, amp=use_amp):
+        for start in range(0, total, step):
+            end = min(total, start + step)
+            sl = slice(start, end)
+            sub = obs_dev.index(sl) if is_struct else obs_dev[sl]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                lg, vl, pr = teacher(sub, aux=False)
+            logits_parts.append(lg.float())
+            val_parts.append(vl.float())
+            pair_parts.append(pr.float())
+    return (
+        torch.cat(logits_parts, dim=0),
+        torch.cat(val_parts, dim=0),
+        torch.cat(pair_parts, dim=0),
+    )
+
+
 def distill_update(
     student: torch.nn.Module,
     teacher: torch.nn.Module,
@@ -113,14 +144,27 @@ def distill_update(
     roll: Rollout,
     cfg: DistillConfig,
 ) -> dict[str, float]:
-    """Run `cfg.epochs` of exact masked policy KL + value MSE + ground-truth aux loss on `roll`."""
+    """Run `cfg.epochs` of exact masked policy KL + value loss + ground-truth aux loss on `roll`."""
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
     comps_np, n_np = pad_choices(roll.comps)
     student_struct = bool(getattr(student, "needs_structured", False))
     teacher_struct = bool(getattr(teacher, "needs_structured", False))
-    obs_flat_dev = torch.from_numpy(np.stack(roll.obs)).to(dev) if (not student_struct or not teacher_struct) else None
-    obs_struct_dev = StructuredObs.stack(roll.struct).to(dev) if (roll.struct and (student_struct or teacher_struct)) else None
+    if not student_struct or not teacher_struct:
+        obs_arr = roll.obs.to_array() if hasattr(roll.obs, "to_array") else np.stack(roll.obs)
+        obs_flat_dev: torch.Tensor | None = torch.from_numpy(obs_arr).to(dev)
+    else:
+        obs_flat_dev = None
+    if roll.struct and (student_struct or teacher_struct):
+        s_batch = roll.struct.to_batch() if hasattr(roll.struct, "to_batch") else StructuredObs.stack(roll.struct)
+        obs_struct_dev: StructuredObs | None = s_batch.to(dev)
+    else:
+        obs_struct_dev = None
+    if (student_struct or teacher_struct) and obs_struct_dev is None:
+        raise RuntimeError(
+            "distill_update requires structured observations in `roll.struct` whenever either "
+            "teacher or student is a structured-obs model (pass capture_structured=True to Arena)"
+        )
     comps = torch.from_numpy(comps_np).to(dev)
     n_legal = torch.from_numpy(n_np).to(dev)
     targets = roll.targets.to(dev) if roll.targets is not None else None
@@ -134,6 +178,12 @@ def distill_update(
     chunks = max(1, round(n / cfg.minibatch))
     inv_t = 1.0 / max(cfg.temp, 1e-3)
 
+    t_obs_all = obs_struct_dev if teacher_struct else obs_flat_dev
+    assert t_obs_all is not None
+    t_logits_all, t_val_all, t_pair_all = _precompute_teacher_outputs(
+        teacher, t_obs_all, cfg.minibatch, use_amp,
+    )
+
     for _ in range(cfg.epochs):
         for mb in torch.randperm(n, device=dev).tensor_split(chunks):
             width = int(n_legal[mb].max())
@@ -141,16 +191,13 @@ def distill_update(
             n_mb = n_legal[mb]
             valid = torch.arange(width, device=dev)[None, :] < n_mb[:, None]
 
-            t_obs = obs_struct_dev.index(mb) if teacher_struct else obs_flat_dev[mb]
             s_obs = obs_struct_dev.index(mb) if student_struct else obs_flat_dev[mb]
 
             with torch.no_grad():
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    t_logits, t_val, t_pair = teacher(t_obs, aux=False)
-                t_scores = choice_logits(t_logits.float(), comps_mb, n_mb, t_pair.float(), teacher.pair_emb)
+                t_scores = choice_logits(t_logits_all[mb], comps_mb, n_mb, t_pair_all[mb], teacher.pair_emb)
                 t_logp = F.log_softmax(t_scores * inv_t, dim=1)
                 t_probs = torch.where(valid, t_logp.exp(), torch.zeros_like(t_logp))
-                t_val = t_val.float()
+                t_val = t_val_all[mb]
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is not None and student.aux:
@@ -160,7 +207,6 @@ def distill_update(
                     s_aux = None
             s_scores = choice_logits(s_logits.float(), comps_mb, n_mb, s_pair.float(), student.pair_emb)
             s_logp = F.log_softmax(s_scores * inv_t, dim=1)
-            s_val = s_val.float()
 
             # Exact masked KL(π_teacher || π_student) — safe against 0 * (-inf) padding cells!
             kl_terms = torch.where(valid, t_probs * (t_logp - s_logp), torch.zeros_like(t_logp))
@@ -208,6 +254,8 @@ def _build_rollout_arena(
     league: League | None,
     rng: random.Random,
     prev_field=None,
+    *,
+    capture_structured: bool = False,
 ) -> Arena:
     pool, species = build_team_pool(
         cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
@@ -240,6 +288,7 @@ def _build_rollout_arena(
         threads=cfg.threads,
         fast_rng=cfg.fast_rng,
         cts=cfg.cts,
+        capture_structured=capture_structured,
     )
     if prev_field is not None:
         arena.field = prev_field
@@ -278,6 +327,8 @@ def parse_args() -> DistillConfig:
         ap.error("--species-mode requires --arch transformer")
     if cfg.value_loss not in VALID_VALUE_LOSSES:
         ap.error(f"--value-loss must be one of {', '.join(VALID_VALUE_LOSSES)}")
+    if cfg.eval_every < 0:
+        ap.error("--eval-every must be >= 0")
     cfg.run = cfg.run or time.strftime("distill-%Y%m%d-%H%M%S")
     return cfg
 
@@ -329,7 +380,10 @@ def main() -> None:
         value_bins=cfg.value_bins,
         hl_gauss_sigma=cfg.hl_gauss_sigma,
     )).to(cfg.device).eval()
-    opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5)
+    opt = torch.optim.AdamW(
+        student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5,
+        fused=(torch.device(cfg.device).type == "cuda"),
+    )
 
     (run_dir / "config.json").write_text(json.dumps({
         "config": dataclasses.asdict(cfg),
@@ -381,8 +435,11 @@ def main() -> None:
         threads=cfg.threads, fast_rng=cfg.fast_rng, max_decisions=cfg.max_decisions,
     )
 
+    need_struct = bool(getattr(teacher, "needs_structured", False) or getattr(student, "needs_structured", False))
     dagger_active = False
-    arena = _build_rollout_arena(cfg, teacher_player, teacher_player, False, league, rng)
+    arena = _build_rollout_arena(
+        cfg, teacher_player, teacher_player, False, league, rng, capture_structured=need_struct,
+    )
     total_dec = 0
     best_vs_teacher = -1.0
     t_start = time.perf_counter()
@@ -399,13 +456,18 @@ def main() -> None:
         if need_rebuild:
             dagger_active = want_dagger
             actor = student_player if dagger_active else teacher_player
-            arena = _build_rollout_arena(cfg, actor, teacher_player, dagger_active, league, rng, prev_field=arena.field)
+            prev_field = arena.field
+            del arena
+            arena = _build_rollout_arena(
+                cfg, actor, teacher_player, dagger_active, league, rng,
+                prev_field=prev_field, capture_structured=need_struct,
+            )
             if want_dagger and ch == cfg.dagger_start + 1:
                 log(f"--- Switching to DAgger student rollouts at chunk {ch} ---")
 
         actor = student_player if dagger_active else teacher_player
         t0 = time.perf_counter()
-        roll, c_stats = collect(arena, actor, collect_cfg, update_league_stats=False)
+        roll, _ = collect(arena, actor, collect_cfg, update_league_stats=False)
         if roll.targets is None and student.aux and len(roll):
             roll.targets = auxiliary.targets(roll, arena.field)
         t1 = time.perf_counter()
@@ -426,7 +488,7 @@ def main() -> None:
             "chunk": ch, "mode": mode_tag.strip(), "decisions": len(roll), "total_decisions": total_dec,
             "lr": lr, "collect_s": t1 - t0, "train_s": t2 - t1, "elapsed_s": t2 - t_start, **u_stats,
         }
-        if ch % cfg.eval_every == 0 or ch == cfg.chunks:
+        if (cfg.eval_every > 0 and ch % cfg.eval_every == 0) or ch == cfg.chunks:
             e_rng = random.Random(cfg.seed + 1000 + ch)
             vs_t = play_match(student_player, teacher_player, cfg.eval_battles, e_rng,
                               envs=min(128, cfg.eval_battles), team_pool=eval_pool, threads=cfg.threads,
