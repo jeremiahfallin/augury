@@ -1804,7 +1804,7 @@ def main() -> None:
     tourney_ledger = TournamentLedger(teams=eval_teams_name) if cfg.tourney_every > 0 else None
     can_refresh = cfg.refresh_every > 0 and (
         cfg.mutate_frac > 0
-        or cfg.teams in ("mix", "vgc", "vgc_mix")
+        or cfg.teams in ("mix", "vgc", "vgc_mix", "limitless")
         or bool(specialist_archetypes)
         or (league is not None and (cfg.league_gpu_size > 0 or cfg.exploiter_gpu_size > 0))
     )

@@ -38,7 +38,8 @@ from .structured import (
     StructuredObs,
     observe_env_structured,
 )
-from .teams import META_POOL_PATH, REGMD_META_POOL_PATH, active_meta_pool_path, load_teams_json
+from .teams import (LIMITLESS_REGMD_POOL_PATH, META_POOL_PATH, REGMD_META_POOL_PATH,
+                    active_meta_pool_path, load_teams_json)
 
 # `mon_feats` column indices from Rust `structured.rs`
 MON_MEGA_COL = 20
@@ -218,7 +219,7 @@ def _base_dex_id_maps() -> tuple[
     extra_abilities: set[str] = set()
     extra_moves: set[str] = set()
     extra_species: set[str] = set()
-    for mp in (META_POOL_PATH, REGMD_META_POOL_PATH):
+    for mp in (META_POOL_PATH, REGMD_META_POOL_PATH, LIMITLESS_REGMD_POOL_PATH):
         if mp.is_file():
             meta_teams, _ = load_teams_json(mp)
             for team in meta_teams:

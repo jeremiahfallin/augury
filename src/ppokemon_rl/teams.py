@@ -38,6 +38,21 @@ MAX_STAT_POINTS = 32  # Champions stat-point cap per stat
 MAX_TOTAL_POINTS = 66  # Champions total stat-point budget
 META_POOL_PATH = ENGINE_DIR / "pools" / "teams_meta.json"
 REGMD_META_POOL_PATH = PROJECT_DIR / "pools" / "teams_regmd.json"
+LIMITLESS_REGMD_POOL_PATH = PROJECT_DIR / "pools" / "teams_limitless_regmd.json"
+
+
+_NATURE_MODS: dict[str, tuple[str | None, str | None]] = {
+    "Hardy": (None, None), "Lonely": ("atk", "def"), "Brave": ("atk", "spe"),
+    "Adamant": ("atk", "spa"), "Naughty": ("atk", "spd"),
+    "Bold": ("def", "atk"), "Docile": (None, None), "Relaxed": ("def", "spe"),
+    "Impish": ("def", "spa"), "Lax": ("def", "spd"),
+    "Timid": ("spe", "atk"), "Hasty": ("spe", "def"), "Serious": (None, None),
+    "Jolly": ("spe", "spa"), "Naive": ("spe", "spd"),
+    "Modest": ("spa", "atk"), "Mild": ("spa", "def"), "Quiet": ("spa", "spe"),
+    "Bashful": (None, None), "Rash": ("spa", "spd"),
+    "Calm": ("spd", "atk"), "Gentle": ("spd", "def"), "Sassy": ("spd", "spe"),
+    "Careful": ("spd", "spa"), "Quirky": (None, None),
+}
 
 
 def active_meta_pool_path() -> Path:
@@ -684,7 +699,10 @@ def generate_vgc_team_with_archetype(
     `(team, archetype)` (Species Clause, Item Clause, 4 moves, 66-SP spreads)."""
     if archetype is not None and archetype not in VGC_ARCHETYPES:
         raise ValueError(f"Unknown VGC archetype {archetype!r}; expected one of {', '.join(VGC_ARCHETYPES)}")
-    dex = _vgc_dex()
+    try:
+        dex = _vgc_dex()
+    except OSError:
+        dex = None
     if dex is None:
         return ppk_py.random_team(random_seed(rng), fast=True), (archetype or "balanced")
 
@@ -1010,6 +1028,201 @@ def load_teams_json(path: Path) -> tuple[list[list[dict]], list[float]]:
     return teams, weights
 
 
+def is_ots_only_pool(path: Path) -> bool:
+    """Return True if a JSON team pool is flagged `ots_only: true` (synthetic spreads)."""
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(data, dict) and bool(data.get("ots_only"))
+
+
+def _normalize_sp_budget(evs: dict[str, int], rng: random.Random, *, zero_spe: bool = False) -> dict[str, int]:
+    """Clamp each stat to 0..32 and adjust total SP to exactly 66."""
+    cur = {s: max(0, min(MAX_STAT_POINTS, int(evs.get(s, 0)))) for s in STATS}
+    if zero_spe:
+        cur["spe"] = 0
+    total = sum(cur.values())
+    if total > MAX_TOTAL_POINTS:
+        scale = MAX_TOTAL_POINTS / total
+        cur = {s: int(v * scale) for s, v in cur.items()}
+        if zero_spe:
+            cur["spe"] = 0
+        total = sum(cur.values())
+    # Top up any leftover SP (up to 66) into bulk/active stats
+    rem = MAX_TOTAL_POINTS - total
+    if rem > 0:
+        order = ["hp", "def", "spd", "atk", "spa"] if zero_spe else ["hp", "spe", "def", "spd", "atk", "spa"]
+        # Prefer stats that already have investment first, then bulk
+        active = [s for s in order if cur[s] > 0 and cur[s] < MAX_STAT_POINTS]
+        fallback = [s for s in order if s not in active and cur[s] < MAX_STAT_POINTS]
+        rng.shuffle(fallback)
+        for s in active + fallback:
+            if rem <= 0:
+                break
+            add = min(rem, MAX_STAT_POINTS - cur[s])
+            cur[s] += add
+            rem -= add
+    return cur
+
+
+def _jitter_ots_sp(evs: dict[str, int], rng: random.Random, *, zero_spe: bool = False, sigma: float = 3.0) -> dict[str, int]:
+    """Apply small Champions SP jitter while preserving zero-Speed Trick Room spreads."""
+    out = dict(evs)
+    for s in STATS:
+        if zero_spe and s == "spe":
+            out[s] = 0
+            continue
+        if out[s] > 0 or (s in ("hp", "def", "spd") and rng.random() < 0.35):
+            out[s] = max(0, min(MAX_STAT_POINTS, out[s] + int(round(rng.gauss(0.0, sigma)))))
+    return _normalize_sp_budget(out, rng, zero_spe=zero_spe)
+
+
+def resample_ots_spreads(
+    team: list[dict[str, Any]],
+    rng: random.Random,
+    *,
+    preserve_nature: bool = True,
+) -> list[dict[str, Any]]:
+    """Resample plausible Champions 66-SP spreads (and missing natures) for an Open Team Sheet
+    while keeping species, items, abilities, moves, and known natures intact."""
+    out = copy.deepcopy(team)
+    team_has_tr = any(
+        _norm_id(mv) == "trickroom" for mon in out for mv in (mon.get("moves") or ())
+    )
+    try:
+        dex = _vgc_dex()
+    except OSError:
+        dex = None
+
+    for mon in out:
+        sp = _get_species(str(mon.get("species") or mon.get("name") or ""))
+        base = (sp or {}).get("baseStats") or {"hp": 80, "atk": 85, "def": 80, "spa": 85, "spd": 80, "spe": 80}
+        atk_b, spa_b, spe_b = int(base["atk"]), int(base["spa"]), int(base["spe"])
+        item_id = _norm_id(mon.get("item"))
+        mvs = [_norm_id(m) for m in (mon.get("moves") or ())]
+
+        # Infer attacking profile from moves when dex metadata is available, else base stats
+        phys_cnt = spec_cnt = stat_cnt = 0
+        if dex is not None:
+            for mid in mvs:
+                meta = dex.moves_meta.get(mid)
+                if meta is None:
+                    continue
+                cat = meta.get("category")
+                if cat == "Physical":
+                    phys_cnt += 1
+                elif cat == "Special":
+                    spec_cnt += 1
+                else:
+                    stat_cnt += 1
+        if phys_cnt > spec_cnt:
+            off_stat = "atk"
+        elif spec_cnt > phys_cnt:
+            off_stat = "spa"
+        else:
+            off_stat = "atk" if atk_b >= spa_b else "spa"
+
+        nature = str(mon.get("nature") or "").strip()
+        if not preserve_nature or nature not in _NATURE_MODS:
+            # Infer a plausible nature from role + team context
+            if team_has_tr and spe_b <= 65:
+                if stat_cnt >= 3 and max(atk_b, spa_b) < 95:
+                    nature = rng.choice(("Relaxed", "Sassy"))
+                else:
+                    nature = "Brave" if off_stat == "atk" else "Quiet"
+            elif stat_cnt >= 3 and max(atk_b, spa_b) < 95:
+                nature = rng.choice(("Bold", "Calm", "Impish", "Careful", "Timid"))
+            elif spe_b >= 80 or item_id in ("choicescarf", "focussash"):
+                nature = rng.choice(("Jolly", "Adamant")) if off_stat == "atk" else rng.choice(("Timid", "Modest"))
+            else:
+                nature = "Adamant" if off_stat == "atk" else "Modest"
+            mon["nature"] = nature
+
+        plus_stat, minus_stat = _NATURE_MODS.get(nature, (None, None))
+        if plus_stat in ("atk", "spa"):
+            off_stat = plus_stat
+        is_tr_slow = (minus_stat == "spe") or (team_has_tr and spe_b <= 55 and plus_stat != "spe")
+        is_pure_support = (plus_stat in ("def", "spd")) or (stat_cnt >= 3 and item_id not in ("choiceband", "choicespecs", "lifeorb"))
+        is_fast_item = item_id in ("choicescarf", "focussash")
+        is_bulk_item = item_id in ("assaultvest", "leftovers", "sitrusberry", "rockyhelmet", "safetygoggles", "covertcloak", "mentalherb", "ejectbutton", "lightclay")
+
+        evs = {s: 0 for s in STATS}
+        if is_tr_slow:
+            if is_pure_support:
+                evs["hp"] = 32
+                d_sp = rng.choice((12, 16, 20, 24, 28))
+                evs["def"] = d_sp
+                evs["spd"] = 34 - d_sp
+            else:
+                evs["hp"] = rng.choice((28, 30, 32))
+                evs[off_stat] = 32
+                rem = MAX_TOTAL_POINTS - evs["hp"] - 32
+                evs[rng.choice(("def", "spd"))] = rem
+            evs = _jitter_ots_sp(evs, rng, zero_spe=True, sigma=2.5)
+        elif plus_stat == "spe" or is_fast_item:
+            if is_pure_support and rng.random() < 0.55:
+                evs["hp"] = rng.choice((20, 24, 28, 32))
+                evs["spe"] = rng.choice((24, 28, 32))
+                rem = max(0, MAX_TOTAL_POINTS - evs["hp"] - evs["spe"])
+                evs[rng.choice(("def", "spd"))] = rem
+            elif rng.random() < 0.65:
+                # Classic fast 32/32/2 offensive spread
+                evs[off_stat] = 32
+                evs["spe"] = 32
+                evs[rng.choice(("hp", "def", "spd"))] = 2
+            else:
+                # Bulky fast offensive spread (speed creep + survivability)
+                evs["spe"] = rng.choice((24, 28, 32))
+                evs[off_stat] = rng.choice((20, 24, 28, 32))
+                rem = max(0, MAX_TOTAL_POINTS - evs["spe"] - evs[off_stat])
+                evs["hp"] = min(32, rem)
+            evs = _jitter_ots_sp(evs, rng, zero_spe=False, sigma=2.5)
+        elif is_pure_support:
+            evs["hp"] = rng.choice((28, 32))
+            spe_sp = rng.choice((0, 2, 4, 8, 12)) if spe_b >= 60 else rng.choice((0, 2))
+            evs["spe"] = spe_sp
+            rem = MAX_TOTAL_POINTS - evs["hp"] - spe_sp
+            d_frac = rng.uniform(0.25, 0.75)
+            evs["def"] = min(32, int(round(rem * d_frac)))
+            evs["spd"] = max(0, min(32, rem - evs["def"]))
+            evs = _jitter_ots_sp(evs, rng, zero_spe=False, sigma=3.0)
+        else:
+            # Offensive nature (Adamant/Modest/neutral) — mix of fast 32/32/2 and bulky VGC spreads
+            roll = rng.random()
+            if roll < (0.20 if is_bulk_item else 0.40) and spe_b >= 70:
+                evs[off_stat] = 32
+                evs["spe"] = 32
+                evs["hp"] = 2
+            elif roll < 0.78:
+                hp_sp = rng.choice((16, 20, 24, 28, 32))
+                off_sp = rng.choice((24, 28, 32))
+                evs["hp"] = hp_sp
+                evs[off_stat] = off_sp
+                rem = max(0, MAX_TOTAL_POINTS - hp_sp - off_sp)
+                if spe_b >= 60 and rem > 0:
+                    spe_sp = rng.randint(0, min(rem, 24))
+                    evs["spe"] = spe_sp
+                    rem -= spe_sp
+                if rem > 0:
+                    evs[rng.choice(("def", "spd"))] = rem
+            else:
+                # Very bulky Assault Vest / setup attacker spread
+                evs["hp"] = rng.choice((24, 28, 32))
+                evs[off_stat] = rng.choice((16, 20, 24))
+                rem = MAX_TOTAL_POINTS - evs["hp"] - evs[off_stat]
+                evs["def"] = min(32, rem // 2)
+                evs["spd"] = max(0, min(32, rem - evs["def"]))
+            evs = _jitter_ots_sp(evs, rng, zero_spe=False, sigma=3.0)
+
+        mon["evs"] = evs
+        mon["ivs"] = {s: 31 for s in STATS}
+        mon["level"] = 50
+    return out
+
+
 def expand_weighted(teams: list[list[dict]], weights: list[float], target_size: int,
                     rng: random.Random) -> list[list[dict]]:
     """Resample `teams` into a list of `target_size` entries proportional to `weights`,
@@ -1167,6 +1380,17 @@ def build_team_list(
     elif spec == "meta_md":
         base, weights = load_teams_json(REGMD_META_POOL_PATH)
         base_archs = [classify_team_archetype(t) for t in base]
+    elif spec == "limitless":
+        lim_t, lim_w = load_teams_json(LIMITLESS_REGMD_POOL_PATH)
+        lim_w_temp = [w ** 0.6 for w in lim_w]
+        lim_exp = (expand_weighted(lim_t, lim_w_temp, pool_size, rng) if pool_size >= len(lim_t)
+                   else rng.choices(lim_t, weights=lim_w_temp, k=pool_size))
+        # Resample Champions 66-SP spreads on every drawn Limitless OTS team when mutating/training
+        base = [resample_ots_spreads(t, rng) for t in lim_exp] if mutate_frac > 0 else lim_exp
+        base_archs = [classify_team_archetype(t) for t in base]
+        weights = [1.0] * len(base)
+        unique_exact = True
+        is_vgc_synth = True
     elif spec == "mix":
         meta, meta_w = load_teams_json(active_meta_pool_path())
         n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
@@ -1180,19 +1404,48 @@ def build_team_list(
     elif spec == "vgc_mix":
         n_meta = max(1, min(pool_size - 1, int(round(pool_size * meta_frac)))) if pool_size > 1 else 1
         active_meta = active_meta_pool_path()
-        if active_meta == REGMD_META_POOL_PATH and META_POOL_PATH.is_file():
-            # Blend 75% real Reg M-D ladder meta (tempered weights w^0.6 so all 20 archetypes
-            # get rich training reps) + 25% classic Reg M-C Regional OTS meta to prevent forgetting.
+        if active_meta == REGMD_META_POOL_PATH:
+            # Blend real Reg M-D ladder meta (real spreads) + Limitless Reg M-D tournament OTS
+            # (with spreads resampled on every pool refresh) + optional classic Reg M-C Regional OTS.
             md_t, md_w = load_teams_json(REGMD_META_POOL_PATH)
-            mc_t, mc_w = load_teams_json(META_POOL_PATH)
             md_w_temp = [w ** 0.6 for w in md_w]
-            n_md = max(1, int(round(n_meta * 0.75)))
-            n_mc = max(0, n_meta - n_md)
+            has_limitless = LIMITLESS_REGMD_POOL_PATH.is_file()
+            mc_t: list[list[dict]] = []
+            mc_w: list[float] = []
+            if META_POOL_PATH.is_file():
+                try:
+                    mc_t, mc_w = load_teams_json(META_POOL_PATH)
+                except OSError:
+                    mc_t, mc_w = [], []
+            has_mc = bool(mc_t)
+            if has_limitless and has_mc:
+                f_md, f_lim = 0.45, 0.35
+            elif has_limitless:
+                f_md, f_lim = 0.55, 0.45
+            elif has_mc:
+                f_md, f_lim = 0.75, 0.0
+            else:
+                f_md, f_lim = 1.0, 0.0
+            n_md = max(1, int(round(n_meta * f_md)))
+            n_lim = max(1, int(round(n_meta * f_lim))) if (f_lim > 0 and n_meta >= 3) else 0
+            n_mc = max(0, n_meta - n_md - n_lim) if has_mc else 0
+            if not has_mc and n_md + n_lim < n_meta:
+                n_md += n_meta - (n_md + n_lim)
             md_exp = (expand_weighted(md_t, md_w_temp, n_md, rng) if n_md >= len(md_t)
                       else rng.choices(md_t, weights=md_w_temp, k=n_md))
-            mc_exp = (expand_weighted(mc_t, mc_w, n_mc, rng) if n_mc >= len(mc_t)
-                      else (rng.choices(mc_t, weights=mc_w, k=n_mc) if n_mc > 0 else []))
-            meta_expanded = md_exp + mc_exp
+            if has_limitless and n_lim > 0:
+                lim_t, lim_w = load_teams_json(LIMITLESS_REGMD_POOL_PATH)
+                lim_w_temp = [w ** 0.6 for w in lim_w]
+                lim_raw = (expand_weighted(lim_t, lim_w_temp, n_lim, rng) if n_lim >= len(lim_t)
+                           else rng.choices(lim_t, weights=lim_w_temp, k=n_lim))
+                # Always resample spreads on Limitless OTS teams during training so the
+                # policy covers spread uncertainty while preserving real tournament OTS sets.
+                lim_exp = [resample_ots_spreads(t, rng) for t in lim_raw]
+            else:
+                lim_exp = []
+            mc_exp = (expand_weighted(mc_t, mc_w, n_mc, rng) if (has_mc and n_mc >= len(mc_t))
+                      else (rng.choices(mc_t, weights=mc_w, k=n_mc) if (has_mc and n_mc > 0) else []))
+            meta_expanded = md_exp + lim_exp + mc_exp
         else:
             meta, meta_w = load_teams_json(active_meta)
             meta_expanded = (expand_weighted(meta, meta_w, n_meta, rng) if n_meta >= len(meta)
@@ -1204,7 +1457,16 @@ def build_team_list(
         unique_exact = True
         is_vgc_synth = True
     else:
-        base, weights = load_teams_json(Path(spec))
+        spec_path = Path(spec)
+        base, weights = load_teams_json(spec_path)
+        if mutate_frac > 0 and is_ots_only_pool(spec_path):
+            w_temp = [w ** 0.6 for w in weights]
+            drawn = (expand_weighted(base, w_temp, pool_size, rng) if pool_size >= len(base)
+                     else rng.choices(base, weights=w_temp, k=pool_size))
+            base = [resample_ots_spreads(t, rng) for t in drawn]
+            weights = [1.0] * len(base)
+            unique_exact = True
+            is_vgc_synth = True
         base_archs = [classify_team_archetype(t) for t in base]
 
     assert base_archs is not None and len(base_archs) == len(base)
@@ -1256,9 +1518,9 @@ def build_team_pool(spec: str, rng: random.Random, *, mutate_frac: float = 0.0,
     """Build a `TeamPool` (or `None` for pure engine `"random"`) and the set of species
     names in it (for R05 `species_overrides`).
 
-    Supported specs: `"random"`, `"meta"`, `"meta_mc"`, `"meta_md"`, `"mix"`, `"vgc"`,
-    `"vgc:<archetype>"` (e.g. `"vgc:perishtrap"`, `"vgc:trickroom"`), `"vgc_mix"`, or a
-    JSON team pool path.
+    Supported specs: `"random"`, `"meta"`, `"meta_mc"`, `"meta_md"`, `"limitless"`, `"mix"`,
+    `"vgc"`, `"vgc:<archetype>"` (e.g. `"vgc:perishtrap"`, `"vgc:trickroom"`), `"vgc_mix"`,
+    or a JSON team pool path.
     """
     teams, _, species = build_team_list(
         spec, rng, mutate_frac=mutate_frac, pool_size=pool_size,
