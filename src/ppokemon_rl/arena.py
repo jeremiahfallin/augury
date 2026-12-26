@@ -218,6 +218,7 @@ class Finished:
     last_obs: tuple[np.ndarray | None, np.ndarray | None]
     pair_id: int | None = None
     midgame: bool = False  # it was restarted from the middle of an earlier game (midgame.py)
+    midgame_rare: bool = False  # restarted from a tagged rare or lost-game position
 
 
 def summarize_match(
@@ -428,6 +429,7 @@ class Arena:
         player_archetypes: dict | None = None,
         capture_omniscient: bool = False,
         midgame_frac: float = 0.0,
+        midgame_rare_frac: float = 0.75,
     ):
         if builtin_opponent is not None and learner is None:
             raise ValueError("Arena with builtin_opponent requires learner=")
@@ -678,7 +680,11 @@ class Arena:
         self.total_rows = self.venv.legal_actions_into(self.rows, self.offsets)
         self.field.learn_batch(self.venv, self.obs)
 
-        self.midgame = MidgameStarts(self.venv, self._slot_archetypes, midgame_frac, rng) if midgame_frac > 0 else None
+        self.midgame = (
+            MidgameStarts(self.venv, self._slot_archetypes, midgame_frac, rng, rare_frac=midgame_rare_frac)
+            if midgame_frac > 0
+            else None
+        )
 
         self._struct_bufs: StructuredBuffers | None = None
         self._struct_obs: StructuredObs | None = None
@@ -963,6 +969,7 @@ class Arena:
                 i, self.players[i], winner, reason, int(self.turns[i]), last_obs,
                 pair_id=self._slot_pair_id[i],
                 midgame=self.midgame is not None and bool(self.midgame.midgame[i]),
+                midgame_rare=self.midgame is not None and bool(self.midgame.midgame_rare[i]),
             ))
             if not is_panic and self._record and self.samples is not None:
                 self.samples.maybe_save(self.venv.env(i))
@@ -981,6 +988,7 @@ class Arena:
                 i, self.players[i], None, "limit", int(self.turns[i]), last_obs,
                 pair_id=self._slot_pair_id[i],
                 midgame=self.midgame is not None and bool(self.midgame.midgame[i]),
+                midgame_rare=self.midgame is not None and bool(self.midgame.midgame_rare[i]),
             ))
             self.slot_rounds[i] = 0
 
@@ -1154,9 +1162,16 @@ class Arena:
         if self.midgame is not None:
             for f in finished:
                 p0, p1 = self.players[f.battle]
+                learner_lost = (
+                    self.learner is not None
+                    and f.winner is not None
+                    and f.players[0] is not f.players[1]
+                    and f.players[1 - f.winner] is self.learner
+                )
                 self._slot_archetypes[f.battle] = self.midgame.next_game(
                     f.battle, f.reason == "end", self._slot_archetypes[f.battle],
                     (self._player_arch(p0), self._player_arch(p1)),
+                    learner_lost=learner_lost,
                 )
                 need_refresh |= bool(self.midgame.midgame[f.battle])
 

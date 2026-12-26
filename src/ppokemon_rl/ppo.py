@@ -53,7 +53,7 @@ from .evaluate import ALL_BASELINES, play_match
 from .exploiter import ExploiterManager
 from .features import check_engine
 from .league import League, Snapshot
-from .midgame import START_TURNS
+from .midgame import RARE_TURNS, START_TURNS
 from .move_style import MoveStyleCounter
 from .samples import SampleWriter
 from .structured import StructuredObs, check_structured_engine
@@ -110,7 +110,8 @@ class Config:
     threads: int = 0  # Rust VecEnv threads (0 = auto)
     fast_rng: bool = True  # use R12 xoshiro256++ PRNG for training rollouts
     max_decisions: int = 400  # a battle that hasn't ended after this many rounds is a draw
-    midgame_frac: float = 0.0  # share of games restarted at turn 4-9 of an earlier one (midgame.py; 0 disables)
+    midgame_frac: float = 0.0  # share of games restarted at turn 4-9 / rare states (midgame.py; 0 disables)
+    midgame_rare_frac: float = 0.75  # share of mid-game restarts drawn from rare/lost-game buffer (0 = uniform T4-9)
     gamma: float = 0.995
     gae_lambda: float = 0.95
     lr: float = 3e-4
@@ -568,7 +569,7 @@ def collect(
     roll = Rollout()
     style = MoveStyleCounter()
     use_amp = resolve_amp(cfg.device, cfg.amp)
-    battles = turns = wins = losses = draws = limits = panics = midgame = 0
+    battles = turns = wins = losses = draws = limits = panics = midgame = midgame_rare = 0
     with ExitStack() as stack:
         stack.enter_context(frozen_inference_tables(learner.agent, amp=use_amp))
         if priv_critic is not None:
@@ -624,6 +625,7 @@ def collect(
             for f in finished:
                 battles += 1
                 midgame += f.midgame
+                midgame_rare += f.midgame_rare
                 turns += f.turn if f.reason != "panic" and not f.midgame else 0
                 limits += f.reason == "limit"
                 panics += f.reason == "panic"
@@ -683,6 +685,8 @@ def collect(
              "panics": panics}
     if cfg.midgame_frac > 0:
         stats["midgame_share"] = midgame / max(battles, 1)
+        if cfg.midgame_rare_frac > 0.0:
+            stats["midgame_rare_share"] = midgame_rare / max(midgame, 1)
     if wins + losses + draws:
         stats["train_win_rate"] = (wins + 0.5 * draws) / (wins + losses + draws)
     stats |= style.flat_metrics()
@@ -1238,6 +1242,7 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
         team_archetypes=team_archetypes,
         capture_omniscient=bool(cfg.omniscient_critic and cfg.arch == "transformer"),
         midgame_frac=cfg.midgame_frac,
+        midgame_rare_frac=cfg.midgame_rare_frac,
     )
 
 
@@ -1532,6 +1537,8 @@ def parse_args() -> Config:
         ap.error("--ht-low-frac must be > 0 when --ht-subsample is enabled and --ht-top-frac < 1.0")
     if not (0.0 <= cfg.midgame_frac <= 0.5):
         ap.error("--midgame-frac must be in [0, 0.5]: each restarted game needs a full one to restart from")
+    if not (0.0 <= cfg.midgame_rare_frac <= 1.0):
+        ap.error("--midgame-rare-frac must be in [0, 1]")
     if cfg.midgame_frac > 0 and cfg.opponent not in ("self", "league"):
         ap.error("--midgame-frac needs --opponent self or league: the engine's own bots don't report their choices")
     if cfg.midgame_frac > 0 and not cfg.fast_rng:
@@ -1825,7 +1832,9 @@ def main() -> None:
             f"(~{est_kept:.1%} rows/update)")
     if cfg.midgame_frac > 0.0:
         lo, hi = START_TURNS
-        log(f"Mid-game starts: {cfg.midgame_frac:.0%} of games restart at turn {lo}-{hi} of an earlier one")
+        r_lo, r_hi = RARE_TURNS
+        log(f"Mid-game starts: {cfg.midgame_frac:.0%} of games restart (T{lo}-{hi} normal, "
+            f"{cfg.midgame_rare_frac:.0%} rare/lost-game priority on T{r_lo}-{r_hi})")
     total_decisions = 0
     t_start = time.perf_counter()
     gc_frozen = False
@@ -2043,7 +2052,10 @@ def main() -> None:
         if "priv_evar" in stats:
             line += f"  priv[evar={stats['priv_evar']:+.2f} bce={stats['priv_val_bce']:.3f}]"
         if "midgame_share" in stats:
-            line += f"  mid {stats['midgame_share']:.0%}"
+            if "midgame_rare_share" in stats:
+                line += f"  mid {stats['midgame_share']:.0%}({stats['midgame_rare_share']:.0%}r)"
+            else:
+                line += f"  mid {stats['midgame_share']:.0%}"
         if "train_win_rate" in stats:
             line += f"  train {stats['train_win_rate']:.1%}"
         if "aux_opp_acc" in stats:

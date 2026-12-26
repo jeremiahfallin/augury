@@ -16,6 +16,7 @@ from ppokemon_rl.agent import Agent
 from ppokemon_rl.arena import Arena, Finished, PolicyPlayer, RandomPlayer
 from ppokemon_rl.auxiliary import TURN
 from ppokemon_rl.league import League
+from ppokemon_rl.midgame import RARE_TURNS, START_TURNS, _resolve_rare_cond_ids, detect_rare_mask
 from ppokemon_rl.ppo import Config, collect, make_arena, parse_args
 from ppokemon_rl.teams import build_archetype_team_pool, build_species_overrides_list
 
@@ -81,7 +82,8 @@ def test_a_restarted_game_resumes_a_position_its_slot_played(path):
         assert game not in restarted  # each game at most once
         restarted.add(game)
         assert (arena.obs[2 * i:2 * i + 2, REQUEST_STATE] == MOVE_REQUEST).all()
-        assert 4 <= arena.obs[2 * i, TURN] <= 9
+        lo, hi = RARE_TURNS if arena.midgame.midgame_rare[i] else START_TURNS
+        assert lo <= arena.obs[2 * i, TURN] <= hi
         assert _view(arena, i) in seen
         starts += 1
     assert starts >= 20
@@ -95,7 +97,7 @@ def test_a_restarted_game_gets_new_luck():
     for _ in range(150):
         live = np.flatnonzero(~arena.midgame.replaying)
         for i in range(arena.n):
-            last[i] = arena.obs[2 * i].tobytes() if i in live and 4 <= arena.obs[2 * i, TURN] <= 9 else None
+            last[i] = arena.obs[2 * i].tobytes() if i in live and 2 <= arena.obs[2 * i, TURN] <= 12 else None
         _, finished = arena.round()
         ended = {f.battle for f in finished}
         for i in range(arena.n):
@@ -129,9 +131,10 @@ def test_replayed_moves_are_not_decisions():
     first[[t for t in roll.next if t >= 0]] = False
     opening = np.stack(roll.obs)[first]
     preview = opening[:, REQUEST_STATE] == TEAM_PREVIEW
-    midgame = (opening[:, REQUEST_STATE] == MOVE_REQUEST) & (opening[:, TURN] >= 4) & (opening[:, TURN] <= 9)
+    midgame = (opening[:, REQUEST_STATE] == MOVE_REQUEST) & (opening[:, TURN] >= 2) & (opening[:, TURN] <= 12)
     assert (preview | midgame).all() and preview.any() and midgame.any()
     assert 0 < stats["midgame_share"] < 1
+    assert 0.0 <= stats["midgame_rare_share"] <= 1.0
 
 
 def test_games_started_midgame_do_not_count_as_results():
@@ -179,11 +182,12 @@ def test_a_panicked_game_is_never_restarted(tmp_path):
     for _ in range(8):
         arena.round()
     arena.midgame.saved[0].clear()
+    arena.midgame.saved_rare[0].clear()
     arena.venv._arm_test_panic(0, "any", "test fault")
     arena.panic_log = tmp_path / "panics.jsonl"
     _, finished = arena.round()
     assert [f.reason for f in finished if f.battle == 0] == ["panic"]
-    assert not arena.midgame.saved[0]
+    assert not arena.midgame.saved[0] and not arena.midgame.saved_rare[0]
 
 
 def test_off_by_default():
@@ -219,3 +223,92 @@ def test_only_training_arenas_can_start_midgame():
         Arena(4, lambda k: (p, p), random.Random(0), total=8, midgame_frac=0.2)
     with pytest.raises(ValueError, match="midgame_frac"):
         Arena(4, None, random.Random(0), builtin_opponent="random", learner=p, midgame_frac=0.2)
+
+
+def test_detect_rare_mask_real_engine_states():
+    """Verify Trick Room, Tailwind, Perish Song, >=+2 boost, and <=2-left endgame on real Engine obs."""
+    import ppk_py
+
+    tw_id, ps_id = _resolve_rare_cond_ids()
+    assert tw_id is not None and ps_id is not None
+
+    def _obs_pair(env: ppk_py.Env) -> np.ndarray:
+        return np.stack([
+            np.frombuffer(env.observation_array(0), dtype=np.float32).copy(),
+            np.frombuffer(env.observation_array(1), dtype=np.float32).copy(),
+        ])
+
+    def _run_move(move_name: str, species: str = "Gengar") -> np.ndarray:
+        t1 = [
+            {"species": species, "ability": "Cursed Body", "item": "", "moves": [move_name, "Protect"], "level": 50},
+            {"species": "Pikachu", "ability": "Static", "item": "", "moves": ["Protect"], "level": 50},
+            {"species": "Garchomp", "ability": "Rough Skin", "item": "", "moves": ["Protect"], "level": 50},
+            {"species": "Snorlax", "ability": "Immunity", "item": "", "moves": ["Protect"], "level": 50},
+        ]
+        t2 = [
+            {"species": "Snorlax", "ability": "Immunity", "item": "", "moves": ["Protect"], "level": 50},
+            {"species": "Garchomp", "ability": "Rough Skin", "item": "", "moves": ["Protect"], "level": 50},
+            {"species": "Pikachu", "ability": "Static", "item": "", "moves": ["Protect"], "level": 50},
+            {"species": "Incineroar", "ability": "Blaze", "item": "", "moves": ["Protect"], "level": 50},
+        ]
+        env = ppk_py.Env("fast,0000000000000001", t1, t2)
+        env.step("team 1234", "team 1234")
+        # Baseline turn 1 before any rare setup should NOT trigger.
+        obs_t1 = _obs_pair(env)
+        assert not detect_rare_mask(obs_t1, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+        env.step("move 1, move 1", "move 1, move 1")
+        return _obs_pair(env)
+
+    # 1. Trick Room (pseudo-weather)
+    obs_tr = _run_move("Trick Room", species="Gengar")
+    assert detect_rare_mask(obs_tr, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+    # 2. Tailwind (side condition ID)
+    obs_tw = _run_move("Tailwind", species="Whimsicott")
+    assert detect_rare_mask(obs_tw, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+    assert not detect_rare_mask(obs_tw, np.array([0]), tailwind_id=None, perish_id=ps_id)[0]
+    # 3. Perish Song (active volatile ID)
+    obs_ps = _run_move("Perish Song", species="Gengar")
+    assert detect_rare_mask(obs_ps, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+    assert not detect_rare_mask(obs_ps, np.array([0]), tailwind_id=tw_id, perish_id=None)[0]
+    # 4. >= +2 stat boost (Swords Dance)
+    obs_sd = _run_move("Swords Dance", species="Garchomp")
+    assert detect_rare_mask(obs_sd, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+    # 5. Close endgame (pokemonLeft <= 2 at turn >= 3, not at turn < 3)
+    obs_eg = obs_tr.copy()
+    obs_eg[:, 58] = 0.0  # clear Trick Room
+    obs_eg[0, 92] = 2.0
+    obs_eg[:, TURN] = 2.0
+    assert not detect_rare_mask(obs_eg, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+    obs_eg[:, TURN] = 3.0
+    assert detect_rare_mask(obs_eg, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+
+
+def test_rare_buffer_and_lost_game_prioritization():
+    """Rare/lost full games route into `saved_rare`, survive normal games, and set `midgame_rare`."""
+    learner = PolicyPlayer(Agent(), "cpu")
+    opp = RandomPlayer(random.Random(99))
+    cfg = Config(device="cpu", amp=False, envs=16, rounds=80, threads=2, midgame_frac=0.4, midgame_rare_frac=0.9)
+    rng = random.Random(7)
+    arena = Arena(
+        cfg.envs,
+        lambda k: (learner, opp) if k % 2 == 0 else (opp, learner),
+        rng,
+        threads=2,
+        learner=learner,
+        midgame_frac=cfg.midgame_frac,
+        midgame_rare_frac=cfg.midgame_rare_frac,
+    )
+    _, stats = collect(arena, learner, cfg)
+    assert stats["midgame_share"] > 0.0
+    assert stats["midgame_rare_share"] > 0.5
+
+    # Setting --midgame-rare-frac 0.0 disables rare buffering and omits `midgame_rare_share`.
+    cfg0 = Config(device="cpu", amp=False, envs=8, rounds=40, threads=2, midgame_frac=0.4, midgame_rare_frac=0.0)
+    arena0 = make_arena(cfg0, learner, random.Random(3))
+    _, stats0 = collect(arena0, learner, cfg0)
+    assert "midgame_rare_share" not in stats0
+    assert all(len(q) == 0 for q in arena0.midgame.saved_rare)
+
+    for bad in (["--midgame-rare-frac", "-0.1"], ["--midgame-rare-frac", "1.1"]):
+        with patch.object(sys, "argv", ["ppk-train", "--midgame-frac", "0.15", *bad]), pytest.raises(SystemExit):
+            parse_args()
