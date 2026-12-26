@@ -126,6 +126,20 @@ class _EncoderBlock(nn.Module):
         return x
 
 
+@dataclass
+class DecoderKVCache:
+    """Pre-allocated incremental KV-cache for autoregressive `CTSBeliefTransformer` decoding."""
+
+    self_k: list[torch.Tensor]      # per layer: [B, n_heads, max_len, head_dim]
+    self_v: list[torch.Tensor]      # per layer: [B, n_heads, max_len, head_dim]
+    cross_k: list[torch.Tensor]     # per layer: [B, n_heads, S, head_dim]
+    cross_v: list[torch.Tensor]     # per layer: [B, n_heads, S, head_dim]
+    enc_valid_mask: torch.Tensor    # [B, 1, 1, S] bool
+    base_dec_in: torch.Tensor       # [B, max_len, D] precomputed foe + slot + pos embeddings
+    mv_table: torch.Tensor          # [MOVE_VOCAB, 48]
+    max_len: int
+
+
 class _DecoderBlock(nn.Module):
     """Pre-RMSNorm + QK-Norm Causal Self-Attention + Cross-Attention + SwiGLU FFN with dropout."""
 
@@ -197,6 +211,68 @@ class _DecoderBlock(nn.Module):
             scale=self.scale,
         )
         x = x + self.resid_drop(self.cross_out(cout.transpose(1, 2).reshape(b, t, d)))
+
+        # 3. SwiGLU FFN
+        x = x + self.resid_drop(self.ffn(self.norm3(x)))
+        return x
+
+    def project_cross_kv(self, enc_mem: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Precompute cross-attention `(ck, cv)` of shape `[B, n_heads, S, head_dim]` once."""
+        b, s, _ = enc_mem.shape
+        ckv = self.cross_kv(enc_mem).reshape(b, s, 2, self.n_heads, self.head_dim)
+        ck, cv = ckv.unbind(dim=2)
+        ck = self.cross_k_norm(ck).transpose(1, 2)
+        cv = cv.transpose(1, 2)
+        return ck, cv
+
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        step_idx: int,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        cross_k: torch.Tensor,
+        cross_v: torch.Tensor,
+        enc_valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-token incremental decode step (`x`: `[B, 1, D]`) updating `k_cache`/`v_cache`."""
+        b, _, d = x.shape
+        attn_drop = self.drop_p if self.training else 0.0
+
+        # 1. Incremental self-attention: write step_idx, attend over 0..step_idx (no causal mask needed)
+        h = self.norm1(x)
+        qkv = self.self_qkv(h).reshape(b, 1, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = self.self_q_norm(q).transpose(1, 2)
+        k = self.self_k_norm(k).transpose(1, 2)
+        v = v.transpose(1, 2)
+        k_cache[:, :, step_idx : step_idx + 1, :] = k if k.dtype == k_cache.dtype else k.to(k_cache.dtype)
+        v_cache[:, :, step_idx : step_idx + 1, :] = v if v.dtype == v_cache.dtype else v.to(v_cache.dtype)
+        k_all = k_cache[:, :, : step_idx + 1, :]
+        v_all = v_cache[:, :, : step_idx + 1, :]
+        if k_all.dtype != q.dtype:
+            k_all = k_all.to(q.dtype)
+            v_all = v_all.to(q.dtype)
+        out = F.scaled_dot_product_attention(
+            q, k_all, v_all,
+            attn_mask=None,
+            dropout_p=attn_drop,
+            scale=self.scale,
+        )
+        x = x + self.resid_drop(self.self_out(out.transpose(1, 2).reshape(b, 1, d)))
+
+        # 2. Cross-attention using precomputed encoder K/V
+        h2 = self.norm2(x)
+        cq = self.cross_q_norm(self.cross_q(h2).reshape(b, 1, self.n_heads, self.head_dim)).transpose(1, 2)
+        ck_use = cross_k if cross_k.dtype == cq.dtype else cross_k.to(cq.dtype)
+        cv_use = cross_v if cross_v.dtype == cq.dtype else cross_v.to(cq.dtype)
+        cout = F.scaled_dot_product_attention(
+            cq, ck_use, cv_use,
+            attn_mask=enc_valid_mask,
+            dropout_p=attn_drop,
+            scale=self.scale,
+        )
+        x = x + self.resid_drop(self.cross_out(cout.transpose(1, 2).reshape(b, 1, d)))
 
         # 3. SwiGLU FFN
         x = x + self.resid_drop(self.ffn(self.norm3(x)))
@@ -452,6 +528,95 @@ class CTSBeliefTransformer(nn.Module):
             x = blk(x, enc_mem, enc_valid, self.causal_mask)
         return self.dec_norm(x)
 
+    def init_decode_cache(
+        self,
+        enc_mem: torch.Tensor,
+        enc_valid: torch.Tensor,
+        mv_table: torch.Tensor,
+        *,
+        max_len: int = DECODER_LEN,
+        batch_size: int | None = None,
+    ) -> DecoderKVCache:
+        """Precompute cross-attention K/V, base decoder queries, and pre-allocate self-attention KV caches.
+
+        When `enc_mem` has batch size 1 and `batch_size > 1` (e.g. `W` worlds sharing one public obs),
+        cross-attention K/V and base queries are projected once on `B=1` and expanded to `batch_size`.
+        """
+        enc_b = int(enc_mem.shape[0])
+        b = enc_b if batch_size is None else int(batch_size)
+        if b != enc_b and enc_b != 1:
+            raise ValueError(f"batch_size ({b}) must match enc_mem batch ({enc_b}) unless enc_mem batch is 1")
+        if not (1 <= max_len <= DECODER_LEN):
+            raise ValueError(f"max_len must be in 1..{DECODER_LEN}, got {max_len}")
+
+        foe_mem = enc_mem[:, 7:13, :]
+        foe_idx = self.foe_idx_36[:max_len]
+        slot_idx = self.slot_idx_36[:max_len]
+        base_dec_in = (
+            foe_mem[:, foe_idx, :]
+            + self.slot_emb(slot_idx).unsqueeze(0)
+            + self.foe_pos_emb(foe_idx).unsqueeze(0)
+        )
+        if b != enc_b:
+            base_dec_in = base_dec_in.expand(b, -1, -1).contiguous()
+
+        cross_k: list[torch.Tensor] = []
+        cross_v: list[torch.Tensor] = []
+        self_k: list[torch.Tensor] = []
+        self_v: list[torch.Tensor] = []
+        for blk in self.dec_layers:
+            ck, cv = blk.project_cross_kv(enc_mem)
+            if b != enc_b:
+                ck = ck.expand(b, -1, -1, -1).contiguous()
+                cv = cv.expand(b, -1, -1, -1).contiguous()
+            cross_k.append(ck)
+            cross_v.append(cv)
+            self_k.append(torch.empty((b, blk.n_heads, max_len, blk.head_dim), device=enc_mem.device, dtype=ck.dtype))
+            self_v.append(torch.empty((b, blk.n_heads, max_len, blk.head_dim), device=enc_mem.device, dtype=cv.dtype))
+
+        enc_valid_mask = enc_valid[:, None, None, :]
+        if b != enc_b:
+            enc_valid_mask = enc_valid_mask.expand(b, 1, 1, -1)
+
+        return DecoderKVCache(
+            self_k=self_k,
+            self_v=self_v,
+            cross_k=cross_k,
+            cross_v=cross_v,
+            enc_valid_mask=enc_valid_mask,
+            base_dec_in=base_dec_in,
+            mv_table=mv_table,
+            max_len=max_len,
+        )
+
+    def decode_step(
+        self,
+        step_idx: int,
+        prev_tok: torch.Tensor | None,
+        cache: DecoderKVCache,
+    ) -> torch.Tensor:
+        """Decode a single autoregressive step `step_idx` (`0..max_len-1`) using `cache` -> `[B, D]`."""
+        b = cache.base_dec_in.shape[0]
+        base = cache.base_dec_in[:, step_idx : step_idx + 1, :]
+        if step_idx == 0:
+            prev_emb = self.bos_emb.to(base.dtype).view(1, 1, -1).expand(b, 1, -1)
+        else:
+            assert prev_tok is not None, "prev_tok is required for step_idx > 0"
+            prev_slot = (step_idx - 1) % SLOTS_PER_MON
+            prev_emb = self._embed_token(prev_tok, prev_slot, cache.mv_table).to(base.dtype).unsqueeze(1)
+        x = self.dec_in_drop(base + prev_emb)
+        for layer_idx, blk in enumerate(self.dec_layers):
+            x = blk.forward_step(
+                x,
+                step_idx,
+                cache.self_k[layer_idx],
+                cache.self_v[layer_idx],
+                cache.cross_k[layer_idx],
+                cache.cross_v[layer_idx],
+                cache.enc_valid_mask,
+            )
+        return self.dec_norm(x).squeeze(1)
+
     def forward_teacher(
         self,
         obs: StructuredObs | tuple[torch.Tensor, ...],
@@ -490,6 +655,7 @@ class CTSBeliefTransformer(nn.Module):
         rng: random.Random | None = None,
         amp: bool = True,
         map_world0: bool = True,
+        use_kv_cache: bool = True,
     ) -> list[list[dict[str, Any]]]:
         """Sample `n_worlds` coherent, 100%-legal CTS opponent teams in ONE batched GPU rollout.
 
@@ -626,72 +792,97 @@ class CTSBeliefTransformer(nn.Module):
             if not base_mv_mask[row].any():
                 base_mv_mask[row, 0] = True
 
-        # 1. Encode once, expand to W worlds
+        # 1. Encode once, expand to W worlds (or initialize incremental KV-cache directly from B=1)
         w = max(1, int(n_worlds))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             enc_mem_1, enc_valid_1, mv_table = self.encode(obs_t)
-        enc_mem = enc_mem_1.expand(w, -1, -1).contiguous()
-        enc_valid = enc_valid_1.expand(w, -1).contiguous()
+            kv_cache = (
+                self.init_decode_cache(enc_mem_1, enc_valid_1, mv_table, max_len=DECODER_LEN, batch_size=w)
+                if use_kv_cache
+                else None
+            )
+        if kv_cache is None:
+            enc_mem = enc_mem_1.expand(w, -1, -1).contiguous()
+            enc_valid = enc_valid_1.expand(w, -1).contiguous()
+        else:
+            enc_mem = enc_mem_1
+            enc_valid = enc_valid_1
 
-        # 2. Autoregressive batched decoding over all 36 steps
+        # 2. Autoregressive batched decoding over all 36 steps (zero GPU-CPU syncs inside loop)
         seq = torch.zeros((w, DECODER_LEN), dtype=torch.long, device=dev)
-        world_used_items: list[set[int]] = [set(pre_used_items) for _ in range(w)]
-        world_has_mega: list[bool] = [pre_has_mega for _ in range(w)]
-        world_used_moves: list[list[set[int]]] = [[set() for _ in range(TEAM_SIZE)] for _ in range(w)]
+        base_item_mask_t = torch.from_numpy(base_item_mask).to(dev)
+        base_ab_mask_t = torch.from_numpy(base_ab_mask).to(dev)
+        base_mv_mask_t = torch.from_numpy(base_mv_mask).to(dev)
+        mega_item_mask_t = torch.from_numpy(mega_item_mask).to(dev)
 
-        # Pre-seed revealed moves into `world_used_moves` so hidden slots never duplicate revealed moves
+        used_items_t = torch.zeros((w, item_v), dtype=torch.bool, device=dev)
+        has_mega_t = torch.full((w,), pre_has_mega, dtype=torch.bool, device=dev)
+        used_moves_t = torch.zeros((w, TEAM_SIZE, mv_v), dtype=torch.bool, device=dev)
+        row_ar = torch.arange(w, device=dev)
+
+        # Pre-seed revealed moves into `used_moves_t` so hidden slots never duplicate revealed moves
         for row in range(TEAM_SIZE):
             for s in range(2, SLOTS_PER_MON):
                 ft = int(fixed_tok[row, s])
-                if ft > 0:
-                    for wi in range(w):
-                        world_used_moves[wi][row].add(ft)
+                if 0 < ft < mv_v:
+                    used_moves_t[:, row, ft] = True
 
         # Deterministic torch generator seeded from py_rng for reproducible world sampling
         gen = torch.Generator(device=dev)
         gen.manual_seed(py_rng.randrange(1 << 62))
 
+        last_unrev = max(
+            (s for s in range(DECODER_LEN) if int(fixed_tok[s // SLOTS_PER_MON, s % SLOTS_PER_MON]) < 0),
+            default=-1,
+        )
+
         for step in range(DECODER_LEN):
             row = step // SLOTS_PER_MON
             slot = step % SLOTS_PER_MON
             ft = int(fixed_tok[row, slot])
-            if ft >= 0:
-                seq[:, step] = ft
-                continue
-
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                h_pref = self.decode_prefix(enc_mem, enc_valid, seq, mv_table, step + 1)
-                h_last = h_pref[:, step, :]  # [W, D]
-                if slot == 0:
-                    logits = self.item_head(h_last).float()
-                elif slot == 1:
-                    logits = self.ability_head(h_last).float()
-                else:
-                    logits = self.move_head(h_last).float()
-
-            # Build per-world dynamic legality mask `[W, V]`
-            if slot == 0:
-                mask_np = np.broadcast_to(base_item_mask[row], (w, item_v)).copy()
-                for wi in range(w):
-                    for used_id in world_used_items[wi]:
-                        if 0 < used_id < item_v:
-                            mask_np[wi, used_id] = False
-                    if world_has_mega[wi]:
-                        mask_np[wi] &= ~mega_item_mask
-                    if not mask_np[wi].any():
-                        mask_np[wi, 0] = True
-            elif slot == 1:
-                mask_np = np.broadcast_to(base_ab_mask[row], (w, ab_v)).copy()
+            if kv_cache is not None:
+                if step > last_unrev:
+                    seq[:, step] = ft
+                    continue
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    prev_tok = None if step == 0 else seq[:, step - 1]
+                    h_last = self.decode_step(step, prev_tok, kv_cache)
+                    if ft >= 0:
+                        seq[:, step] = ft
+                        continue
+                    if slot == 0:
+                        logits = self.item_head(h_last).float()
+                    elif slot == 1:
+                        logits = self.ability_head(h_last).float()
+                    else:
+                        logits = self.move_head(h_last).float()
             else:
-                mask_np = np.broadcast_to(base_mv_mask[row], (w, mv_v)).copy()
-                for wi in range(w):
-                    for used_m in world_used_moves[wi][row]:
-                        if 0 < used_m < mv_v:
-                            mask_np[wi, used_m] = False
-                    if not mask_np[wi].any():
-                        mask_np[wi, 0] = True
+                if ft >= 0:
+                    seq[:, step] = ft
+                    continue
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    h_pref = self.decode_prefix(enc_mem, enc_valid, seq, mv_table, step + 1)
+                    h_last = h_pref[:, step, :]  # [W, D]
+                    if slot == 0:
+                        logits = self.item_head(h_last).float()
+                    elif slot == 1:
+                        logits = self.ability_head(h_last).float()
+                    else:
+                        logits = self.move_head(h_last).float()
 
-            mask_t = torch.from_numpy(mask_np).to(dev)
+            # Build per-world dynamic legality mask `[W, V]` directly on `dev`
+            if slot == 0:
+                mask_t = base_item_mask_t[row].unsqueeze(0) & (~used_items_t)
+                mask_t = mask_t & (~(has_mega_t.unsqueeze(1) & mega_item_mask_t.unsqueeze(0)))
+                empty = ~mask_t.any(dim=-1)
+                mask_t[:, 0] |= empty
+            elif slot == 1:
+                mask_t = base_ab_mask_t[row].unsqueeze(0).expand(w, -1)
+            else:
+                mask_t = base_mv_mask_t[row].unsqueeze(0) & (~used_moves_t[:, row, :])
+                empty = ~mask_t.any(dim=-1)
+                mask_t[:, 0] |= empty
+
             if map_world0 and w == 1:
                 picked = torch.argmax(logits.masked_fill(~mask_t, float("-inf")), dim=-1)
             else:
@@ -702,17 +893,13 @@ class CTSBeliefTransformer(nn.Module):
                     picked[0] = torch.argmax(logits[0].masked_fill(~mask_t[0], float("-inf")))
             seq[:, step] = picked
 
-            picked_cpu = picked.tolist()
             if slot == 0:
-                for wi, pid in enumerate(picked_cpu):
-                    if pid > 0:
-                        world_used_items[wi].add(pid)
-                        if pid in dex.mega_stone_ids:
-                            world_has_mega[wi] = True
+                nz = picked > 0
+                used_items_t[row_ar, picked] |= nz
+                has_mega_t |= nz & mega_item_mask_t[picked]
             elif slot >= 2:
-                for wi, pid in enumerate(picked_cpu):
-                    if pid > 0:
-                        world_used_moves[wi][row].add(pid)
+                nz = picked > 0
+                used_moves_t[row_ar, row, picked] |= nz
 
         # 3. Assemble `n_worlds` team set lists aligned with `public_mons` order
         seq_np = seq.cpu().numpy().reshape(w, TEAM_SIZE, SLOTS_PER_MON)
