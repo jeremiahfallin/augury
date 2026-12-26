@@ -57,9 +57,6 @@ _FOE_OVR_SLICE = OVR_FOE_BASE + OVR_FOE_STRIDE * _SLOTS[:, None] + np.arange(5, 
 _REQ_MOVE_COLS = np.array(
     [at + 1 + 3 * j for at in MOVE_REQUESTS for j in range(4)], dtype=np.int64
 )
-_REQ_DISABLED_COLS = np.array(
-    [at + 3 + 3 * j for at in MOVE_REQUESTS for j in range(4)], dtype=np.int64
-)
 _REQ_FLAG_COLS = np.array(
     [7, 8,
      MOVE_REQUESTS[0] + 3, MOVE_REQUESTS[0] + 6, MOVE_REQUESTS[0] + 9, MOVE_REQUESTS[0] + 12,
@@ -162,8 +159,11 @@ def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     maps = cts_dex_maps("none")
     norm = lambda s: re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
 
-    # Resolve baseSpecies map from active regulation species.json so Mega/alt formes inherit learnsets.
+    # Resolve changesFrom & baseSpecies maps from active regulation species.json so Mega/alt
+    # formes inherit learnsets (e.g. Floette-Mega -> changesFrom Floette-Eternal, since base
+    # Floette is not legal in Reg M-C/M-D).
     base_by_sp: dict[str, str] = {}
+    changes_from_by_sp: dict[str, str] = {}
     all_sp_names: set[str] = set(maps.species_to_id.keys())
     reg_dir = active_regulation_dir()
     if reg_dir is not None and (reg_dir / "species.json").is_file():
@@ -172,6 +172,9 @@ def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             if not sp_n:
                 continue
             all_sp_names.add(sp_n)
+            cf_n = norm(entry.get("changesFrom"))
+            if cf_n:
+                changes_from_by_sp[sp_n] = cf_n
             bs_n = norm(entry.get("baseSpecies") or sp_n)
             if bs_n:
                 base_by_sp[sp_n] = bs_n
@@ -185,15 +188,26 @@ def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if sp_id is None or sp_id <= 0 or sp_id >= n_sp:
             continue
 
+        cf_n = changes_from_by_sp.get(sp_n, "")
         base_n = base_by_sp.get(sp_n, sp_n)
 
-        mvs = maps.legal_moves_by_species.get(sp_n) or maps.legal_moves_by_species.get(base_n) or ()
+        mvs = (
+            maps.legal_moves_by_species.get(sp_n)
+            or (maps.legal_moves_by_species.get(cf_n) if cf_n else None)
+            or maps.legal_moves_by_species.get(base_n)
+            or ()
+        )
         for m in mvs:
             mid = maps.move_to_id.get(m)
             if mid is not None and 0 < mid < n_mv:
                 mv_mask[sp_id, mid] = True
 
-        abs_t = maps.legal_abilities_by_species.get(sp_n) or maps.legal_abilities_by_species.get(base_n) or ()
+        abs_t = (
+            maps.legal_abilities_by_species.get(sp_n)
+            or (maps.legal_abilities_by_species.get(cf_n) if cf_n else None)
+            or maps.legal_abilities_by_species.get(base_n)
+            or ()
+        )
         for a in abs_t:
             aid = maps.ability_to_id.get(a)
             if aid is not None and 0 < aid < n_ab:
@@ -208,11 +222,19 @@ def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return mv_mask, ab_mask, mega_mask
 
 
-def extract_extra(flat_obs: np.ndarray) -> np.ndarray:
+def extract_extra(
+    flat_obs: np.ndarray,
+    *,
+    out: np.ndarray | None = None,
+    own_ovr_buf: np.ndarray | None = None,
+) -> np.ndarray:
     """Extract the compact `[B, 102]` bridge (live-slot mapping, request moves/flags, R05 base stats)
     from flat v2 observations `[B, OBS_LEN]`."""
     b = flat_obs.shape[0]
-    out = np.zeros((b, EXTRA_DIM), dtype=np.float32)
+    if out is None:
+        out = np.zeros((b, EXTRA_DIM), dtype=np.float32)
+    else:
+        out.fill(0.0)
     # 1. Live slot -> teamIndex mapping [B, 6]
     own_cnt = flat_obs[:, OWN_COUNT].astype(np.int64)
     team_idx = flat_obs[:, _OWN_TEAM_IDX].astype(np.int64)
@@ -242,12 +264,16 @@ def extract_extra(flat_obs: np.ndarray) -> np.ndarray:
     # overwrite a brought Pokémon whose original teamIndex is 4 or 5.
     own_ovr_live = flat_obs[:, _OWN_OVR_SLICE]  # [B, 6, 6]
     scatter_idx = np.where(slot_valid, np.clip(team_idx, 0, TEAM_SIZE - 1), TEAM_SIZE)
-    own_ovr_buf = np.zeros((b, TEAM_SIZE + 1, 6), dtype=np.float32)
+    if own_ovr_buf is None:
+        own_ovr_buf = np.zeros((b, TEAM_SIZE + 1, 6), dtype=np.float32)
+    else:
+        own_ovr_buf.fill(0.0)
     rows = np.arange(b)[:, None]
     own_ovr_buf[rows, scatter_idx] = own_ovr_live
     own_ovr_team = own_ovr_buf[:, :TEAM_SIZE, :]
     foe_ovr = flat_obs[:, _FOE_OVR_SLICE]  # [B, 6, 6] (already in foe_entries order!)
-    out[:, 30:102] = np.concatenate([own_ovr_team, foe_ovr], axis=1).reshape(b, 72) / 100.0
+    np.multiply(own_ovr_team.reshape(b, 36), 0.01, out=out[:, 30:66])
+    np.multiply(foe_ovr.reshape(b, 36), 0.01, out=out[:, 66:102])
     return out
 
 
@@ -356,27 +382,44 @@ class StructuredBuffers:
         rows = 2 * n_envs
         self.field = np.zeros((rows, FIELD_DIM), dtype=np.float32)
         self.mon_ids_i32 = np.zeros((rows, MON_ROWS, MON_IDS), dtype=np.int32)
+        self.mon_ids_i16 = np.zeros((rows, MON_ROWS, MON_IDS), dtype=np.int16)
         self.mon_feats = np.zeros((rows, MON_ROWS, MON_FEATS), dtype=np.float32)
         self.history_i32 = np.zeros((rows, HISTORY_LEN, HISTORY_COLS), dtype=np.int32)
+        self.history_i16 = np.zeros((rows, HISTORY_LEN, HISTORY_COLS), dtype=np.int16)
+        self.extra = np.zeros((rows, EXTRA_DIM), dtype=np.float32)
+        self._own_ovr_buf = np.zeros((rows, TEAM_SIZE + 1, 6), dtype=np.float32)
 
     def observe(self, venv: ppk_py.VecEnv, flat_obs: np.ndarray) -> StructuredObs:
         venv.observe_structured_into(self.field, self.mon_ids_i32, self.mon_feats, self.history_i32)
+        np.copyto(self.mon_ids_i16, self.mon_ids_i32, casting="unsafe")
+        np.copyto(self.history_i16, self.history_i32, casting="unsafe")
+        extract_extra(flat_obs, out=self.extra, own_ovr_buf=self._own_ovr_buf)
         return StructuredObs(
             self.field,
-            self.mon_ids_i32.astype(np.int16, copy=False),
+            self.mon_ids_i16,
             self.mon_feats,
-            self.history_i32.astype(np.int16, copy=False),
-            extract_extra(flat_obs),
+            self.history_i16,
+            self.extra,
         )
 
 
-def observe_env_structured(env: ppk_py.Env, side: int, flat_obs: np.ndarray) -> StructuredObs:
-    """Single-env structured observation (used by `showdown_bench.py` and single-env tools)."""
+def observe_env_structured(
+    env: ppk_py.Env,
+    side: int,
+    flat_obs: np.ndarray,
+    *,
+    series: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0),
+) -> StructuredObs:
+    """Single-env structured observation (used by `showdown_bench.py` and single-env tools).
+
+    Defaults `series=(1.0, 0.0, 0.0, 1.0)` (`series_over=1.0`) to match Bo1 `VecEnv` training
+    observations (`field[35]`), avoiding train/deploy distribution shift.
+    """
     field = np.zeros(FIELD_DIM, dtype=np.float32)
     mon_ids = np.zeros((MON_ROWS, MON_IDS), dtype=np.int32)
     mon_feats = np.zeros((MON_ROWS, MON_FEATS), dtype=np.float32)
     history = np.zeros((HISTORY_LEN, HISTORY_COLS), dtype=np.int32)
-    env.observe_structured_into(side, field, mon_ids, mon_feats, history)
+    env.observe_structured_into(side, field, mon_ids, mon_feats, history, series=series)
     extra = extract_extra(flat_obs[None])[0]
     return StructuredObs(
         field,
@@ -416,7 +459,10 @@ def inject_world_stats(
         foe_id = me_ids[:, 6:12, 0:7]  # [B, 6, 7]: species, item, ability, move0..3
         own_id = opp_ids[:, 0:6, 0:7]  # [B, 6, 7]
         nz_eq = (foe_id[:, :, None, :] == own_id[:, None, :, :]) & (foe_id[:, :, None, :] > 0)
-        score = nz_eq[..., 0].to(torch.int32) * 3 + nz_eq[..., 1:7].to(torch.int32).sum(dim=-1) * 2
+        # Species match (+20) strictly dominates active/item/ability/moves/fainted (max 17) so an
+        # active Illusion disguise under CTS matches the displayed species rather than leaking the
+        # disguised user's true stats.
+        score = nz_eq[..., 0].to(torch.int32) * 20 + nz_eq[..., 1:7].to(torch.int32).sum(dim=-1) * 2
 
         foe_aa = me_feats[:, 6:12, MON_ACTIVE_A_COL] > 0.5
         own_aa = opp_feats[:, 0:6, MON_ACTIVE_A_COL] > 0.5
@@ -464,7 +510,10 @@ def inject_world_stats(
     foe_id = me_ids_np[:, 6:12, 0:7]
     own_id = opp_ids_np[:, 0:6, 0:7]
     nz_eq = (foe_id[:, :, None, :] == own_id[:, None, :, :]) & (foe_id[:, :, None, :] > 0)
-    score = nz_eq[..., 0].astype(np.int32) * 3 + nz_eq[..., 1:7].sum(axis=-1, dtype=np.int32) * 2
+    # Species match (+20) strictly dominates active/item/ability/moves/fainted (max 17) so an
+    # active Illusion disguise under CTS matches the displayed species rather than leaking the
+    # disguised user's true stats.
+    score = nz_eq[..., 0].astype(np.int32) * 20 + nz_eq[..., 1:7].sum(axis=-1, dtype=np.int32) * 2
 
     foe_aa = me_feats_np[:, 6:12, MON_ACTIVE_A_COL] > 0.5
     own_aa = opp_feats_np[:, 0:6, MON_ACTIVE_A_COL] > 0.5

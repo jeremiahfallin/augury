@@ -74,6 +74,8 @@ class Agent(nn.Module):
         super().__init__()
         self.config = config or AgentConfig()
         c = self.config
+        self.world_stats = bool(c.world_stats)
+        self.cts = bool(c.cts)
         self.encoder = ObsEncoder(c.emb_dim)
         g, own, foe = self.encoder.dims
         self.glob = _mlp(g, c.hidden)
@@ -142,29 +144,47 @@ def choice_logits(
     """
     b, length, _ = comps.shape
     legal = torch.arange(length, device=comps.device) < n_legal.unsqueeze(1)
-    scores = logits.gather(1, comps.reshape(b, -1).long()).reshape(b, length, COMPONENTS).sum(-1)
+    scores = logits.gather(1, comps.reshape(b, length * COMPONENTS).long()).reshape(b, length, COMPONENTS).sum(-1)
     if pair_gate is not None and pair_emb is not None and pair_gate.shape[-1] > 0:
-        b_idx, l_idx = legal.nonzero(as_tuple=True)
-        if b_idx.numel() > 0:
-            c = comps[b_idx, l_idx].long()  # [R, 4]
-            if isinstance(pair_emb, nn.Embedding):
-                e = pair_emb(c)  # [R, 4, D]
-            elif snap_idx is not None:
-                e = pair_emb[snap_idx[b_idx].unsqueeze(1), c]  # [R, 4, D]
-            else:
-                e = pair_emb[c]
-            e = e.masked_fill((c == NULL).unsqueeze(-1), 0.0)
-            # Factorization-machine identity: sum_{i<j} <e_i * g, e_j> = 0.5 * <(sum e)^2 - sum(e^2), g>.
-            s1 = e.sum(1)
-            s2 = e.pow(2).sum(1)
-            pair = 0.5 * ((s1.pow(2) - s2) * pair_gate[b_idx]).sum(-1)
-            scores = scores.index_put((b_idx, l_idx), pair, accumulate=True)
+        if b * length <= 65536:
+            if b > 0 and length > 0:
+                c = comps.long()  # [B, L, 4]
+                if isinstance(pair_emb, nn.Embedding):
+                    e = pair_emb(c)  # [B, L, 4, D]
+                elif snap_idx is not None:
+                    e = pair_emb[snap_idx.view(b, 1, 1), c]  # [B, L, 4, D]
+                else:
+                    e = pair_emb[c]
+                e = e.masked_fill((c == NULL).unsqueeze(-1), 0.0)
+                # Factorization-machine identity: sum_{i<j} <e_i * g, e_j> = 0.5 * <(sum e)^2 - sum(e^2), g>.
+                s1 = e.sum(2)
+                s2 = e.pow(2).sum(2)
+                pair = 0.5 * ((s1.pow(2) - s2) * pair_gate.unsqueeze(1)).sum(-1)
+                scores = torch.where(legal, scores + pair.to(scores.dtype), scores)
+        else:
+            b_idx, l_idx = legal.nonzero(as_tuple=True)
+            if b_idx.numel() > 0:
+                c = comps[b_idx, l_idx].long()  # [R, 4]
+                if isinstance(pair_emb, nn.Embedding):
+                    e = pair_emb(c)  # [R, 4, D]
+                elif snap_idx is not None:
+                    e = pair_emb[snap_idx[b_idx].unsqueeze(1), c]  # [R, 4, D]
+                else:
+                    e = pair_emb[c]
+                e = e.masked_fill((c == NULL).unsqueeze(-1), 0.0)
+                # Factorization-machine identity: sum_{i<j} <e_i * g, e_j> = 0.5 * <(sum e)^2 - sum(e^2), g>.
+                s1 = e.sum(1)
+                s2 = e.pow(2).sum(1)
+                pair = 0.5 * ((s1.pow(2) - s2) * pair_gate[b_idx]).sum(-1)
+                scores = scores.index_put((b_idx, l_idx), pair.to(scores.dtype), accumulate=True)
     return scores.masked_fill(~legal, float("-inf"))
 
 
 def pad_choices(comps: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     """Stack per-decision component arrays into [B, max L, COMPONENTS] plus each one's length."""
     n = np.array([len(c) for c in comps], dtype=np.int64)
+    if len(n) == 0:
+        return np.empty((0, 0, COMPONENTS), dtype=np.int16), n
     out = np.full((len(comps), int(n.max()), COMPONENTS), NULL, dtype=np.int16)
     for row, c in enumerate(comps):
         out[row, :len(c)] = c
@@ -178,6 +198,8 @@ def pad_flat_choices(flat_comps: np.ndarray, offsets: np.ndarray,
     lo = offsets[slots]
     hi = offsets[slots + 1]
     n = (hi - lo).astype(np.int64)
+    if len(n) == 0:
+        return np.empty((0, 0, COMPONENTS), dtype=np.int16), n
     out = np.full((len(slots), int(n.max()), COMPONENTS), NULL, dtype=np.int16)
     for row, (a, b) in enumerate(zip(lo, hi)):
         out[row, :b - a] = flat_comps[a:b]
@@ -218,6 +240,7 @@ def make_agent(config: AgentConfig | None = None) -> nn.Module:
         agent = LoopedEntityTransformer(cfg)
     else:
         raise ValueError(f"unknown arch {cfg.arch!r}; expected 'mlp' or 'transformer'")
+    agent.world_stats = bool(cfg.world_stats)
     agent.cts = bool(cfg.cts)
     return agent
 

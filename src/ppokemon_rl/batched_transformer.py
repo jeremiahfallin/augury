@@ -54,10 +54,11 @@ def _blinear(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None) ->
 def _bembed(idx: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """Batched embedding lookup over leading snapshot axis `K`: `idx [K, ...]`, `w [K, V, D]`."""
     k, v, d = w.shape
-    off = torch.arange(k, device=idx.device, dtype=idx.dtype).reshape(
-        (k,) + (1,) * (idx.ndim - 1)
+    idx_l = idx.long()
+    off = torch.arange(k, device=idx_l.device, dtype=torch.long).reshape(
+        (k,) + (1,) * (idx_l.ndim - 1)
     ) * v
-    return F.embedding(idx + off, w.reshape(k * v, d))
+    return F.embedding(idx_l + off, w.reshape(k * v, d))
 
 
 def _brmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -338,7 +339,8 @@ class BatchedTransformerRunner:
                 foe_world / 100.0,
                 (foe_world - foe_base_l50) / 50.0,
             ], dim=-1)
-            w_delta = _bmlp_norm(w_feat, p, "world_stat_proj") * has_world
+            w_delta = _bmlp_norm(w_feat, p, "world_stat_proj")
+            w_delta = w_delta * has_world.to(w_delta.dtype)
             m_tok = torch.cat([m_tok[:, :, :6], m_tok[:, :, 6:12] + w_delta], dim=2)
 
         mon_valid = mon_feats[..., 1] > 0.5  # [K, B, 12]

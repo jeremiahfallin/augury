@@ -74,6 +74,7 @@ class LoopMatrixLinear(nn.Linear):
         self.rank = int(rank)
         self.lora_scale = 1.0 / math.sqrt(self.rank)
         self.lora_a = nn.Parameter(torch.empty(self.n_loops, self.rank, in_features))
+        nn.init.trunc_normal_(self.lora_a, std=0.02)
         self.lora_b = nn.Parameter(torch.zeros(self.n_loops, out_features, self.rank))
         self.loop_mix = nn.Parameter(torch.eye(self.n_loops))
 
@@ -213,6 +214,8 @@ class LoopedEntityTransformer(nn.Module):
         super().__init__()
         self.config = config or AgentConfig(arch="transformer")
         c = self.config
+        self.world_stats = bool(c.world_stats)
+        self.cts = bool(c.cts)
         d = c.d_model
         ffn_dim = max(64, int(round(d * c.ffn_mult / 64.0)) * 64)
         e_dim = c.emb_dim
@@ -609,7 +612,8 @@ class LoopedEntityTransformer(nn.Module):
                 foe_world / 100.0,
                 (foe_world - foe_base_l50) / 50.0,
             ], dim=-1)
-            w_delta = self.world_stat_proj(w_feat) * has_world
+            w_delta = self.world_stat_proj(w_feat)
+            w_delta = w_delta * has_world.to(w_delta.dtype)
             m_tok = torch.cat([m_tok[:, :6], m_tok[:, 6:12] + w_delta], dim=1)
         mon_valid = mon_feats[..., 1] > 0.5  # [B, 12] known flag (always 1 for own, 0 for unseen foe)
         m_tok = (m_tok + self.token_type_emb.weight[1]) * mon_valid.unsqueeze(-1).to(m_tok.dtype)
@@ -680,7 +684,6 @@ class LoopedEntityTransformer(nn.Module):
         assert obs is not None
         tokens, valid, mon_valid, foe_active, extra, mv_table = self._tokenize(obs, static_tables=static_tables)
         b = tokens.shape[0]
-        dev = tokens.device
 
         # Downstream heads read only tokens 0..12 (1 field + 12 Pokémon); the 16 history tokens
         # (13..28) are only needed as K/V context, so the very last transformer block prunes its

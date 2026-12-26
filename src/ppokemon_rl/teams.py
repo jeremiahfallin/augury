@@ -356,6 +356,47 @@ def _vgc_dex() -> _VGCDex | None:
     if len(entries) < 6:
         return None
 
+    # Normalize cosmetic-forme duplication (e.g., 20 Vivillon patterns, 9 Alcremie creams,
+    # 3 Tatsugiri formes) so identical competitive signatures share one species' total weight
+    # instead of multiplying sampling probability by cosmetic forme count.
+    sig_counts: dict[tuple, int] = {}
+    sigs: list[tuple] = []
+    for e in entries:
+        sig = (
+            e.base_species,
+            e.types,
+            tuple(e.base_stats[s] for s in STATS),
+            e.ability_ids,
+            e.moves,
+            tuple(ms[0] for ms in e.mega_stones),
+        )
+        sigs.append(sig)
+        sig_counts[sig] = sig_counts.get(sig, 0) + 1
+    if any(c > 1 for c in sig_counts.values()):
+        entries = [
+            _VGCSpeciesEntry(
+                name=e.name,
+                sp_id=e.sp_id,
+                base_species=e.base_species,
+                types=e.types,
+                base_stats=e.base_stats,
+                bst=e.bst,
+                abilities=e.abilities,
+                ability_ids=e.ability_ids,
+                moves=e.moves,
+                mega_stones=e.mega_stones,
+                has_trick_room=e.has_trick_room,
+                has_tailwind=e.has_tailwind,
+                has_support=e.has_support,
+                has_perish_song=e.has_perish_song,
+                has_shadow_tag=e.has_shadow_tag,
+                has_redirect=e.has_redirect,
+                has_fakeout=e.has_fakeout,
+                weight=e.weight / sig_counts[sig],
+            )
+            for e, sig in zip(entries, sigs)
+        ]
+
     weather_setters: dict[str, tuple[_VGCSpeciesEntry, ...]] = {}
     weather_abusers: dict[str, tuple[_VGCSpeciesEntry, ...]] = {}
     for w_name, s_abs in _WEATHER_SETTER_AB.items():
@@ -435,6 +476,7 @@ def _synthesize_vgc_mon(
     force_mega: bool = False,
     prefer_mega_ability: str | None = None,
     trick_room: bool = False,
+    force_min_speed: bool = False,
     force_move: str | None = None,
     force_moves: tuple[str, ...] = (),
     prefer_ability_set: frozenset[str] | None = None,
@@ -449,6 +491,9 @@ def _synthesize_vgc_mon(
             if prefer_mega_ability:
                 pref_m = [ms for ms in avail_m if prefer_mega_ability in ms[4]]
                 chosen_mega = rng.choice(pref_m) if pref_m else rng.choice(avail_m)
+            elif force_min_speed:
+                slow_m = [ms for ms in avail_m if ms[2]["spe"] <= 68]
+                chosen_mega = rng.choice(slow_m) if slow_m else rng.choice(avail_m)
             else:
                 chosen_mega = rng.choice(avail_m)
 
@@ -638,7 +683,7 @@ def _synthesize_vgc_mon(
             else:
                 fallback = [
                     n for n in dex.supported_items_by_id.values()
-                    if n not in used_items and not n.endswith(("ite", "ite X", "ite Y", "ite Z"))
+                    if n not in used_items and not is_mega_stone_name(n)
                 ]
                 item_name = rng.choice(fallback) if fallback else ""
     if item_name:
@@ -648,7 +693,7 @@ def _synthesize_vgc_mon(
     off_stat = "atk" if off_cat == "Physical" else "spa"
     ivs = {s: 31 for s in STATS}
     evs = {s: 0 for s in STATS}
-    if trick_room and spe <= 68:
+    if force_min_speed or (trick_room and spe <= 68):
         evs["hp"] = 32
         evs[off_stat] = 32
         evs[rng.choice(("def", "spd"))] = 2
@@ -912,7 +957,11 @@ def generate_vgc_team_with_archetype(
             )
         # 4. Two min-Speed Trick Room sweepers (Brave/Quiet 0-Spe-SP)
         for _ in range(2):
-            _try_pick(dex.tr_sweepers, {"trick_room": True}, weight_fn=_tr_sweeper_w)
+            _try_pick(
+                dex.tr_sweepers,
+                {"trick_room": True, "force_min_speed": True},
+                weight_fn=_tr_sweeper_w,
+            )
     elif arch == "tailwind":
         _try_pick(dex.tw_setters, {"force_move": "tailwind"})
         _try_pick(dex.mega_mons, {"allow_mega": True})
@@ -962,6 +1011,7 @@ def generate_vgc_team_with_archetype(
             force_mega=bool(kw.get("force_mega", False)),
             prefer_mega_ability=kw.get("prefer_mega_ability"),
             trick_room=bool(kw.get("trick_room", False)),
+            force_min_speed=bool(kw.get("force_min_speed", False)),
             force_move=kw.get("force_move"),
             force_moves=tuple(kw.get("force_moves") or ()),
             prefer_ability_set=kw.get("prefer_ability_set"),
@@ -1251,14 +1301,49 @@ def _pool_vocab(teams: list[list[dict]]) -> tuple[list[str], list[str], list[str
     return sorted(items), sorted(abilities), sorted(moves), species
 
 
-def _mutate_evs(evs: dict | None, rng: random.Random) -> dict[str, int]:
+@lru_cache(maxsize=1)
+def _mega_stone_ids() -> frozenset[str]:
+    """Normalized item IDs of all Mega Stones in the active regulation's `items.json`."""
+    reg_dir = active_regulation_dir()
+    if reg_dir is not None and (reg_dir / "items.json").is_file():
+        try:
+            rows = json.loads((reg_dir / "items.json").read_text(encoding="utf-8"))
+            return frozenset(
+                _norm_id(r.get("id") or r.get("name"))
+                for r in rows
+                if isinstance(r, dict) and r.get("megaStone")
+            )
+        except Exception:
+            pass
+    return frozenset()
+
+
+def is_mega_stone_name(item: str | None) -> bool:
+    """Return True iff `item` is a Mega Stone (avoiding false positives like White Herb / Eviolite)."""
+    n = _norm_id(item)
+    if not n:
+        return False
+    known = _mega_stone_ids()
+    if known:
+        return n in known
+    if n in ("eviolite", "whiteherb", "lightclay", "miracleseed"):
+        return False
+    return n.endswith("ite") or n.endswith("itex") or n.endswith("itey") or n.endswith("itez")
+
+
+def _mutate_evs(evs: dict | None, rng: random.Random, *, zero_spe: bool = False) -> dict[str, int]:
     cur = {k: int((evs or {}).get(k, 0)) for k in STATS}
     for k in STATS:
+        if zero_spe and k == "spe":
+            cur[k] = 0
+            continue
         cur[k] = max(0, min(MAX_STAT_POINTS, cur[k] + int(round(rng.gauss(0, 4)))))
     total = sum(cur.values())
     if total > MAX_TOTAL_POINTS:
         scale = MAX_TOTAL_POINTS / total
         cur = {k: int(v * scale) for k, v in cur.items()}
+        if zero_spe:
+            cur["spe"] = 0
     return cur
 
 
@@ -1267,14 +1352,17 @@ def mutate_team(team: list[dict], rng: random.Random, items: list[str], abilitie
     """Return a Nessie-style mutated copy of `team` (perturbed stat points + occasional
     ability, move and non-Mega-stone item swaps)."""
     out = copy.deepcopy(team)
+    non_mega_items = [it for it in items if not is_mega_stone_name(it)]
     for mon in out:
-        mon["evs"] = _mutate_evs(mon.get("evs"), rng)
-        # Keep Mega Stones intact (their names end with 'ite' / 'ite X' / 'ite Y' / 'ite Z')
-        # so Mega-capable tournament sets keep exercising Mega Evolution.
+        nat = str(mon.get("nature") or "")
+        evs_in = mon.get("evs") or {}
+        zero_spe = (_NATURE_MODS.get(nat, (None, None))[1] == "spe") and int(evs_in.get("spe", 0)) == 0
+        mon["evs"] = _mutate_evs(evs_in, rng, zero_spe=zero_spe)
+        # Keep Mega Stones intact so Mega-capable tournament sets keep exercising Mega Evolution,
+        # and avoid assigning useless Mega Stones to non-Mega Pokémon.
         item = mon.get("item") or ""
-        is_mega_stone = "ite" in item.split()[0].lower() if item else False
-        if items and not is_mega_stone and rng.random() < swap_prob:
-            mon["item"] = rng.choice(items)
+        if non_mega_items and not is_mega_stone_name(item) and rng.random() < swap_prob:
+            mon["item"] = rng.choice(non_mega_items)
         if abilities and rng.random() < swap_prob:
             mon["ability"] = rng.choice(abilities)
         mon_moves = mon.get("moves") or []

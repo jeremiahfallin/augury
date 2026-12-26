@@ -27,6 +27,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -51,6 +52,7 @@ from .teams import (
     MAX_TOTAL_POINTS,
     REGMD_META_POOL_PATH,
     STATS,
+    is_mega_stone_name,
     load_teams_json,
     resample_ots_spreads,
 )
@@ -73,17 +75,21 @@ _NATURE_BY_LOWER = {n.lower(): n for n in VALID_NATURES}
 _CUSTOM_MD_INCLUDE_RE = re.compile(
     r"(?i)(?:\breg(?:ulation)?\s*m[- ]?d\b|\bm[- ]?d\b|\bchampions\b)"
 )
-# Obvious non-standard / gimmick / wrong-regulation formats to skip
-_GIMMICK_EXCLUDE_RE = re.compile(
-    r"(?i)(?:"
+# Obvious non-standard / gimmick cups (excluded even under format="M-D")
+_GIMMICK_CUP_PATTERN = (
     r"\bmono\s*(?:cup|type)\b|\blittle\s*cup\b|\bdraft\b|\boff[\s-]*meta\b|"
     r"\bnfe\b|\bmetronome\b|\brandbats?\b|\brandom\b|\b1v1\b|\bsingles\b|"
     r"\bmultibattle\b|\bmulti[\s-]*battle\b|\binverse\b|\bcamomons\b|"
-    r"\bstabmons\b|\bhackmons\b|\bbaby\s*cup\b|\bnu\b|\bru\b|\bpu\b|\buu\b|"
+    r"\bstabmons\b|\bhackmons\b|\bbaby\s*cup\b|\bnu\b|\bru\b|\bpu\b|\buu\b"
+)
+# Wrong-regulation / wrong-game markers (excluded for format="CUSTOM")
+_OTHER_REG_PATTERN = (
     r"\breg(?:ulation)?\s*(?:m[- ]?[abc]|[a-i])\b|\bm[- ]?[abc]\b|"
     r"\bscarlet\b|\bviolet\b|\bsv\s*vgc\b|\bvgc\s*202[2345]\b"
-    r")"
 )
+_GIMMICK_CUP_RE = re.compile(rf"(?i)(?:{_GIMMICK_CUP_PATTERN})")
+_OTHER_REG_EXCLUDE_RE = re.compile(rf"(?i)(?:{_OTHER_REG_PATTERN})")
+_GIMMICK_EXCLUDE_RE = re.compile(rf"(?i)(?:{_GIMMICK_CUP_PATTERN}|{_OTHER_REG_PATTERN})")
 
 # Limitless species ID/name aliases -> canonical normalized engine species ID
 _SPECIES_ALIASES: dict[str, str] = {
@@ -338,12 +344,6 @@ class RegulationValidator:
                 candidates.append(nid)
                 if nid in _SPECIES_ALIASES:
                     candidates.append(_SPECIES_ALIASES[nid])
-            # Also try stripping cosmetic regional/gender suffixes if needed
-            if raw_id and "-" in str(raw_id):
-                base_part = _norm_id(str(raw_id).split("-")[0])
-                if base_part and base_part not in candidates:
-                    # Only try base_part as last resort after exact forme checks
-                    pass
 
         for cid in candidates:
             if cid in self.species_by_id:
@@ -398,6 +398,10 @@ class RegulationValidator:
         if mid in self.moves_by_id:
             if self.movepools is not None:
                 mp = self.movepools.get(species_id)
+                if mp is None:
+                    base_id = self.base_species_by_id.get(species_id)
+                    if base_id:
+                        mp = self.movepools.get(base_id)
                 if mp is not None and mid not in mp:
                     return None
             return mid, self.moves_by_id[mid]
@@ -425,13 +429,10 @@ def is_reg_md_tournament(
     fmt = str(tourn.get("format") or "").upper()
     name = str(tourn.get("name") or "")
 
-    if _GIMMICK_EXCLUDE_RE.search(name):
-        # Allow if format is explicitly M-D and the match was only "m-d" substring noise
-        if fmt != "M-D":
-            return False, "gimmick_or_other_reg"
-        # Even under format=M-D, skip explicit Monocup / Draft / Off Meta / Little Cup
-        if re.search(r"(?i)(?:mono\s*(?:cup|type)|little\s*cup|draft|off[\s-]*meta|metronome|1v1|singles|random)", name):
-            return False, "gimmick_cup"
+    if _GIMMICK_CUP_RE.search(name):
+        return False, "gimmick_cup" if fmt == "M-D" else "gimmick_or_other_reg"
+    if fmt != "M-D" and _OTHER_REG_EXCLUDE_RE.search(name):
+        return False, "gimmick_or_other_reg"
 
     if fmt == "M-D":
         return True, "format_md"
@@ -593,7 +594,7 @@ def standing_weight(entry: dict[str, Any], players: int) -> float:
 
 
 def _archetype_label(team: list[dict[str, Any]], tourn_name: str, placing: Any, count: int) -> str:
-    megas = [m["species"] for m in team if "ite" in (m.get("item") or "").split()[0].lower()]
+    megas = [m["species"] for m in team if is_mega_stone_name(m.get("item"))]
     if megas:
         head = " / ".join(f"Mega {s}" for s in megas[:2])
         if len(megas) == 1:
@@ -667,7 +668,7 @@ class LimitlessClient:
                     time.sleep(min(sleep_s, 30.0))
                     continue
                 raise
-            except (urllib.error.URLError, TimeoutError) as e:
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionResetError) as e:
                 last_err = e
                 if attempt + 1 < self.max_retries:
                     time.sleep(1.5 * (2 ** attempt))

@@ -98,10 +98,17 @@ def slot_action(part: str, moves: list[str]) -> int:
     """One active slot's part of a choice string, e.g. `"move rockslide -1 mega"`; `moves` is
     that slot's request's moves in order."""
     words = part.split()
+    if not words:
+        raise ValueError(f"choice {part!r}: empty action")
     if words == ["pass"]:
         return PASS
     if words[0] == "switch" and len(words) == 2:
-        return SWITCH + int(words[1]) - 1
+        if not words[1].isdigit():
+            raise ValueError(f"choice {part!r}: invalid switch slot {words[1]!r}")
+        slot_num = int(words[1])
+        if not (1 <= slot_num <= TEAM_SIZE):
+            raise ValueError(f"choice {part!r}: switch slot {slot_num} out of range 1..{TEAM_SIZE}")
+        return SWITCH + slot_num - 1
     if words[0] == "move" and len(words) >= 2:
         if words[1].isdigit() and words[1] not in moves:
             # Index form of a locked move ("move 1"): no target.

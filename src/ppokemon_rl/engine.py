@@ -70,9 +70,12 @@ def active_regulation_dir() -> Path | None:
     and `*_VOCAB` sizes so every RL helper agrees with the actually compiled Rust engine.
     """
     gen_root = ENGINE_DIR / "data" / "gen"
-    if not gen_root.is_dir():
+    try:
+        if not gen_root.is_dir():
+            return None
+        cands = [d for d in sorted(gen_root.iterdir()) if d.is_dir() and (d / "species.json").is_file()]
+    except OSError:
         return None
-    cands = [d for d in sorted(gen_root.iterdir()) if d.is_dir() and (d / "species.json").is_file()]
     if not cands:
         return None
     if len(cands) == 1:
@@ -136,7 +139,11 @@ def infer_checkpoint_vocab(state_dict: dict[str, Any]) -> dict[str, list[str]] |
     """Infer a legacy checkpoint's 1-indexed `dex_vocab` by matching its embedding row counts
     against available `ENGINE_DIR/data/gen/<reg>/` tables (for checkpoints saved without `dex_vocab`)."""
     gen_root = ENGINE_DIR / "data" / "gen"
-    if not gen_root.is_dir():
+    try:
+        if not gen_root.is_dir():
+            return None
+        reg_dirs = sorted(gen_root.iterdir())
+    except OSError:
         return None
     sp_t = state_dict.get("species_emb.weight")
     it_t = state_dict.get("item_emb.weight")
@@ -148,7 +155,7 @@ def infer_checkpoint_vocab(state_dict: dict[str, Any]) -> dict[str, list[str]] |
 
     best_vocab: dict[str, list[str]] | None = None
     best_err = 10**9
-    for d in sorted(gen_root.iterdir()):
+    for d in reg_dirs:
         if not d.is_dir() or not (d / "species.json").is_file():
             continue
         try:
