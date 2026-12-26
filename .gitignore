@@ -11,3 +11,8 @@ wheels/
 
 # Training output
 runs/
+
+# Tool caches & worktrees
+.claude/
+.pytest_cache/
+.ruff_cache/
