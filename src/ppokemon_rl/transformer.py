@@ -649,7 +649,14 @@ class LoopedEntityTransformer(nn.Module):
         arg_cd = self.cond_emb(torch.where(is_cond, h_arg.clamp(0, COND_VOCAB - 1), 0))
         arg_other = arg_it + arg_ab + arg_cd  # [B, 16, e_dim]
 
-        rec = self.event_recency_emb(self.recency_idx).unsqueeze(0).expand(b, -1, -1)
+        if getattr(self.config, "event_age_emb", False):
+            # Ring buffer writes events oldest-first into 0..n_valid with zero tail n_valid..HISTORY_LEN.
+            # Index event_recency_emb by age so index 0 always means "most recent event".
+            n_valid = h_valid.sum(dim=-1, keepdim=True)  # [B, 1]
+            age_idx = (n_valid - 1 - self.recency_idx.unsqueeze(0)).clamp(0, HISTORY_LEN - 1)  # [B, 16]
+            rec = self.event_recency_emb(age_idx)  # [B, 16, e_dim]
+        else:
+            rec = self.event_recency_emb(self.recency_idx).unsqueeze(0).expand(b, -1, -1)
         h_raw = torch.cat([
             self.event_kind_emb(h_kind),
             self.event_side_emb(h_side),

@@ -58,6 +58,7 @@ class AgentConfig:
     value_mode: str = "scalar"  # "scalar" (MSE/Huber), "bce" (sigmoid logit), or "hl_gauss" (K-bin dist)
     value_bins: int = 51  # number of bins when value_mode="hl_gauss"
     hl_gauss_sigma: float = 0.75  # Gaussian std in bin widths for value_mode="hl_gauss"
+    event_age_emb: bool = False  # index event_recency_emb by event age (0=most recent) instead of fixed ring slot
 
 
 def _mlp(*dims: int) -> nn.Sequential:
@@ -401,6 +402,7 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg.setdefault("value_mode", "scalar")
     cfg.setdefault("value_bins", 51)
     cfg.setdefault("hl_gauss_sigma", 0.75)
+    cfg.setdefault("event_age_emb", False)
     if "aux" in cfg and cfg["aux"]:
         cfg["aux"] = sync_cts_aux_widths(cfg["aux"])
     agent = make_agent(AgentConfig(**cfg)).to(device)

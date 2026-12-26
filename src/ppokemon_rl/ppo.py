@@ -151,6 +151,7 @@ class Config:
     inj_mode: str = AgentConfig.inj_mode
     inj_gate_rank: int = AgentConfig.inj_gate_rank
     loop_rank: int = AgentConfig.loop_rank
+    event_age_emb: bool = False  # index event_recency_emb by age (0=most recent) instead of fixed ring slot
     eval_loops: int = 0  # 0 = use --loops; >0 overrides recurrent depth during eval (test-time scaling)
     exploiter_frac: float = 0.0  # share of training updates for Main Exploiter + Victim Curriculum (0 disables)
     exploiter_league_share: float = 0.30  # share of M's league battles played against archived exploiters
@@ -1394,6 +1395,7 @@ def load_resume(
         ckpt_cfg.setdefault("inj_mode", "legacy")
         ckpt_cfg.setdefault("inj_gate_rank", 8)
         ckpt_cfg.setdefault("loop_rank", 0)
+        ckpt_cfg.setdefault("event_age_emb", False)
         ckpt_cfg.setdefault("world_stats", False)
         ckpt_cfg.setdefault("cts", False)
         ckpt_cfg.setdefault("species_mode", "legacy")
@@ -1498,6 +1500,8 @@ def parse_args() -> Config:
         ap.error("--omniscient-critic requires --arch transformer")
     if cfg.cts and cfg.arch != "transformer":
         ap.error("--cts requires --arch transformer")
+    if cfg.event_age_emb and cfg.arch != "transformer":
+        ap.error("--event-age-emb requires --arch transformer")
     if cfg.loops < 1:
         ap.error("--loops must be >= 1")
     if cfg.postlude_layers < 0:
@@ -1596,6 +1600,65 @@ def parse_args() -> Config:
     return cfg
 
 
+def build_agent_config(cfg: Config) -> AgentConfig:
+    """Construct the learner's `AgentConfig` from a PPO `Config`."""
+    return AgentConfig(
+        emb_dim=cfg.emb_dim,
+        pokemon_dim=cfg.pokemon_dim,
+        hidden=cfg.hidden,
+        pair_dim=cfg.pair_dim,
+        aux=auxiliary.parse_heads(cfg.aux),
+        arch=cfg.arch,
+        d_model=cfg.d_model,
+        n_heads=cfg.n_heads,
+        prelude_layers=cfg.prelude_layers,
+        core_layers=cfg.core_layers,
+        postlude_layers=cfg.postlude_layers,
+        loops=cfg.loops,
+        inj_mode=cfg.inj_mode,
+        inj_gate_rank=cfg.inj_gate_rank,
+        loop_rank=cfg.loop_rank,
+        event_age_emb=cfg.event_age_emb,
+        cts=cfg.cts,
+        species_mode=cfg.species_mode,
+        hide_species=cfg.hide_species,
+        species_dropout=cfg.species_dropout,
+        value_mode=value_mode_for_loss(cfg.value_loss),
+        value_bins=cfg.value_bins,
+        hl_gauss_sigma=cfg.hl_gauss_sigma,
+    )
+
+
+def build_priv_critic_config(cfg: Config) -> AgentConfig:
+    """Construct the omniscient privileged critic's `AgentConfig` from a PPO `Config`."""
+    priv_d = cfg.priv_critic_d_model if cfg.priv_critic_d_model > 0 else cfg.d_model
+    priv_heads = cfg.n_heads if priv_d % cfg.n_heads == 0 else max(1, priv_d // 32)
+    return AgentConfig(
+        emb_dim=cfg.emb_dim,
+        pair_dim=0,
+        aux={},
+        arch="transformer",
+        d_model=priv_d,
+        n_heads=priv_heads,
+        prelude_layers=cfg.prelude_layers,
+        core_layers=cfg.core_layers,
+        postlude_layers=cfg.postlude_layers,
+        loops=cfg.loops,
+        inj_mode=cfg.inj_mode,
+        inj_gate_rank=cfg.inj_gate_rank,
+        loop_rank=cfg.loop_rank,
+        event_age_emb=cfg.event_age_emb,
+        world_stats=True,
+        cts=False,
+        species_mode="none" if cfg.species_mode == "movepool" else cfg.species_mode,
+        hide_species=cfg.hide_species,
+        species_dropout=cfg.species_dropout,
+        value_mode=value_mode_for_loss(cfg.value_loss),
+        value_bins=cfg.value_bins,
+        hl_gauss_sigma=cfg.hl_gauss_sigma,
+    )
+
+
 def main() -> None:
     cfg = parse_args()
     check_engine()
@@ -1630,64 +1693,18 @@ def main() -> None:
 
     rng = random.Random(cfg.seed)
     torch.manual_seed(cfg.seed)
-    agent = make_agent(AgentConfig(
-        emb_dim=cfg.emb_dim,
-        pokemon_dim=cfg.pokemon_dim,
-        hidden=cfg.hidden,
-        pair_dim=cfg.pair_dim,
-        aux=auxiliary.parse_heads(cfg.aux),
-        arch=cfg.arch,
-        d_model=cfg.d_model,
-        n_heads=cfg.n_heads,
-        prelude_layers=cfg.prelude_layers,
-        core_layers=cfg.core_layers,
-        postlude_layers=cfg.postlude_layers,
-        loops=cfg.loops,
-        inj_mode=cfg.inj_mode,
-        inj_gate_rank=cfg.inj_gate_rank,
-        loop_rank=cfg.loop_rank,
-        cts=cfg.cts,
-        species_mode=cfg.species_mode,
-        hide_species=cfg.hide_species,
-        species_dropout=cfg.species_dropout,
-        value_mode=value_mode_for_loss(cfg.value_loss),
-        value_bins=cfg.value_bins,
-        hl_gauss_sigma=cfg.hl_gauss_sigma,
-    ))
+    agent = make_agent(build_agent_config(cfg))
     agent = agent.to(cfg.device)
     opt = make_adam(agent.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
 
     priv_critic: torch.nn.Module | None = None
     priv_opt: torch.optim.Optimizer | None = None
     if cfg.omniscient_critic and cfg.arch == "transformer":
-        priv_d = cfg.priv_critic_d_model if cfg.priv_critic_d_model > 0 else cfg.d_model
-        priv_heads = cfg.n_heads if priv_d % cfg.n_heads == 0 else max(1, priv_d // 32)
-        priv_critic = make_agent(AgentConfig(
-            emb_dim=cfg.emb_dim,
-            pair_dim=0,
-            aux={},
-            arch="transformer",
-            d_model=priv_d,
-            n_heads=priv_heads,
-            prelude_layers=cfg.prelude_layers,
-            core_layers=cfg.core_layers,
-            postlude_layers=cfg.postlude_layers,
-            loops=cfg.loops,
-            inj_mode=cfg.inj_mode,
-            inj_gate_rank=cfg.inj_gate_rank,
-            loop_rank=cfg.loop_rank,
-            world_stats=True,
-            cts=False,
-            species_mode="none" if cfg.species_mode == "movepool" else cfg.species_mode,
-            hide_species=cfg.hide_species,
-            species_dropout=cfg.species_dropout,
-            value_mode=value_mode_for_loss(cfg.value_loss),
-            value_bins=cfg.value_bins,
-            hl_gauss_sigma=cfg.hl_gauss_sigma,
-        )).to(cfg.device)
+        priv_cfg = build_priv_critic_config(cfg)
+        priv_critic = make_agent(priv_cfg).to(cfg.device)
         priv_opt = make_adam(priv_critic.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
         log(f"Omniscient Critic enabled: {sum(p.numel() for p in priv_critic.parameters()):,} params "
-            f"(d={priv_d}, world_stats=True, value_loss={cfg.value_loss})")
+            f"(d={priv_cfg.d_model}, world_stats=True, value_loss={cfg.value_loss})")
     if cfg.arch == "transformer":
         eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops + cfg.postlude_layers
         extra_bits = []
@@ -1697,6 +1714,8 @@ def main() -> None:
             extra_bits.append(f"inj={cfg.inj_mode}(r={cfg.inj_gate_rank})")
         if cfg.loop_rank > 0:
             extra_bits.append(f"loop_rank={cfg.loop_rank}")
+        if cfg.event_age_emb:
+            extra_bits.append("event_age_emb=True")
         extra_str = (", " + ", ".join(extra_bits)) if extra_bits else ""
         log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters "
             f"(LoopedEntityTransformer d={cfg.d_model}, h={cfg.n_heads}, "

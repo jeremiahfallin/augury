@@ -41,7 +41,18 @@ def _arch_key(agent: torch.nn.Module) -> tuple:
     value_mode = str(getattr(cfg, "value_mode", "scalar")) if cfg is not None else "scalar"
     species_mode = str(getattr(cfg, "species_mode", "legacy")) if cfg is not None else "legacy"
     hide_species = bool(getattr(cfg, "hide_species", False)) if cfg is not None else False
-    return (type(agent).__name__, loops, inj_mode, loop_rank, value_mode, species_mode, hide_species, shapes)
+    event_age_emb = bool(getattr(cfg, "event_age_emb", False)) if cfg is not None else False
+    return (
+        type(agent).__name__,
+        loops,
+        inj_mode,
+        loop_rank,
+        value_mode,
+        species_mode,
+        hide_species,
+        event_age_emb,
+        shapes,
+    )
 
 
 @dataclass

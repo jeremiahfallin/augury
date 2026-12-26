@@ -192,6 +192,7 @@ class BatchedTransformerRunner:
         self.has_world_stats = bool(sample_model.world_stat_proj is not None)
         self.has_pair = bool(sample_model.pair_gate is not None)
         self.value_mode = str(getattr(c, "value_mode", "scalar"))
+        self.event_age_emb = bool(getattr(c, "event_age_emb", False))
 
         self.param_keys = required_param_keys(sample_model)
         self.n_tables = 4 if has_movepool_tables else 1
@@ -373,7 +374,12 @@ class BatchedTransformerRunner:
         arg_cd = _bembed(torch.where(is_cond, h_arg.clamp(0, COND_VOCAB - 1), 0), cond_w)
         arg_other = arg_it + arg_ab + arg_cd
 
-        rec = p["event_recency_emb.weight"][:, self.recency_idx].unsqueeze(1).expand(-1, b, -1, -1)
+        if self.event_age_emb:
+            n_valid = h_valid.sum(dim=-1, keepdim=True)  # [K, B, 1]
+            age_idx = (n_valid - 1 - self.recency_idx.view(1, 1, -1)).clamp(0, HISTORY_LEN - 1)  # [K, B, 16]
+            rec = _bembed(age_idx, p["event_recency_emb.weight"])  # [K, B, 16, e_dim]
+        else:
+            rec = p["event_recency_emb.weight"][:, self.recency_idx].unsqueeze(1).expand(-1, b, -1, -1)
         h_raw = torch.cat([
             _bembed(h_kind, p["event_kind_emb.weight"]),
             _bembed(h_side, p["event_side_emb.weight"]),

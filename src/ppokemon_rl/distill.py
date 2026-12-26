@@ -94,6 +94,7 @@ class DistillConfig:
     inj_mode: str = "legacy"
     inj_gate_rank: int = 8
     loop_rank: int = 0
+    event_age_emb: bool = False  # index event_recency_emb by age (0=most recent) instead of fixed ring slot
     pair_dim: int = 48
     emb_dim: int = AgentConfig.emb_dim
     pokemon_dim: int = AgentConfig.pokemon_dim
@@ -321,6 +322,8 @@ def parse_args() -> DistillConfig:
         ap.error("--loop-rank must be >= 0")
     if cfg.cts and cfg.arch != "transformer":
         ap.error("--cts requires --arch transformer")
+    if cfg.event_age_emb and cfg.arch != "transformer":
+        ap.error("--event-age-emb requires --arch transformer")
     if cfg.species_mode not in VALID_SPECIES_MODES:
         ap.error(f"--species-mode must be one of {', '.join(VALID_SPECIES_MODES)}")
     if cfg.species_mode != "legacy" and cfg.arch != "transformer":
@@ -331,6 +334,33 @@ def parse_args() -> DistillConfig:
         ap.error("--eval-every must be >= 0")
     cfg.run = cfg.run or time.strftime("distill-%Y%m%d-%H%M%S")
     return cfg
+
+
+def build_student_config(cfg: DistillConfig) -> AgentConfig:
+    """Construct the student's `AgentConfig` from a `DistillConfig`."""
+    return AgentConfig(
+        emb_dim=cfg.emb_dim,
+        pokemon_dim=cfg.pokemon_dim,
+        hidden=cfg.hidden,
+        pair_dim=cfg.pair_dim,
+        aux=auxiliary.parse_heads(cfg.aux),
+        arch=cfg.arch,
+        d_model=cfg.d_model,
+        n_heads=cfg.n_heads,
+        prelude_layers=cfg.prelude_layers,
+        core_layers=cfg.core_layers,
+        postlude_layers=cfg.postlude_layers,
+        loops=cfg.loops,
+        inj_mode=cfg.inj_mode,
+        inj_gate_rank=cfg.inj_gate_rank,
+        loop_rank=cfg.loop_rank,
+        event_age_emb=cfg.event_age_emb,
+        cts=cfg.cts,
+        species_mode=cfg.species_mode,
+        value_mode=value_mode_for_loss(cfg.value_loss),
+        value_bins=cfg.value_bins,
+        hl_gauss_sigma=cfg.hl_gauss_sigma,
+    )
 
 
 def main() -> None:
@@ -358,28 +388,7 @@ def main() -> None:
 
     teacher, t_info = load_agent(cfg.teacher, cfg.device)
     teacher.eval().requires_grad_(False)
-    student = make_agent(AgentConfig(
-        emb_dim=cfg.emb_dim,
-        pokemon_dim=cfg.pokemon_dim,
-        hidden=cfg.hidden,
-        pair_dim=cfg.pair_dim,
-        aux=auxiliary.parse_heads(cfg.aux),
-        arch=cfg.arch,
-        d_model=cfg.d_model,
-        n_heads=cfg.n_heads,
-        prelude_layers=cfg.prelude_layers,
-        core_layers=cfg.core_layers,
-        postlude_layers=cfg.postlude_layers,
-        loops=cfg.loops,
-        inj_mode=cfg.inj_mode,
-        inj_gate_rank=cfg.inj_gate_rank,
-        loop_rank=cfg.loop_rank,
-        cts=cfg.cts,
-        species_mode=cfg.species_mode,
-        value_mode=value_mode_for_loss(cfg.value_loss),
-        value_bins=cfg.value_bins,
-        hl_gauss_sigma=cfg.hl_gauss_sigma,
-    )).to(cfg.device).eval()
+    student = make_agent(build_student_config(cfg)).to(cfg.device).eval()
     opt = torch.optim.AdamW(
         student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5,
         fused=(torch.device(cfg.device).type == "cuda"),
