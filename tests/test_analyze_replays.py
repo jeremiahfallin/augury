@@ -69,7 +69,9 @@ def test_classify_lead_loss():
 
 def test_analyze_dir_peak_mc_and_phase_calibration(tmp_path: Path, capsys, monkeypatch):
     monkeypatch.setattr("ppokemon_rl.agent.active_dex_vocab", lambda: None)
-    raw = json.loads(Path("pools/teams_regmd.json").read_text(encoding="utf-8"))["teams"]
+    raw = json.loads(
+        (Path(__file__).resolve().parent.parent / "pools" / "teams_regmd.json").read_text(encoding="utf-8")
+    )["teams"]
     teams = [item["team"] if isinstance(item, dict) else item for item in raw[:4]]
     rng = random.Random(77)
 

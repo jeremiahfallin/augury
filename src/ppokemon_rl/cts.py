@@ -292,6 +292,8 @@ def _normalize_prior_key(prior: str | Path | None) -> str:
     low = s.lower()
     if low in ("", "meta"):
         return "meta"
+    if low in ("meta_mc", "meta_md"):
+        return low
     if low in ("none", "off", "zero"):
         return "none"
     return str(Path(s).resolve())
@@ -646,8 +648,15 @@ class VecCTSTracker:
         struct: StructuredObs,
         flat_obs: np.ndarray,
         slots: np.ndarray | None = None,
+        *,
+        pre_sliced: bool = False,
     ) -> tuple[StructuredObs, CTSTargets]:
         """Update reveal state for `slots` (default all `0..2n-1`) and return `(masked_struct, gt_targets)`.
+
+        When `slots` is provided and `pre_sliced=False` (default), `struct` and `flat_obs` are
+        indexed by `slots` even if `len(slots) == len(struct)` (e.g. permuted `(ours, theirs)`
+        search batches). Pass `pre_sliced=True` only when `struct` / `flat_obs` are already
+        sliced in `slots` order.
 
         Never mutates `struct` in place; `gt_targets` preserves unmasked ground-truth IDs aligned
         1-to-1 with `struct.mon_ids[slots, 6:12]` for CTS set-inference auxiliary training.
@@ -660,7 +669,12 @@ class VecCTSTracker:
             f_obs = flat_obs
         else:
             slots_arr = np.asarray(slots, dtype=np.int64)
-            if len(slots_arr) == len(struct):
+            if pre_sliced:
+                if len(slots_arr) != len(struct) or len(slots_arr) != len(flat_obs):
+                    raise ValueError(
+                        f"pre_sliced=True requires len(slots)==len(struct)==len(flat_obs), "
+                        f"got {len(slots_arr)}, {len(struct)}, {len(flat_obs)}"
+                    )
                 mon_ids = struct.mon_ids
                 mon_feats = struct.mon_feats
                 history = struct.history
@@ -823,7 +837,7 @@ class VecCTSTracker:
             unrev_item[r_act] = kn_act & (ri == 0)
             unrev_ability[r_act] = kn_act & (ra == 0)
 
-        if slots is None or len(slots_arr) == len(struct):
+        if slots is None or pre_sliced:
             masked_struct = StructuredObs(
                 struct.field, masked_ids, struct.mon_feats, struct.history, struct.extra
             )
@@ -889,7 +903,9 @@ class SingleEnvCTSTracker:
             s_raw.history[None],
             s_raw.extra[None],
         )
-        masked_b, _ = self._vec.update_and_mask(batched, f_obs[None], np.array([0], dtype=np.int64))
+        masked_b, _ = self._vec.update_and_mask(
+            batched, f_obs[None], np.array([0], dtype=np.int64), pre_sliced=True,
+        )
         # Record species -> teamIndex mapping from public species IDs for Showdown log correlation
         dex = cts_dex_maps()
         for j in range(TEAM_SIZE):
@@ -1039,15 +1055,19 @@ def sample_cts_world_sets(
     dex = cts_dex_maps(cts_prior)
     out: list[dict[str, Any]] = []
     used_items: set[str] = set()  # respect VGC Item Clause across sampled world!
+    used_mega: bool = False  # respect at most 1 Mega Stone per team!
 
-    # Pre-register already-revealed items so Item Clause never duplicates them on unrevealed mons
+    # Pre-register ALL already-revealed items (including consumed/knocked-off items!) so Item Clause
+    # and the 1-Mega-per-team limit never duplicate them on unrevealed mons.
     for pm in public_mons:
         ti = int(pm.get("teamIndex", 0))
         ri, _, _ = tracker.revealed_for_team_index(ti)
-        if ri > 0 and not pm.get("itemGone"):
+        if ri > 0:
             iname = dex.id_to_item.get(ri, "")
             if iname:
                 used_items.add(iname)
+            if ri in dex.mega_stone_ids:
+                used_mega = True
 
     for pm in public_mons:
         sp_raw = str(pm["species"])
@@ -1089,6 +1109,8 @@ def sample_cts_world_sets(
                     if not iname or iname in used_items:
                         continue
                     if iid_i in dex.mega_stone_ids:
+                        if used_mega:
+                            continue
                         if dex.mega_stones_by_species:
                             if iname not in sp_mega_stones:
                                 continue
@@ -1101,9 +1123,12 @@ def sample_cts_world_sets(
                     item_name = dex.id_to_item[pick]
             if not item_name:
                 # Fallback to meta pool sets for this species, else species Mega Stones + competitive items
-                pool_it = [it for it in dex.species_items.get(sp_norm, ()) if it not in used_items]
+                pool_it = [
+                    it for it in dex.species_items.get(sp_norm, ())
+                    if it not in used_items and not (used_mega and dex.item_to_id.get(it, 0) in dex.mega_stone_ids)
+                ]
                 if not pool_it:
-                    pool_it = [it for it in sp_mega_stones if it not in used_items]
+                    pool_it = [] if used_mega else [it for it in sp_mega_stones if it not in used_items]
                     pool_it.extend(
                         it for it in _FALLBACK_COMPETITIVE_ITEMS
                         if it in dex.item_to_id and it not in used_items and it not in pool_it
@@ -1112,6 +1137,8 @@ def sample_cts_world_sets(
                     item_name = rng.choice(pool_it)
             if item_name:
                 used_items.add(item_name)
+                if dex.item_to_id.get(item_name, 0) in dex.mega_stone_ids:
+                    used_mega = True
 
         # 2. Sample or fix ability (enforcing species legal abilities + honest non-banner deduction!)
         seen_on_field = bool(pm.get("seenOnField", False))

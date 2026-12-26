@@ -122,9 +122,11 @@ def solve_bradley_terry(
         except np.linalg.LinAlgError:
             pass
     else:
-        # Pin mean rating via Moore-Penrose pseudoinverse on the constrained subspace
+        # Pin mean rating via Moore-Penrose pseudoinverse projected onto the zero-mean subspace
+        # so the weak virtual-anchor diagonal prior doesn't leak global shift variance into CI95.
         try:
-            cov = np.linalg.pinv(H + 1e-9 * np.eye(n))
+            P = np.eye(n, dtype=np.float64) - np.full((n, n), 1.0 / n, dtype=np.float64)
+            cov = P @ np.linalg.pinv(P @ H @ P) @ P
             ci95 = 1.96 * ELO_SCALE * np.sqrt(np.maximum(np.diag(cov), 0.0))
         except np.linalg.LinAlgError:
             pass
@@ -150,10 +152,20 @@ class TournamentLedger:
     involving newly added milestones / exploiters (or pairs below `battles_per_pair`).
     """
 
-    def __init__(self, teams: str = "meta", anchor: str = "random", anchor_elo: float = 1000.0):
+    def __init__(
+        self,
+        teams: str = "meta",
+        anchor: str = "random",
+        anchor_elo: float = 1000.0,
+        *,
+        cts: bool | None = None,
+        greedy: bool | None = None,
+    ):
         self.teams = teams
         self.anchor = anchor
         self.anchor_elo = anchor_elo
+        self.cts = cts
+        self.greedy = greedy
         self.participants: dict[str, dict[str, Any]] = {}
         # Pairwise directed stats keyed by canonical sorted pair (a, b) with a < b:
         # {"wins": a_wins, "losses": b_wins, "draws": draws, "panics": panics}
@@ -177,10 +189,7 @@ class TournamentLedger:
     def record(self, a: str, b: str, wins: int, losses: int, draws: int, panics: int = 0) -> None:
         if a == b:
             return
-        if a < b:
-            key, w, l = (a, b), wins, losses
-        else:
-            key, w, l = (b, a), losses, wins
+        key = (a, b) if a < b else (b, a)
         cur = self.matches.setdefault(key, {"wins": 0, "losses": 0, "draws": 0, "panics": 0})
         cur["wins"] += int(wins if a < b else losses)
         cur["losses"] += int(losses if a < b else wins)
@@ -214,7 +223,7 @@ class TournamentLedger:
         elapsed_s: float | None = None,
         force_names: set[str] | None = None,
         paired: bool = True,
-        cts: bool = False,
+        cts: bool | None = None,
         verbose: bool = False,
     ) -> dict[str, Any]:
         """Play every unordered pair that has fewer than `battles_per_pair` games (and re-play any
@@ -252,11 +261,17 @@ class TournamentLedger:
                 if need <= 0:
                     continue
                 match_rng = random.Random(f"{rng.getrandbits(64)}-{pa.name}-{pb.name}")
+                if cts is None:
+                    a_cts = bool(getattr(getattr(a_play, "agent", None), "cts", False))
+                    b_cts = bool(getattr(getattr(b_play, "agent", None), "cts", False))
+                else:
+                    a_cts = bool(cts)
+                    b_cts = bool(cts)
                 r = play_match(
                     a_play, b_play, need, match_rng,
                     envs=envs, max_decisions=max_decisions,
                     team_pool=team_pool, threads=threads, paired=paired,
-                    cts=cts,
+                    cts=a_cts, opp_cts=b_cts,
                 )
                 if swapped:
                     self.record(pa.name, pb.name, r["losses"], r["wins"], r["draws"], r["panics"])
@@ -327,6 +342,8 @@ class TournamentLedger:
 
         return {
             "teams": self.teams,
+            "cts": self.cts,
+            "greedy": self.greedy,
             "anchor": self.anchor,
             "anchor_elo": self.anchor_elo,
             "updated_at": self.updated_at,
@@ -354,6 +371,8 @@ class TournamentLedger:
             teams=data.get("teams", "meta"),
             anchor=data.get("anchor", "random"),
             anchor_elo=float(data.get("anchor_elo", 1000.0)),
+            cts=data.get("cts"),
+            greedy=data.get("greedy"),
         )
         for s in data.get("standings", []):
             led.participants[s["name"]] = {
@@ -458,8 +477,8 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--greedy", action="store_true")
     ap.add_argument("--loops", type=int, default=0, help="Override loops for transformer checkpoints (0=default)")
-    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=False,
-                    help="Run all round-robin matches under Closed Team Sheet masking")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="Override Closed Team Sheet masking (default: auto-detect per checkpoint)")
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--out", type=Path, default=None, help="Output tournament.json path (defaults to <run-dir>/tournament.json)")
     ap.add_argument("--seed", type=int, default=1)
@@ -496,7 +515,26 @@ def main() -> None:
         ap.error("Need at least 2 participants (pass checkpoints, --run-dir, or --baselines)")
 
     out_path = args.out or (args.run_dir / "tournament.json" if args.run_dir else None)
-    ledger = TournamentLedger.load(out_path) if (out_path and out_path.is_file()) else TournamentLedger(teams=args.teams)
+    if out_path and out_path.is_file():
+        ledger = TournamentLedger.load(out_path)
+        mismatches: list[str] = []
+        if ledger.teams != args.teams:
+            mismatches.append(f"teams: cached={ledger.teams!r} vs requested={args.teams!r}")
+        if ledger.cts is not None and args.cts is not None and ledger.cts != args.cts:
+            mismatches.append(f"cts: cached={ledger.cts!r} vs requested={args.cts!r}")
+        if ledger.greedy is not None and ledger.greedy != args.greedy:
+            mismatches.append(f"greedy: cached={ledger.greedy!r} vs requested={args.greedy!r}")
+        if mismatches:
+            raise SystemExit(
+                f"Refusing to mix incompatible tournament ledger {out_path} ({'; '.join(mismatches)}). "
+                "Pass a different --out path or remove the existing ledger."
+            )
+        if ledger.cts is None:
+            ledger.cts = args.cts
+        if ledger.greedy is None:
+            ledger.greedy = args.greedy
+    else:
+        ledger = TournamentLedger(teams=args.teams, cts=args.cts, greedy=args.greedy)
     team_pool, _ = build_team_pool(args.teams, rng)
 
     print(f"Running round-robin across {len(participants)} participants ({args.battles} battles/pair, teams={args.teams})...",

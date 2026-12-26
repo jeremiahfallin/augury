@@ -48,7 +48,7 @@ from .bring_value import load_bring_model
 from .engine import PROJECT_DIR, active_format_id, active_regulation_dir, engine_commit, regulation_vocab
 from .features import TEAM_SIZE, check_engine
 from .structured import check_structured_engine
-from .teams import build_species_overrides_list, build_team_pool
+from .teams import build_team_pool
 
 
 @dataclass(slots=True)
@@ -454,9 +454,9 @@ def evaluate_species(
             opp_label = Path(opp_spec).name
 
     rng = random.Random(seed)
+    torch.manual_seed(seed)
     pool, _ = build_team_pool(teams, rng)
     n_envs = min(envs, max(1, battles))
-    species_overrides = build_species_overrides_list(n_envs, rng, 0.0) if False else None
 
     if builtin_opp is not None:
         arena = Arena(
@@ -466,7 +466,6 @@ def evaluate_species(
             max_decisions=max_decisions,
             total=battles,
             team_pool=pool,
-            species_overrides=species_overrides,
             builtin_opponent=builtin_opp,
             learner=player_a,
             threads=threads,
@@ -486,7 +485,6 @@ def evaluate_species(
             max_decisions=max_decisions,
             total=battles,
             team_pool=pool,
-            species_overrides=species_overrides,
             threads=threads,
             paired_matchups=not is_selfplay,
             cts=cts,
@@ -499,10 +497,13 @@ def evaluate_species(
     panics = 0
 
     while arena.running:
-        # Grab structured observation BEFORE stepping (always available via _ensure_structured)
-        s_all = arena._ensure_structured()
-        mon_ids_all = s_all.mon_ids.copy()
-        extra_all = s_all.extra.copy()
+        # For non-structured (flat MLP) agents, snapshot structured obs only on Team Preview rounds.
+        tp_mon_ids: np.ndarray | None = None
+        tp_extra: np.ndarray | None = None
+        if not player_a.needs_structured and (arena.obs[:, REQUEST_STATE] == TEAM_PREVIEW).any():
+            s_all = arena._ensure_structured()
+            tp_mon_ids = s_all.mon_ids.copy()
+            tp_extra = s_all.extra.copy()
 
         acted, finished = arena.round()
         rd = acted.get(player_a)
@@ -516,8 +517,13 @@ def evaluate_species(
                     req_state = int(rd.obs[pos, REQUEST_STATE])
                     v = float(vals[pos])
                     if req_state == TEAM_PREVIEW:
-                        m_row = mon_ids_all[slot]
-                        e_row = extra_all[slot]
+                        if rd.struct is not None:
+                            m_row = rd.struct.mon_ids[pos]
+                            e_row = rd.struct.extra[pos]
+                        else:
+                            assert tp_mon_ids is not None and tp_extra is not None
+                            m_row = tp_mon_ids[slot]
+                            e_row = tp_extra[slot]
                         own_sp = tuple(int(m_row[j, 0]) for j in range(TEAM_SIZE) if int(m_row[j, 0]) > 0)
                         foe_sp = tuple(int(m_row[TEAM_SIZE + j, 0]) for j in range(TEAM_SIZE) if int(m_row[TEAM_SIZE + j, 0]) > 0)
                         chosen_idx = int(rd.actions[pos])

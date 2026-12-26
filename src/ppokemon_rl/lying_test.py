@@ -70,7 +70,20 @@ def _swap_species_structured(
         offsets = rng.integers(1, n_sp - 1, size=sp.shape, dtype=np.int32)
         swapped = ((sp - 1 + offsets) % (n_sp - 1)) + 1
         ids[:, row_slice, 0] = np.where(mask, swapped, sp)
-    return StructuredObs(obs.field, ids, obs.mon_feats, obs.history, obs.extra)
+    hist = obs.history.copy()
+    if n_sp > 2:
+        # Also swap Mega Evolution species IDs in history[..., 4] (`kind == 4`) for affected rows.
+        h_mega = (hist[..., 0] == 4) & (hist[..., 4] > 0)
+        if mode == "own":
+            h_mega &= (hist[..., 2] >= 0) & (hist[..., 2] < 6)
+        elif mode == "foe":
+            h_mega &= (hist[..., 2] >= 6) & (hist[..., 2] < 12)
+        if h_mega.any():
+            h_sp = hist[..., 4]
+            h_off = rng.integers(1, n_sp - 1, size=h_sp.shape, dtype=np.int32)
+            h_sw = ((h_sp - 1 + h_off) % (n_sp - 1)) + 1
+            hist[..., 4] = np.where(h_mega, h_sw, h_sp)
+    return StructuredObs(obs.field, ids, obs.mon_feats, hist, obs.extra)
 
 
 def _swap_species_flat(
@@ -227,6 +240,10 @@ def collect_probe_positions(
                 acts[s] = int(rng.choices(range(len(ch)), weights=probs, k=1)[0])
             env.step_actions(acts[0], acts[1])
 
+    if not flat_rows:
+        raise RuntimeError(
+            f"collect_probe_positions collected 0 move positions (requested n_positions={n_positions})"
+        )
     flat_arr = np.stack(flat_rows, axis=0)
     struct_arr = StructuredObs.stack(struct_rows) if struct_rows else None
     return struct_arr, flat_arr, comps_rows

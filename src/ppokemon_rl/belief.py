@@ -212,6 +212,25 @@ _PINCH_TYPE_ABILITIES = {
 }
 
 
+_CTS_DMG_ABILITIES = (
+    _COMPLEX_ATK_ABILITIES
+    | _COMPLEX_DEF_ABILITIES
+    | frozenset({"hugepower", "purepower", "adaptability", "thickfat"})
+    | frozenset(_PINCH_TYPE_ABILITIES.keys())
+)
+_CTS_PRIO_ABILITIES = frozenset({"prankster", "triage", "galewings"}) | _WEIRD_SPEED_ABILITIES
+_CTS_SPEED_ABILITIES = _SPEED_DOUBLING_ABILITIES | frozenset({"quickfeet"}) | _WEIRD_SPEED_ABILITIES
+
+
+def _legal_abilities_for_species(species: str) -> frozenset[str]:
+    sp_n = _norm(species)
+    if not sp_n:
+        return frozenset()
+    from .cts import cts_dex_maps
+
+    return frozenset(cts_dex_maps().legal_abilities_by_species.get(sp_n, ()))
+
+
 def _norm(s: Any) -> str:
     if not s:
         return ""
@@ -502,7 +521,11 @@ def _infer_offense_profile(base_stats: tuple[int, ...], moves: list[str]) -> tup
                 n_high_bp += 1
 
     atk_bs, spa_bs = base_stats[1], base_stats[3]
-    if n_phys > 0 and n_spec == 0:
+    if not moves:
+        # Closed Team Sheet (no moves revealed yet): do NOT classify as pure support!
+        off_stat, dump_stat = ("atk", "spa") if atk_bs >= spa_bs else ("spa", "atk")
+        off_mode = "unknown"
+    elif n_phys > 0 and n_spec == 0:
         off_stat, dump_stat = "atk", "spa"
         off_mode = "support" if (n_high_bp == 0 and max_phys_bp <= 60) else "phys"
     elif n_spec > 0 and n_phys == 0:
@@ -719,8 +742,20 @@ def build_candidate_pool_and_prior(
             else:
                 s -= 1.5
 
-        # 3. Moveset role signals (support vs pure attacker vs setup)
-        if off_mode == "support" or (n_support >= 2 and n_high_bp <= 1):
+        # 3. Moveset role signals (support vs pure attacker vs setup vs CTS-unknown)
+        if off_mode == "unknown":
+            # No moves revealed yet (CTS Turn 0): use a neutral base-stat-driven prior instead of
+            # penalizing offensive spreads.
+            off_bs = max(int(base_stats[1]), int(base_stats[3]))
+            if off_bs >= 100 and not is_bulky_item:
+                if off_sp >= 18:
+                    s += 0.9
+                elif off_sp == 0:
+                    s -= 0.9
+            elif off_bs <= 75:
+                if hp_sp >= 16:
+                    s += 0.5
+        elif off_mode == "support" or (n_support >= 2 and n_high_bp <= 1):
             if off_sp == 0:
                 s += 1.4
             elif off_sp <= 14:
@@ -749,7 +784,7 @@ def build_candidate_pool_and_prior(
 
 @dataclass
 class MonBelief:
-    """Bayesian posterior over `candidates` for one opposing OTS Pokémon (`teamIndex 0..5`)."""
+    """Bayesian posterior over `candidates` for one opposing OTS/CTS Pokémon (`teamIndex 0..5`)."""
     team_index: int
     species: str
     candidates: list[CandidateSpread]
@@ -758,6 +793,15 @@ class MonBelief:
     damage_updates: int = 0
     spe_lb: int = 0  # diagnostic lower bound on unboosted raw Speed (from speed-order observations)
     spe_ub: int = 9999  # diagnostic upper bound on unboosted raw Speed
+    prior_log_weights: np.ndarray | None = None
+    likelihood_log_weights: np.ndarray | None = None
+    prior_sig: tuple[Any, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.prior_log_weights is None:
+            self.prior_log_weights = self.log_weights.copy()
+        if self.likelihood_log_weights is None:
+            self.likelihood_log_weights = np.zeros_like(self.log_weights, dtype=np.float64)
 
     @property
     def probs(self) -> np.ndarray:
@@ -772,16 +816,52 @@ class MonBelief:
         p = self.probs
         return float(-np.sum(p * np.log(np.maximum(p, 1e-12))))
 
-    def update_log_likelihood(self, ll: np.ndarray, *, kind: str) -> None:
-        self.log_weights = self.log_weights + ll
-        self.log_weights -= float(np.max(self.log_weights))
-        p = np.exp(self.log_weights)
+    def _recompute_posterior(self) -> None:
+        assert self.prior_log_weights is not None and self.likelihood_log_weights is not None
+        comb = self.prior_log_weights + self.likelihood_log_weights
+        comb -= float(np.max(comb))
+        p = np.exp(comb)
         p /= float(p.sum())
         self.log_weights = np.log(np.maximum(p, 1e-12))
+
+    def update_log_likelihood(self, ll: np.ndarray, *, kind: str) -> None:
+        assert self.likelihood_log_weights is not None
+        self.likelihood_log_weights = self.likelihood_log_weights + ll
+        self.likelihood_log_weights -= float(np.max(self.likelihood_log_weights))
+        self._recompute_posterior()
         if kind == "speed":
             self.speed_updates += 1
         elif kind == "damage":
             self.damage_updates += 1
+
+    def refresh_prior(
+        self,
+        new_cands: list[CandidateSpread],
+        new_prior_lw: np.ndarray,
+        new_sig: tuple[Any, ...],
+    ) -> None:
+        """Update the OTS/CTS prior as new items/abilities/moves are revealed, preserving
+        accumulated speed & damage log-likelihoods."""
+        assert self.likelihood_log_weights is not None
+        if len(new_cands) == len(self.candidates) and all(
+            (a.evs, a.plus, a.minus) == (b.evs, b.plus, b.minus)
+            for a, b in zip(new_cands, self.candidates)
+        ):
+            mapped_ll = self.likelihood_log_weights
+        else:
+            old_ll_by_key = {
+                (c.evs, c.plus, c.minus): float(self.likelihood_log_weights[i])
+                for i, c in enumerate(self.candidates)
+            }
+            mapped_ll = np.array(
+                [old_ll_by_key.get((c.evs, c.plus, c.minus), 0.0) for c in new_cands],
+                dtype=np.float64,
+            )
+            self.candidates = new_cands
+        self.prior_log_weights = new_prior_lw.copy()
+        self.likelihood_log_weights = mapped_ll
+        self.prior_sig = new_sig
+        self._recompute_posterior()
 
 
 def _parse_hp_pct(cond: str) -> int | None:
@@ -1052,17 +1132,31 @@ class SpreadBeliefTracker:
         return (str(env.seed), int(side))
 
     def _ensure_mon_belief(self, fm: dict[str, Any], *, team_has_tr: bool) -> None:
-        """Lazily initialize `MonBelief` for one `known=True` public OTS foe entry."""
+        """Lazily initialize (or refresh under CTS reveals) `MonBelief` for one `known=True` foe."""
         if not fm.get("known"):
             return
         ti = int(fm.get("teamIndex", -1))
-        if ti < 0 or ti in self._beliefs:
+        if ti < 0:
             return
-        bs_raw = fm.get("baseStats") or [80, 80, 80, 80, 80, 80]
-        bs = tuple(int(x) for x in bs_raw[:6])
         item = fm.get("item") or ""
         ability = fm.get("ability") or fm.get("currentAbility") or ""
         moves = list(fm.get("moves") or [])
+        sig = (_norm(item), _norm(ability), tuple(sorted(_norm(m) for m in moves if _norm(m))), bool(team_has_tr))
+        existing = self._beliefs.get(ti)
+        if existing is not None:
+            if not self._cts_mode or existing.prior_sig == sig:
+                return
+            bs_raw = fm.get("baseStats") or [80, 80, 80, 80, 80, 80]
+            bs = tuple(int(x) for x in bs_raw[:6])
+            for mv in moves:
+                _lookup_move_by_name(mv)
+            new_cands, new_log_w = build_candidate_pool_and_prior(
+                bs, item, ability, moves, team_has_tr=team_has_tr,
+            )
+            existing.refresh_prior(new_cands, new_log_w, sig)
+            return
+        bs_raw = fm.get("baseStats") or [80, 80, 80, 80, 80, 80]
+        bs = tuple(int(x) for x in bs_raw[:6])
         for mv in moves:
             _lookup_move_by_name(mv)
         cands, log_w = build_candidate_pool_and_prior(
@@ -1073,6 +1167,7 @@ class SpreadBeliefTracker:
             species=str(fm.get("species") or ""),
             candidates=cands,
             log_weights=log_w,
+            prior_sig=sig,
         )
 
     def _init_battle(self, obs: dict[str, Any], sig: tuple[Any, ...]) -> None:
@@ -1206,7 +1301,14 @@ class SpreadBeliefTracker:
         if self._battle_sig != sig or (self._prev is not None and turn < self._prev.turn):
             self._init_battle(obs, sig)
         else:
-            # Lazily initialize any newly revealed foe (e.g. if observe() started after Team Preview)
+            if self._cts_mode and not getattr(self, "_team_has_tr", False):
+                self._team_has_tr = any(
+                    _norm(mv) == "trickroom"
+                    for fm in obs["foe"]["pokemon"]
+                    if fm.get("known")
+                    for mv in (fm.get("moves") or [])
+                )
+            # Lazily initialize any newly revealed foe (and refresh CTS priors on new reveals)
             for fm in obs["foe"]["pokemon"]:
                 self._ensure_mon_belief(fm, team_has_tr=getattr(self, "_team_has_tr", False))
 
@@ -1223,10 +1325,21 @@ class SpreadBeliefTracker:
         elif self._prev is None or curr.turn > self._prev.turn:
             self._prev = curr
 
-    def _effective_priority(self, info: _MoveInfo, mon: dict[str, Any], terrain: str) -> int | None:
+    def _effective_priority(
+        self, info: _MoveInfo, mon: dict[str, Any], terrain: str, *, is_foe: bool = False
+    ) -> int | None:
         """Compute move priority; returns `None` if an ambiguous ability could shift priority."""
         prio = info.prio
         ab = _norm(mon.get("ability"))
+        if is_foe and self._cts_mode and not ab:
+            legal_abs = _legal_abilities_for_species(str(mon.get("species") or ""))
+            if (
+                ("prankster" in legal_abs and info.cat == 2)
+                or ("triage" in legal_abs and info.heal > 0)
+                or ("galewings" in legal_abs and info.move_type == "Flying")
+                or bool(legal_abs & _WEIRD_SPEED_ABILITIES)
+            ):
+                return None
         if ab == "prankster" and info.cat == 2:
             prio += 1
         elif ab == "triage" and info.heal > 0:
@@ -1261,8 +1374,8 @@ class SpreadBeliefTracker:
         foe_tw_now = prev.foe_tailwind
         speed_dirty = False  # set True once a mid-turn speed/weather/TR/Tailwind change occurs
 
-        moves_exec: list[tuple[int, int, int, _MoveInfo, int, bool]] = []
-        # (side_rel, actor_ti, target_ti, move_info, eff_prio, speed_clean_at_exec)
+        moves_exec: list[tuple[int, int, int, _MoveInfo, int, bool, tuple[str, str, bool, bool, bool]]] = []
+        # (side_rel, actor_ti, target_ti, move_info, eff_prio, speed_clean_at_exec, field_snap)
         items_consumed: set[tuple[int, int]] = set()
         switched_in: set[tuple[int, int]] = set()
         fainted: set[tuple[int, int]] = set()
@@ -1308,24 +1421,25 @@ class SpreadBeliefTracker:
                 if mon_d is None or not mon_d.get("active"):
                     # Mon switched in mid-turn (e.g. after faint? shouldn't move) -> skip
                     continue
-                prio = self._effective_priority(info, mon_d, terrain_now)
+                prio = self._effective_priority(info, mon_d, terrain_now, is_foe=(side_rel == 1))
                 # The move itself executes at start-of-turn speed (unless `afteryou`/`quash` already shifted order).
                 clean = (not speed_dirty) and (prio is not None) and (info.name not in ("afteryou", "quash"))
-                moves_exec.append((side_rel, actor_ti, target_ti, info, prio if prio is not None else -99, clean))
+                field_snap = (weather_now, terrain_now, tr_now, own_tw_now, foe_tw_now)
+                moves_exec.append((side_rel, actor_ti, target_ti, info, prio if prio is not None else -99, clean, field_snap))
                 # Only moves that alter OTHER active mons' speed/order mid-turn dirty subsequent pairs this turn.
                 if info.name in _TURN_ORDER_DISRUPT_MOVES:
                     speed_dirty = True
 
         # 2. Exact Move-Order Speed Updates
-        # Compare every cross-side pair (idx_a < idx_b) where both are clean & same priority.
+        # Compare every cross-side pair (idx_a < idx_b) where both are clean, same priority, & same field snapshot.
         seen_pairs: set[tuple[int, int]] = set()
         for i in range(len(moves_exec)):
-            s_a, ti_a, _, _, p_a, clean_a = moves_exec[i]
+            s_a, ti_a, _, _, p_a, clean_a, snap_a = moves_exec[i]
             if not clean_a:
                 continue
             for j in range(i + 1, len(moves_exec)):
-                s_b, ti_b, _, _, p_b, clean_b = moves_exec[j]
-                if not clean_b or s_a == s_b or p_a != p_b:
+                s_b, ti_b, _, _, p_b, clean_b, snap_b = moves_exec[j]
+                if not clean_b or s_a == s_b or p_a != p_b or snap_a != snap_b:
                     continue
                 # Ensure neither mon switched in mid-turn
                 if (s_a, ti_a) in switched_in or (s_b, ti_b) in switched_in:
@@ -1336,6 +1450,7 @@ class SpreadBeliefTracker:
                     continue
                 seen_pairs.add((own_ti, foe_ti))
 
+                w_snap, t_snap, tr_snap, own_tw_snap, foe_tw_snap = snap_a
                 foe_moved_first = (s_a == 1)
                 self._update_speed_pair(
                     prev=prev,
@@ -1345,11 +1460,11 @@ class SpreadBeliefTracker:
                     foe_moved_first=foe_moved_first,
                     foe_megaed=((1, foe_ti) in megas_this_turn),
                     own_megaed=((0, own_ti) in megas_this_turn),
-                    weather=weather_now,
-                    terrain=terrain_now,
-                    trick_room=tr_now,
-                    own_tw=own_tw_now,
-                    foe_tw=foe_tw_now,
+                    weather=w_snap,
+                    terrain=t_snap,
+                    trick_room=tr_snap,
+                    own_tw=own_tw_snap,
+                    foe_tw=foe_tw_snap,
                 )
 
         # 3. Clean Single-Hit Damage-Range Updates
@@ -1396,8 +1511,30 @@ class SpreadBeliefTracker:
             tailwind=own_tw,
         )
 
+        # Under CTS, guard against unrevealed speed-modifying abilities (e.g. Chlorophyll/Swift Swim)
+        # and soften mismatch penalties while foe's item is hidden (Choice Scarf / Iron Ball).
+        cts_hidden_item = False
+        if self._cts_mode:
+            if not foe_prev.get("ability"):
+                legal_abs = _legal_abilities_for_species(str(foe_prev.get("species") or ""))
+                w_n = _norm(weather)
+                t_n = _norm(terrain)
+                if (
+                    ("chlorophyll" in legal_abs and w_n in ("sunnyday", "desolateland"))
+                    or ("swiftswim" in legal_abs and w_n in ("raindance", "primordialsea"))
+                    or ("sandrush" in legal_abs and w_n == "sandstorm")
+                    or ("slushrush" in legal_abs and w_n in ("snow", "snowscape", "hail"))
+                    or ("surgesurfer" in legal_abs and t_n == "electricterrain")
+                    or ("unburden" in legal_abs and bool(foe_prev.get("itemGone")))
+                    or ("quickfeet" in legal_abs and bool(_norm(foe_prev.get("status"))))
+                    or bool(legal_abs & _WEIRD_SPEED_ABILITIES)
+                ):
+                    return
+            cts_hidden_item = (not foe_prev.get("item")) and (not foe_prev.get("itemGone"))
+
         # Under Trick Room, moving first means LOWER effective Speed!
         foe_faster = (not foe_moved_first) if trick_room else foe_moved_first
+        mismatch_ll = math.log(0.25) if cts_hidden_item else math.log(0.02)
 
         ll = np.zeros(len(belief.candidates), dtype=np.float64)
         foe_spe_boost = int(foe_prev["boosts"].get("spe", 0))
@@ -1429,21 +1566,22 @@ class SpreadBeliefTracker:
                 min_consistent_raw = min(min_consistent_raw, raw_spe)
                 max_consistent_raw = max(max_consistent_raw, raw_spe)
             else:
-                ll[idx] = math.log(0.02)
+                ll[idx] = mismatch_ll
 
         # Only apply if informative (at least one candidate consistent and not all equal)
         if any_consistent and float(ll.max() - ll.min()) > 1e-6:
             belief.update_log_likelihood(ll, kind="speed")
-            if foe_faster:
-                belief.spe_lb = max(belief.spe_lb, min_consistent_raw)
-            else:
-                belief.spe_ub = min(belief.spe_ub, max_consistent_raw)
+            if not cts_hidden_item:
+                if foe_faster:
+                    belief.spe_lb = max(belief.spe_lb, min_consistent_raw)
+                else:
+                    belief.spe_ub = min(belief.spe_ub, max_consistent_raw)
 
     def _update_damage_turn(
         self,
         prev: _TurnSnapshot,
         curr: _TurnSnapshot,
-        moves_exec: list[tuple[int, int, int, _MoveInfo, int, bool]],
+        moves_exec: list[tuple[int, int, int, _MoveInfo, int, bool, tuple[str, str, bool, bool, bool]]],
         items_consumed: set[tuple[int, int]],
         switched_in: set[tuple[int, int]],
         fainted: set[tuple[int, int]],
@@ -1456,11 +1594,12 @@ class SpreadBeliefTracker:
         # Track whether a mon used Protect/Detect/Wide Guard or a self-recoil/heal move this turn
         protected: set[tuple[int, int]] = set()
         self_hp_changed: set[tuple[int, int]] = set()
-        incoming: dict[tuple[int, int], list[tuple[int, int, _MoveInfo, int]]] = {}
-        # (def_side, def_ti) -> list of (atk_side, atk_ti, move_info, n_targets)
+        incoming: dict[tuple[int, int], list[tuple[int, int, _MoveInfo, int, str, str]]] = {}
+        # (def_side, def_ti) -> list of (atk_side, atk_ti, move_info, n_targets, weather_at_exec, terrain_at_exec)
 
-        untargeted_foe_singles: list[tuple[int, _MoveInfo]] = []
-        for side_rel, actor_ti, target_ti, info, _, _ in moves_exec:
+        untargeted_foe_singles: list[tuple[int, _MoveInfo, str, str]] = []
+        for side_rel, actor_ti, target_ti, info, _, _, field_snap in moves_exec:
+            w_exec, t_exec = field_snap[0], field_snap[1]
             if info.name in ("protect", "detect", "spikyshield", "kingsshield", "banefulbunker", "silktrap", "burningbulwark", "endure", "substitute", "wideguard", "quickguard"):
                 protected.add((side_rel, actor_ti))
             if info.recoil > 0 or info.drain > 0 or info.heal > 0:
@@ -1478,19 +1617,19 @@ class SpreadBeliefTracker:
                 tgts = [(opp_side, ti) for ti in opp_active_list]
                 n_t = len(tgts)
                 for key in tgts:
-                    incoming.setdefault(key, []).append((side_rel, actor_ti, info, n_t))
+                    incoming.setdefault(key, []).append((side_rel, actor_ti, info, n_t, w_exec, t_exec))
             elif info.target == _TGT_ALL_ADJACENT:
                 own_allies = [(side_rel, ti) for ti in (own_active if side_rel == 0 else foe_active) if ti != actor_ti]
                 tgts = [(opp_side, ti) for ti in opp_active_list] + own_allies
                 n_t = len(tgts)
                 for key in tgts:
-                    incoming.setdefault(key, []).append((side_rel, actor_ti, info, n_t))
+                    incoming.setdefault(key, []).append((side_rel, actor_ti, info, n_t, w_exec, t_exec))
             elif 0 <= target_ti < 6:
-                incoming.setdefault((opp_side, target_ti), []).append((side_rel, actor_ti, info, 1))
+                incoming.setdefault((opp_side, target_ti), []).append((side_rel, actor_ti, info, 1, w_exec, t_exec))
             elif side_rel == 1:
                 # Early in a battle (when fewer than 6 foes have been seen), R17's foe-side target
                 # projection may emit -1 for our own mon; record for unambiguous attribution below.
-                untargeted_foe_singles.append((actor_ti, info))
+                untargeted_foe_singles.append((actor_ti, info, w_exec, t_exec))
 
         if len(untargeted_foe_singles) == 1:
             # Unambiguous single foe attack hitting our side: match to the unique damaged active mon
@@ -1504,18 +1643,19 @@ class SpreadBeliefTracker:
                 and (0, ti) not in incoming
             ]
             if len(damaged_own) == 1:
-                a_ti, a_info = untargeted_foe_singles[0]
-                incoming.setdefault((0, damaged_own[0]), []).append((1, a_ti, a_info, 1))
+                a_ti, a_info, w_ex, t_ex = untargeted_foe_singles[0]
+                incoming.setdefault((0, damaged_own[0]), []).append((1, a_ti, a_info, 1, w_ex, t_ex))
 
-        # Residual damage/healing hazards at end of turn -> skip affected mons
-        weather_chip = _norm(curr.weather) == "sandstorm"
-        grassy_heal = _norm(curr.terrain) == "grassyterrain"
+        # Residual damage/healing hazards at end of turn -> skip if active on EITHER prev or curr
+        # (e.g. Sandstorm / Grassy Terrain expiring at end-of-turn still ticked before expiring).
+        weather_chip = (_norm(prev.weather) == "sandstorm") or (_norm(curr.weather) == "sandstorm")
+        grassy_heal = (_norm(prev.terrain) == "grassyterrain") or (_norm(curr.terrain) == "grassyterrain")
 
         for (def_side, def_ti), hits in incoming.items():
             # Require EXACTLY ONE damaging hit on a mon that stayed in, survived, didn't protect/heal/consume berry
             if len(hits) != 1:
                 continue
-            atk_side, atk_ti, info, n_targets = hits[0]
+            atk_side, atk_ti, info, n_targets, w_exec, t_exec = hits[0]
             if atk_side == def_side:
                 continue
             if info.multihit or info.ohko or info.name in _VARIABLE_OR_SPECIAL_DMG_MOVES:
@@ -1535,11 +1675,15 @@ class SpreadBeliefTracker:
                 continue
 
             # Under CTS, skip damage-range filtering when the opposing mon's item is still hidden
-            # (an unrevealed Choice Band/Specs, Life Orb, Assault Vest, or Leftovers could skew it).
+            # OR when its ability is hidden and its legal abilities include any damage modifier.
             if self._cts_mode:
                 foe_m = atk_prev if atk_side == 1 else def_prev
                 if not foe_m.get("item") and not foe_m.get("itemGone"):
                     continue
+                if not foe_m.get("ability"):
+                    legal_abs = _legal_abilities_for_species(str(foe_m.get("species") or ""))
+                    if legal_abs & _CTS_DMG_ABILITIES:
+                        continue
 
             # Skip residual-HP items (Leftovers/Black Sludge heal every turn); Sitrus Berry & Focus Sash
             # only alter HP when consumed, which is already guarded by `items_consumed` and `itemGone`!
@@ -1598,8 +1742,8 @@ class SpreadBeliefTracker:
                         atk_ability=atk_curr["ability"] if (1, atk_ti) in megas_this_turn else atk_prev["ability"],
                         def_ability=def_curr["ability"] if (0, def_ti) in megas_this_turn else def_prev["ability"],
                         atk_status=atk_prev["status"],
-                        weather=prev.weather,
-                        terrain=prev.terrain,
+                        weather=w_exec,
+                        terrain=t_exec,
                         def_screen=screen,
                     )
                     if rng is None:
@@ -1664,8 +1808,8 @@ class SpreadBeliefTracker:
                         atk_ability=atk_curr["ability"] if (0, atk_ti) in megas_this_turn else atk_prev["ability"],
                         def_ability=def_curr["ability"] if (1, def_ti) in megas_this_turn else def_prev["ability"],
                         atk_status=atk_prev["status"],
-                        weather=prev.weather,
-                        terrain=prev.terrain,
+                        weather=w_exec,
+                        terrain=t_exec,
                         def_screen=screen,
                     )
                     if rng is None:
@@ -1718,15 +1862,22 @@ class SpreadBeliefTracker:
             if n_worlds == 1:
                 continue
 
-            # For remaining worlds: if MAP doesn't already hold >= 92% mass, sample from the
-            # remaining posterior mass so World 1+ explores genuine uncertainty!
+            # Remaining worlds: World 0 already accounts for 1/n_worlds of uniform weight on `map_idx`.
+            # Subtract that share from `probs[map_idx]` so the overall distribution across all
+            # `n_worlds` remains unbiased for W > 2 while keeping W = 2 MAP + alternative exploration.
             rem = probs.copy()
-            rem_mass = 1.0 - float(probs[map_idx])
-            if rem_mass > 0.08:
-                rem[map_idx] = 0.0
-                rem /= float(rem.sum())
+            if n_worlds == 2:
+                rem_mass = 1.0 - float(probs[map_idx])
+                if rem_mass > 0.08:
+                    rem[map_idx] = 0.0
+                    rem /= float(rem.sum())
             else:
-                rem = probs
+                rem[map_idx] = max(0.0, float(probs[map_idx]) - 1.0 / float(n_worlds))
+                rem_sum = float(rem.sum())
+                if rem_sum > 1e-12:
+                    rem /= rem_sum
+                else:
+                    rem = probs
 
             cdf = np.cumsum(rem)
             cdf[-1] = 1.0

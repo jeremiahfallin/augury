@@ -127,6 +127,8 @@ def match_rng(seed: int, pool: str, opponent: str) -> random.Random:
 def average(results: list[dict]) -> tuple[float, float]:
     """Mean win rate over opponents (each counts the same) and its 95% interval."""
     n = len(results)
+    if n == 0:
+        return float("nan"), float("nan")
     return sum(r["win_rate"] for r in results) / n, math.sqrt(sum(r["ci95"] ** 2 for r in results)) / n
 
 

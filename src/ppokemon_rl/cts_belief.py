@@ -563,13 +563,14 @@ class CTSBeliefTransformer(nn.Module):
                 continue
             ti = int(pm.get("teamIndex", 0))
             ri, ra, rm_ids = tracker.revealed_for_team_index(ti)
+            if 0 < ri < item_v:
+                pre_used_items.add(ri)
+                if ri in dex.mega_stone_ids:
+                    pre_has_mega = True
             if pm.get("itemGone"):
                 fixed_tok[row, 0] = 0
             elif 0 < ri < item_v:
                 fixed_tok[row, 0] = ri
-                pre_used_items.add(ri)
-                if ri in dex.mega_stone_ids:
-                    pre_has_mega = True
             if 0 < ra < ab_v:
                 fixed_tok[row, 1] = ra
             for r_idx, mid_i in enumerate(rm_ids[:4]):
@@ -941,6 +942,45 @@ def build_causal_targets(
     return gt_seq.view(b, DECODER_LEN), item_mask, ab_mask, mv_mask, obs_mon_ids
 
 
+def mask_dropped_history(
+    history: torch.Tensor,
+    orig_mon_ids: torch.Tensor,
+    dropped_mon_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Zero foe history events whose revealed move/item/ability was dropped by `reveal_drop`.
+
+    Prevents the encoder from copying dropped reveals straight out of `history[..., 4]`.
+    """
+    orig_foe = orig_mon_ids[:, 6:12, :]
+    drop_foe = dropped_mon_ids[:, 6:12, :]
+    dropped_it = torch.where((orig_foe[:, :, 1] > 0) & (drop_foe[:, :, 1] == 0), orig_foe[:, :, 1], 0)
+    dropped_ab = torch.where((orig_foe[:, :, 2] > 0) & (drop_foe[:, :, 2] == 0), orig_foe[:, :, 2], 0)
+    dropped_mv = torch.where((orig_foe[:, :, 3:7] > 0) & (drop_foe[:, :, 3:7] == 0), orig_foe[:, :, 3:7], 0)
+    if not (dropped_it.any() or dropped_ab.any() or dropped_mv.any()):
+        return history
+
+    out = history.clone()
+    h_kind = out[..., 0]
+    h_side = out[..., 1]
+    h_actor = out[..., 2]
+    h_arg = out[..., 4]
+    is_foe = (h_side == 1) & (h_actor >= 6) & (h_actor < 12)
+    foe_j = (h_actor - 6).clamp(0, TEAM_SIZE - 1)  # [B, H]
+
+    d_it_at = torch.gather(dropped_it, 1, foe_j)
+    d_ab_at = torch.gather(dropped_ab, 1, foe_j)
+    d_mv_at = torch.gather(dropped_mv, 1, foe_j.unsqueeze(-1).expand(-1, -1, 4))  # [B, H, 4]
+
+    kill_mv = is_foe & (h_kind == 1) & (h_arg > 0) & (d_mv_at == h_arg.unsqueeze(-1)).any(dim=-1)
+    kill_it = is_foe & (h_kind == 10) & (h_arg > 0) & (d_it_at == h_arg)
+    kill_ab = is_foe & (h_kind == 11) & (h_arg > 0) & (d_ab_at == h_arg)
+    kill_mg = is_foe & (h_kind == 4) & ((d_it_at > 0) | (d_ab_at > 0))
+    kill = kill_mv | kill_it | kill_ab | kill_mg
+    if kill.any():
+        out = out.masked_fill(kill.unsqueeze(-1), 0)
+    return out
+
+
 def belief_loss(
     item_logits: torch.Tensor,
     ab_logits: torch.Tensor,
@@ -1173,9 +1213,16 @@ def evaluate_belief(
             ab_ok3 += int((top3 == tgt.unsqueeze(-1)).any(dim=-1).sum().item())
             ab_tot += int(tgt.numel())
         if mv_m.any():
-            # Evaluate Top-4 move recall from the first hidden move slot per mon (or slot-wise Top-4)
-            pred_m = mv_l[mv_m].float()
-            tgt_m = gt6[:, :, 2:6][mv_m]
+            # Mask previously conditioned moves 0..r-1 out of slot r (matching belief_loss).
+            gt_mv_seq = gt6[:, :, 2:6]
+            mv_v = mv_l.shape[-1]
+            prev_mask = torch.zeros(mv_l.shape, dtype=torch.bool, device=mv_l.device)
+            for r in range(1, 4):
+                for p in range(r):
+                    pid = gt_mv_seq[:, :, p : p + 1]
+                    prev_mask[:, :, r, :].scatter_(-1, pid.clamp(0, mv_v - 1), pid > 0)
+            pred_m = mv_l.float().masked_fill(prev_mask, -1e9)[mv_m]
+            tgt_m = gt_mv_seq[mv_m]
             top4 = pred_m.topk(4, dim=-1).indices
             mv_hits += int((top4 == tgt_m.unsqueeze(-1)).any(dim=-1).sum().item())
             mv_tot += int(tgt_m.numel())
@@ -1263,11 +1310,14 @@ def train_belief_model(
                 mon_ids, gt_it, gt_ab, gt_mv, known,
                 permute_hidden_moves=True, reveal_drop=reveal_drop, generator=gen,
             )
+            hist_t = torch.from_numpy(data["history"][idx].astype(np.int64)).to(dev)
+            if reveal_drop > 0.0:
+                hist_t = mask_dropped_history(hist_t, mon_ids, obs_mids)
             obs = StructuredObs(
                 field=torch.from_numpy(data["field"][idx]).to(dev),
                 mon_ids=obs_mids,
                 mon_feats=mon_feats,
-                history=torch.from_numpy(data["history"][idx].astype(np.int64)).to(dev),
+                history=hist_t,
                 extra=torch.from_numpy(data["extra"][idx]).to(dev),
             )
 

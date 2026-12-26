@@ -265,12 +265,14 @@ def _run_parallel_search_eval(args: argparse.Namespace, shards: list[int], raw_a
 
         wall_s = time.perf_counter() - t0
         payloads: list[dict] = []
+        failed_workers: list[tuple[int, int]] = []
         for idx, (rc, fp) in enumerate(zip(rcs, out_files), start=1):
             if rc != 0 or not fp.is_file():
-                print(f"WARN: search eval worker {idx} exited with code {rc}", file=sys.stderr, flush=True)
+                print(f"ERROR: search eval worker {idx} exited with code {rc}", file=sys.stderr, flush=True)
+                failed_workers.append((idx, rc))
                 continue
             payloads.append(json.loads(fp.read_text(encoding="utf-8")))
-        if not payloads:
+        if failed_workers or not payloads:
             raise SystemExit(1)
 
         tag = payloads[0]["tag"]
@@ -353,6 +355,8 @@ def main() -> None:
     ap.add_argument("--search-depth2-cells", type=int, default=4, help="top d2 x d2 cells refined to depth 2")
     ap.add_argument("--search-depth2-k", type=int, default=6, help="max candidate actions per side at ply 2")
     ap.add_argument("--search-depth2-seeds", type=int, default=4, help="CRN seeds per cell at ply 2")
+    ap.add_argument("--search-depth2-children", type=int, default=0,
+                    help="non-terminal ply-1 outcomes averaged per refined depth-2 cell (0 = all, 1 = first only)")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
@@ -368,6 +372,9 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--_worker-json", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.search and (args.opp_teams or args.r05):
+        bad = [f for f, on in (("--opp-teams", bool(args.opp_teams)), ("--r05", bool(args.r05))) if on]
+        ap.error(f"{' and '.join(bad)} not supported with --search")
     if args.search:
         n_workers = args.workers if args.workers > 0 else (DEFAULT_SEARCH_WORKERS if args.battles >= 40 else 1)
         shards = split_paired_battles(args.battles, n_workers, paired=args.paired)
@@ -448,6 +455,7 @@ def main() -> None:
             depth2_cells=args.search_depth2_cells,
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,
+            depth2_children=args.search_depth2_children,
             search_preview=args.search_preview,
             bring_mode=args.bring_mode,
             bring_temp=args.bring_temp,

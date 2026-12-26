@@ -29,9 +29,10 @@ import torch
 
 from .actions import encode_env_actions
 from .agent import choice_logits, load_agent
+from .cts import SingleEnvCTSTracker
 from .features import check_engine
 from .move_style import MoveStyleCounter, format_style_table
-from .structured import StructuredObs, check_structured_engine, observe_env_structured
+from .structured import StructuredObs, check_structured_engine, inject_world_stats, observe_env_structured
 from .value_ft import MCRolloutLabeler
 
 
@@ -207,13 +208,17 @@ def _eval_side(
     *,
     loops: int | None = None,
     need_aux: bool = False,
+    struct_obs: StructuredObs | None = None,
+    opp_struct_raw: StructuredObs | None = None,
 ) -> tuple[np.ndarray, float, float, torch.Tensor | None]:
     obs_flat = np.frombuffer(env.observation_array(side), dtype=np.float32).copy()
     comps = encode_env_actions(env, side, obs_flat)
     needs_struct = bool(getattr(agent, "needs_structured", False))
+    s_obs_local = struct_obs
     if needs_struct:
-        s_obs = observe_env_structured(env, side, obs_flat)
-        obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([s_obs]).to(device)
+        if s_obs_local is None:
+            s_obs_local = observe_env_structured(env, side, obs_flat)
+        obs_t: torch.Tensor | StructuredObs = StructuredObs.stack([s_obs_local]).to(device)
     else:
         obs_t = torch.from_numpy(obs_flat[None]).to(device)
     amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -232,10 +237,17 @@ def _eval_side(
             opp_aux = None
         if val_agent is not None:
             v_needs_struct = bool(getattr(val_agent, "needs_structured", False))
-            if v_needs_struct == needs_struct:
-                v_obs = obs_t
-            elif v_needs_struct:
-                v_obs = StructuredObs.stack([observe_env_structured(env, side, obs_flat)]).to(device)
+            if v_needs_struct:
+                if s_obs_local is None:
+                    s_obs_local = observe_env_structured(env, side, obs_flat)
+                v_s_in = s_obs_local
+                if bool(getattr(val_agent, "world_stats", False)):
+                    opp_s = opp_struct_raw
+                    if opp_s is None:
+                        opp_flat = np.frombuffer(env.observation_array(1 - side), dtype=np.float32).copy()
+                        opp_s = observe_env_structured(env, 1 - side, opp_flat)
+                    v_s_in = inject_world_stats(v_s_in, opp_s)
+                v_obs: torch.Tensor | StructuredObs = StructuredObs.stack([v_s_in]).to(device)
             else:
                 v_obs = torch.from_numpy(obs_flat[None]).to(device)
             v_cal = val_agent(v_obs, aux=False, loops=loops)[1] if v_needs_struct else val_agent(v_obs, aux=False)[1]
@@ -295,6 +307,7 @@ def analyze_dir(
     show_losses: int = 5,
     seed: int = 1,
     style_only: bool = False,
+    cts: bool | None = None,
 ) -> dict[str, Any]:
     files = sorted(replay_dir.glob("*.json"))
     if not files:
@@ -302,14 +315,19 @@ def analyze_dir(
         return {}
 
     agent = val_agent = mc = None
+    use_cts = False
     dev = torch.device(device)
     if not style_only:
         check_engine()
         check_structured_engine()
         agent, _ = load_agent(checkpoint, dev)
         val_agent = load_agent(value_ckpt, dev)[0] if value_ckpt else None
+        use_cts = bool(getattr(agent, "cts", False)) if cts is None else bool(cts)
         mc = (
-            MCRolloutLabeler(agent, dev, rollouts=mc_rollouts, threads=8, loops=loops, rng=random.Random(seed))
+            MCRolloutLabeler(
+                agent, dev, rollouts=mc_rollouts, threads=8, loops=loops,
+                rng=random.Random(seed), cts=use_cts,
+            )
             if mc_rollouts > 0
             else None
         )
@@ -355,9 +373,11 @@ def analyze_dir(
         prev_v = None
         prev_turn_no = 0
         prev_env: ppk_py.Env | None = None
+        prev_cts_pair: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None = None
         peak_v = -2.0
         peak_turn = 0
         peak_env: ppk_py.Env | None = None
+        peak_cts_pair: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None = None
         min_v = 2.0
         biggest_drop = 0.0
         biggest_drop_turn = 0
@@ -366,7 +386,10 @@ def analyze_dir(
         drop_cur_v: float | None = None
         drop_prev_env: ppk_py.Env | None = None
         drop_cur_env: ppk_py.Env | None = None
+        drop_prev_cts_pair: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None = None
+        drop_cur_cts_pair: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None = None
         turn_mc_cache: dict[int, float] = {}
+        cts_pair = (SingleEnvCTSTracker(), SingleEnvCTSTracker()) if (not style_only and use_cts) else None
 
         for step_idx, ch in enumerate(rec["choices"]):
             c0, c1 = ch.get("p1"), ch.get("p2")
@@ -374,6 +397,14 @@ def analyze_dir(
             c_opp = c1 if our_side == 0 else c0
             r_me = env.request_state(our_side)
             r_opp = env.request_state(opp_side)
+
+            s_me_masked: StructuredObs | None = None
+            s_opp_masked: StructuredObs | None = None
+            if cts_pair is not None:
+                s0 = cts_pair[0].observe(env, 0)
+                s1 = cts_pair[1].observe(env, 1)
+                s_me_masked = s0 if our_side == 0 else s1
+                s_opp_masked = s1 if our_side == 0 else s0
 
             if r_me == "move":
                 our_style.record_env_choice(env, our_side, c_me)
@@ -390,11 +421,22 @@ def analyze_dir(
             elif not style_only and agent is not None and r_me == "move" and r_opp == "move":
                 my_choices = env.legal_choices(our_side)
                 opp_choices = env.legal_choices(opp_side)
+                need_world_stats = bool(val_agent is not None and getattr(val_agent, "world_stats", False))
+                raw_me = (
+                    observe_env_structured(env, our_side, np.frombuffer(env.observation_array(our_side), dtype=np.float32).copy())
+                    if need_world_stats else None
+                )
+                raw_opp = (
+                    observe_env_structured(env, opp_side, np.frombuffer(env.observation_array(opp_side), dtype=np.float32).copy())
+                    if need_world_stats else None
+                )
                 my_probs, my_vraw, my_vcal, my_aux = _eval_side(
                     agent, val_agent, env, our_side, dev, loops=loops, need_aux=True,
+                    struct_obs=s_me_masked, opp_struct_raw=raw_opp,
                 )
                 opp_probs_pol, opp_vraw, opp_vcal, _ = _eval_side(
                     agent, val_agent, env, opp_side, dev, loops=loops, need_aux=False,
+                    struct_obs=s_opp_masked, opp_struct_raw=raw_me,
                 )
                 opp_probs_blend = _eval_blend_opp(opp_probs_pol, my_aux, env, opp_side, dev)
                 sym_vcal = 0.5 * (my_vcal - opp_vcal)
@@ -413,7 +455,11 @@ def analyze_dir(
                     tp_stats["all"].append(t1_vcal)
                     tp_stats["win" if won else "loss"].append(t1_vcal)
                     if mc is not None:
-                        z0 = mc.label(env)
+                        z0 = (
+                            mc.label(env, cts0=cts_pair[0].snapshot(), cts1=cts_pair[1].snapshot())
+                            if cts_pair is not None
+                            else mc.label(env)
+                        )
                         t1_mc = z0 if our_side == 0 else -z0
                         turn_mc_cache[turn_no] = t1_mc
                         tp_mc_stats["all"].append(t1_mc)
@@ -440,6 +486,11 @@ def analyze_dir(
                     fp_ranks_by_cat.setdefault(cat, []).append(fp_r_blend)
 
                 cur_env_snap = env.clone() if (mc is not None and not won) else None
+                cur_cts_snap = (
+                    (cts_pair[0].snapshot(), cts_pair[1].snapshot())
+                    if (cur_env_snap is not None and cts_pair is not None)
+                    else None
+                )
                 dv = (sym_vcal - prev_v) if prev_v is not None else 0.0
                 if prev_v is not None and dv < biggest_drop:
                     biggest_drop = dv
@@ -449,10 +500,13 @@ def analyze_dir(
                     drop_cur_v = sym_vcal
                     drop_prev_env = prev_env
                     drop_cur_env = cur_env_snap
+                    drop_prev_cts_pair = prev_cts_pair
+                    drop_cur_cts_pair = cur_cts_snap
                 if sym_vcal > peak_v:
                     peak_v = sym_vcal
                     peak_turn = turn_no
                     peak_env = cur_env_snap
+                    peak_cts_pair = cur_cts_snap
                 min_v = min(min_v, sym_vcal)
 
                 top3_me = [(my_choices[i], round(float(my_probs[i]), 3)) for i in my_order[:3]]
@@ -490,6 +544,7 @@ def analyze_dir(
                 prev_v = sym_vcal
                 prev_turn_no = turn_no
                 prev_env = cur_env_snap
+                prev_cts_pair = cur_cts_snap
 
             env.step(c0, c1)
 
@@ -497,21 +552,29 @@ def analyze_dir(
         drop_prev_mc: float | None = None
         drop_cur_mc: float | None = None
         if not style_only and mc is not None and not won:
-            def _mc_for_turn(t_no: int, snap: ppk_py.Env | None) -> float | None:
+            def _mc_for_turn(
+                t_no: int,
+                snap: ppk_py.Env | None,
+                snap_cts: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None,
+            ) -> float | None:
                 if t_no in turn_mc_cache:
                     return turn_mc_cache[t_no]
                 if snap is None:
                     return None
-                z0 = mc.label(snap)
+                z0 = (
+                    mc.label(snap, cts0=snap_cts[0], cts1=snap_cts[1])
+                    if snap_cts is not None
+                    else mc.label(snap)
+                )
                 val = z0 if our_side == 0 else -z0
                 turn_mc_cache[t_no] = val
                 return val
 
             if peak_turn > 0 and peak_env is not None:
-                peak_mc = _mc_for_turn(peak_turn, peak_env)
+                peak_mc = _mc_for_turn(peak_turn, peak_env, peak_cts_pair)
             if biggest_drop < 0.0 and drop_prev_turn > 0 and biggest_drop_turn > 0:
-                drop_prev_mc = _mc_for_turn(drop_prev_turn, drop_prev_env)
-                drop_cur_mc = _mc_for_turn(biggest_drop_turn, drop_cur_env)
+                drop_prev_mc = _mc_for_turn(drop_prev_turn, drop_prev_env, drop_prev_cts_pair)
+                drop_cur_mc = _mc_for_turn(biggest_drop_turn, drop_cur_env, drop_cur_cts_pair)
 
             for t_entry in turns_log:
                 t_no = t_entry["turn"]
@@ -833,7 +896,9 @@ def main() -> None:
     ap.add_argument("replay_dir", help="path to directory containing saved replay JSONs (e.g. runs/.../replays)")
     ap.add_argument("--checkpoint", default="runs/xformer-exp-002/latest.pt")
     ap.add_argument("--value-ckpt", default="")
-    ap.add_argument("--loops", type=int, default=3)
+    ap.add_argument("--loops", type=int, default=0, help="override transformer recurrence loops (0 = checkpoint default)")
+    ap.add_argument("--cts", action=argparse.BooleanOptionalAction, default=None,
+                    help="override Closed Team Sheet masking (default: auto-detect from checkpoint)")
     ap.add_argument("--mc-rollouts", type=int, default=32)
     ap.add_argument("--lead-thresh", type=float, default=0.25,
                     help="V_cal / MC threshold for classifying a winning lead (default: 0.25)")
@@ -854,6 +919,7 @@ def main() -> None:
         show_losses=args.show_losses,
         seed=args.seed,
         style_only=args.style_only,
+        cts=args.cts,
     )
 
 
