@@ -9,8 +9,7 @@ from ppokemon_rl.arena import PolicyPlayer, RandomPlayer
 from ppokemon_rl.evaluate import play_match
 from ppokemon_rl.features import OBS_LEN
 from ppokemon_rl.league import League
-from ppokemon_rl.ppo import (Config, Rollout, build_training_arena, collect, load_resume,
-                             make_arena, ppo_update)
+from ppokemon_rl.ppo import Config, Rollout, build_training_arena, collect, load_resume, make_arena, ppo_update
 from ppokemon_rl.samples import SampleWriter
 
 
@@ -19,8 +18,7 @@ def test_gae_follows_each_sides_trajectory():
     obs, comps = np.zeros(1), np.zeros((1, 4))
     # Battle 0: p1 decides at t=0, 2, 4 and wins; p2 decides at t=1, 3 and loses.
     # Battle 1: p1 decides at t=5 and is still playing at the end of the rollout.
-    for t, (battle, side, value) in enumerate([(0, 0, 0.1), (0, 1, -0.2), (0, 0, 0.3), (0, 1, 0.0), (0, 0, 0.5),
-                                              (1, 0, 0.2)]):
+    for battle, side, value in [(0, 0, 0.1), (0, 1, -0.2), (0, 0, 0.3), (0, 1, 0.0), (0, 0, 0.5), (1, 0, 0.2)]:
         roll.add(battle, side, obs, comps, 0, 0.0, value)
     roll.finish(0, 0, 1.0)
     roll.finish(0, 1, -1.0)

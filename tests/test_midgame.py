@@ -42,7 +42,7 @@ def _arena(path: str, frac: float = 0.4, n: int = 24, seed: int = 0, player=None
         pool, slices, archs, species = build_archetype_team_pool(
             "vgc_mix", ["perishtrap"], rng, pool_size=48, archetype_pool_size=12, meta_frac=0.5)
         overrides = build_species_overrides_list(n, species, 0.5, rng, stat_sigma=0.3, type_prob=0.5)
-        kw = dict(team_pool=pool, team_slices=slices, team_archetypes=archs, species_overrides=overrides)
+        kw = {"team_pool": pool, "team_slices": slices, "team_archetypes": archs, "species_overrides": overrides}
     return Arena(n, lambda k: (p, p), rng, threads=2, cts=p.needs_structured, midgame_frac=frac, **kw)
 
 
@@ -52,7 +52,7 @@ def _view(arena: Arena, i: int):
     seen = [arena.obs[2 * i:2 * i + 2].tobytes()]
     if s is not None:
         seen += [getattr(s, f).tobytes() for f in ("field", "mon_ids", "mon_feats", "history", "extra")]
-    a, b, c = arena.offsets[2 * i:2 * i + 3]
+    a, _b, c = arena.offsets[2 * i:2 * i + 3]
     return tuple(seen), arena.rows[a:c].tobytes(), arena.venv.env(i).omniscient_state()
 
 

@@ -11,28 +11,43 @@ from ppokemon_rl.agent import Agent, AgentConfig, load_agent, make_agent, save_a
 from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.engine import new_battle, random_seed
 from ppokemon_rl.evaluate import play_match
-from ppokemon_rl.features import (MOVE_REQUESTS, NO_ID, OVR_OWN_BASE, OVR_OWN_STRIDE, OWN_BASE,
-                                  OWN_COUNT, OWN_STRIDE, R07_FOE_BASE, R07_FOE_STRIDE, TEAM_SIZE)
+from ppokemon_rl.features import (
+    MOVE_REQUESTS,
+    NO_ID,
+    OVR_OWN_BASE,
+    OVR_OWN_STRIDE,
+    OWN_BASE,
+    OWN_COUNT,
+    OWN_STRIDE,
+    R07_FOE_BASE,
+    R07_FOE_STRIDE,
+    TEAM_SIZE,
+)
 from ppokemon_rl.league import League
 from ppokemon_rl.ppo import Config, collect, load_resume, make_arena, ppo_update
-from ppokemon_rl.structured import (FIELD_DIM, HISTORY_LEN, MON_FEATS, MON_IDS, MON_ROWS,
-                                    StructuredBuffers, StructuredObs, check_structured_engine,
-                                    dex_tables_arrays, observe_env_structured)
+from ppokemon_rl.structured import (
+    FIELD_DIM,
+    StructuredBuffers,
+    StructuredObs,
+    check_structured_engine,
+    dex_tables_arrays,
+    observe_env_structured,
+)
 from ppokemon_rl.teams import build_species_overrides_list, build_team_pool
 from ppokemon_rl.transformer import LoopedEntityTransformer
 
 
 def _small_xformer_cfg(**kw) -> AgentConfig:
-    defaults = dict(
-        arch="transformer",
-        d_model=64,
-        n_heads=4,
-        prelude_layers=1,
-        core_layers=1,
-        loops=2,
-        pair_dim=16,
-        aux=auxiliary.HEADS,
-    )
+    defaults = {
+        "arch": "transformer",
+        "d_model": 64,
+        "n_heads": 4,
+        "prelude_layers": 1,
+        "core_layers": 1,
+        "loops": 2,
+        "pair_dim": 16,
+        "aux": auxiliary.HEADS,
+    }
     defaults.update(kw)
     return AgentConfig(**defaults)
 
@@ -244,9 +259,9 @@ def test_transformer_loops_and_checkpoint_roundtrip(tmp_path):
     obs.extra[:, 0:6] = np.arange(6, dtype=np.float32)
     t_obs = obs.to("cpu")
 
-    l1, v1, _ = agent(t_obs, loops=1)
+    l1, _v1, _ = agent(t_obs, loops=1)
     l3, v3, _ = agent(t_obs)
-    l5, v5, _ = agent(t_obs, loops=5)
+    l5, _v5, _ = agent(t_obs, loops=5)
     assert l1.shape == (4, N_LOGITS) and l5.shape == (4, N_LOGITS)
     assert not torch.allclose(l1, l3)
     assert not torch.allclose(l3, l5)
@@ -352,9 +367,9 @@ def test_transformer_cuda_bf16_and_vmap():
     torch.manual_seed(0)
     device = torch.device("cuda")
     for extra_kw in (
-        dict(loops=3),
-        dict(core_layers=3, postlude_layers=1, loops=2, inj_mode="norm_gate", inj_gate_rank=8),
-        dict(core_layers=2, postlude_layers=1, loops=3, inj_mode="norm_gate", loop_rank=8),
+        {"loops": 3},
+        {"core_layers": 3, "postlude_layers": 1, "loops": 2, "inj_mode": "norm_gate", "inj_gate_rank": 8},
+        {"core_layers": 2, "postlude_layers": 1, "loops": 3, "inj_mode": "norm_gate", "loop_rank": 8},
     ):
         agent = make_agent(_small_xformer_cfg(d_model=128, n_heads=4, **extra_kw)).to(device)
         league = League(device, size=6, amp=True, gpu_size=4)

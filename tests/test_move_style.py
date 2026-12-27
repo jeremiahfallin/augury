@@ -25,7 +25,8 @@ from ppokemon_rl.move_style import (
     merge_move_style_dicts,
     move_style_tables,
 )
-from ppokemon_rl.ppo import Config as PPOConfig, collect
+from ppokemon_rl.ppo import Config as PPOConfig
+from ppokemon_rl.ppo import collect
 from ppokemon_rl.search import MatrixSearcher, SearchConfig, eval_search_match
 from ppokemon_rl.showdown import Mirror, merge_showdown_worker_outputs
 

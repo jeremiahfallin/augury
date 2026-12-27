@@ -32,10 +32,10 @@ from ppokemon_rl.ppo import (
     ppo_update,
     update_ema,
 )
-from ppokemon_rl.teams import build_team_pool
-from ppokemon_rl.value_loss import value_mode_for_loss
 from ppokemon_rl.structured import FIELD_DIM, StructuredObs
+from ppokemon_rl.teams import build_team_pool
 from ppokemon_rl.transformer import LoopedEntityTransformer, TransformerBlock, frozen_inference_tables
+from ppokemon_rl.value_loss import value_mode_for_loss
 
 
 @pytest.mark.parametrize("loop_rank", [0, 4])
@@ -58,7 +58,9 @@ def test_transformer_block_q_len_pruning_is_exact(loop_rank: int):
 
 
 @pytest.mark.parametrize("postlude_layers,inj_mode", [(0, "legacy"), (1, "norm_gate")])
-def test_looped_transformer_final_pruning_matches_unpruned(postlude_layers: int, inj_mode: str):
+def test_looped_transformer_final_pruning_matches_unpruned(
+    postlude_layers: int, inj_mode: str, monkeypatch: pytest.MonkeyPatch,
+):
     torch.manual_seed(19)
     cfg = AgentConfig(
         arch="transformer",
@@ -103,11 +105,8 @@ def test_looped_transformer_final_pruning_matches_unpruned(postlude_layers: int,
     obs_t = obs.to("cpu")
     with torch.no_grad():
         pruned_out = net(obs_t, aux=True)
-        TransformerBlock.forward = unpruned_fwd
-        try:
-            ref_out = net(obs_t, aux=True)
-        finally:
-            TransformerBlock.forward = orig_fwd
+        monkeypatch.setattr(TransformerBlock, "forward", unpruned_fwd)
+        ref_out = net(obs_t, aux=True)
 
     for a, b in zip(pruned_out[:3], ref_out[:3]):
         torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
@@ -119,7 +118,7 @@ def test_looped_transformer_final_pruning_matches_unpruned(postlude_layers: int,
     not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()),
     reason="CUDA BF16 required",
 )
-def test_final_pruning_cuda_bf16_parity():
+def test_final_pruning_cuda_bf16_parity(monkeypatch: pytest.MonkeyPatch):
     """Gist Tier-1 GPU-dtype check: verify 100% argmax parity & <=1e-3 prob diff in CUDA BF16."""
     torch.manual_seed(23)
     net = LoopedEntityTransformer(
@@ -148,11 +147,8 @@ def test_final_pruning_cuda_bf16_parity():
 
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
         l_p, v_p, p_p = net(obs_t)
-        TransformerBlock.forward = unpruned_fwd
-        try:
-            l_r, v_r, p_r = net(obs_t)
-        finally:
-            TransformerBlock.forward = orig_fwd
+        monkeypatch.setattr(TransformerBlock, "forward", unpruned_fwd)
+        l_r, v_r, p_r = net(obs_t)
 
     probs_p = torch.softmax(l_p.float()[:, :118], dim=-1)
     probs_r = torch.softmax(l_r.float()[:, :118], dim=-1)
@@ -515,10 +511,10 @@ def test_frozen_static_tables_and_league_precomputed_tables_parity(species_mode:
 @pytest.mark.parametrize(
     "cfg_kw",
     [
-        dict(species_mode="legacy", inj_mode="legacy", postlude_layers=0, loop_rank=0, pair_dim=0, value_mode="scalar"),
-        dict(species_mode="none", inj_mode="norm_gate", postlude_layers=1, loop_rank=4, pair_dim=8, value_mode="bce"),
-        dict(species_mode="movepool", inj_mode="norm_gate", postlude_layers=1, loop_rank=0, pair_dim=8, value_mode="hl_gauss", world_stats=True),
-        dict(species_mode="legacy", hide_species=True, inj_mode="norm_gate", postlude_layers=0, loop_rank=0, pair_dim=8, value_mode="scalar"),
+        {"species_mode": "legacy", "inj_mode": "legacy", "postlude_layers": 0, "loop_rank": 0, "pair_dim": 0, "value_mode": "scalar"},
+        {"species_mode": "none", "inj_mode": "norm_gate", "postlude_layers": 1, "loop_rank": 4, "pair_dim": 8, "value_mode": "bce"},
+        {"species_mode": "movepool", "inj_mode": "norm_gate", "postlude_layers": 1, "loop_rank": 0, "pair_dim": 8, "value_mode": "hl_gauss", "world_stats": True},
+        {"species_mode": "legacy", "hide_species": True, "inj_mode": "norm_gate", "postlude_layers": 0, "loop_rank": 0, "pair_dim": 8, "value_mode": "scalar"},
     ],
 )
 def test_batched_transformer_league_runner_parity_all_variants(cfg_kw: dict):

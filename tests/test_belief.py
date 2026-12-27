@@ -218,12 +218,56 @@ def test_matrix_searcher_with_belief_tracking_runs_cleanly():
         ppk_py.random_team("fast,0000000000000991"),
         ppk_py.random_team("fast,0000000000000992"),
     )
-    for _ in range(6):
+    obs0 = env.observation(0)
+    foe_species_by_ti = {
+        int(fm.get("teamIndex", idx)): str(fm.get("species") or "")
+        for idx, fm in enumerate(obs0["foe"]["pokemon"])
+        if fm.get("known")
+    }
+
+    tracked_turns: list[int] = []
+    for _ in range(10):
         if env.done:
             break
         ch0 = env.legal_choices(0)
         ch1 = env.legal_choices(1)
         c0 = sr.decide(env, 0, ch0).choice if ch0 else None
         c1 = ch1[0] if ch1 else None
+        if sr._belief_trackers:
+            tr = next(iter(sr._belief_trackers.values()))
+            if tr._prev is not None:
+                tracked_turns.append(tr._prev.turn)
         env.step(c0, c1)
+
     assert len(sr._belief_trackers) == 1
+    tracker = next(iter(sr._belief_trackers.values()))
+    # Verify real battle turn progression was observed by the tracker
+    assert len(tracked_turns) >= 2
+    assert tracked_turns == sorted(tracked_turns)
+    assert tracked_turns[-1] > tracked_turns[0], f"expected tracker turn progression, got {tracked_turns}"
+
+    # Verify all 6 opposing OTS Pokémon are tracked with valid normalized posteriors
+    assert len(tracker.beliefs) == 6
+    summary = tracker.summary()
+    for ti, belief in tracker.beliefs.items():
+        probs = belief.probs
+        assert probs.shape == (len(belief.candidates),)
+        assert np.all(np.isfinite(probs)) and np.all(probs >= 0.0)
+        assert abs(float(probs.sum()) - 1.0) < 1e-6
+        assert belief.species == foe_species_by_ti[ti]
+        assert summary[ti]["species"] == foe_species_by_ti[ti]
+
+    # Verify sampled spreads are legal Champions spreads consistent with each tracked foe's candidate pool
+    worlds = tracker.sample_spreads_for_worlds(n_worlds=3, rng=random.Random(7), n_mons=6)
+    assert len(worlds) == 3
+    for w_idx, world in enumerate(worlds):
+        assert len(world) == 6
+        for ti, sp in enumerate(world):
+            evs = sp["evs"]
+            assert len(evs) == 6
+            assert all(0 <= int(v) <= 32 for v in evs)
+            assert sum(int(v) for v in evs) <= 66
+            cand_keys = {(tuple(c.evs), c.plus, c.minus) for c in tracker.beliefs[ti].candidates}
+            assert (tuple(evs), sp["plus"], sp["minus"]) in cand_keys
+            if w_idx == 0:
+                assert sp == tracker.beliefs[ti].map_spread().to_dict()

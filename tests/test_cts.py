@@ -7,15 +7,13 @@ from pathlib import Path
 
 import numpy as np
 import ppk_py
-import pytest
 import torch
 
 from ppokemon_rl import auxiliary, ppo
 from ppokemon_rl.agent import AgentConfig, load_agent, make_agent, save_agent
-from ppokemon_rl.arena import Arena, PolicyPlayer
+from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.cts import (
     SingleEnvCTSTracker,
-    VecCTSTracker,
     cts_dex_maps,
     sample_cts_world_sets,
 )
@@ -344,7 +342,7 @@ def test_cts_pluggable_priors_none_and_custom_json(tmp_path: Path):
         assert len(its) == len(set(its)), "VGC Item Clause violated in synthetic vgc_mix team"
 
     # Regression test: flat R07 `NO_ID + 1 == 65536` sentinel in lastMove/currentAbility must not overflow int16!
-    from ppokemon_rl.features import R07_FOE_BASE, R07_FOE_STRIDE
+    from ppokemon_rl.features import R07_FOE_BASE
 
     flat_sentinel = np.frombuffer(env.observation_array(0), dtype=np.float32).copy()
     flat_sentinel[R07_FOE_BASE + 1] = 65536.0

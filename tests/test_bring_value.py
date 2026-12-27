@@ -10,7 +10,7 @@ import ppk_py
 import pytest
 import torch
 
-from ppokemon_rl.actions import COMPONENTS, encode_env_actions
+from ppokemon_rl.actions import encode_env_actions
 from ppokemon_rl.agent import AgentConfig, make_agent, save_agent
 from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.bring_value import (
@@ -31,7 +31,7 @@ from ppokemon_rl.bring_value import (
 )
 from ppokemon_rl.evaluate import play_match
 from ppokemon_rl.search import MatrixSearcher, SearchConfig
-from ppokemon_rl.structured import MON_STAT_SLICE, StructuredObs, observe_env_structured
+from ppokemon_rl.structured import StructuredObs, observe_env_structured
 from ppokemon_rl.teams import build_team_pool
 
 

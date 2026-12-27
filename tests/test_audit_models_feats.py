@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from ppokemon_rl import engine as engine_mod
+from ppokemon_rl import teams as teams_mod
 from ppokemon_rl.actions import COMPONENTS, N_LOGITS, NULL, slot_action
 from ppokemon_rl.agent import AgentConfig, choice_logits, make_agent, pad_choices, pad_flat_choices
 from ppokemon_rl.batched_transformer import BatchedTransformerRunner, _bembed, required_param_keys
@@ -29,7 +30,6 @@ from ppokemon_rl.limitless import (
 )
 from ppokemon_rl.structured import (
     MON_ACTIVE_A_COL,
-    MON_FAINTED_COL,
     MON_KNOWN_COL,
     MON_STAT_SLICE,
     StructuredBuffers,
@@ -40,14 +40,15 @@ from ppokemon_rl.structured import (
     observe_env_structured,
 )
 from ppokemon_rl.teams import (
+    LIMITLESS_REGMD_POOL_PATH,
     _vgc_dex,
+    build_team_list,
     classify_team_archetype,
     generate_vgc_team,
     is_mega_stone_name,
     mutate_team,
 )
 from ppokemon_rl.transformer import LoopMatrixLinear
-
 
 # ---------------------------------------------------------------------------
 # 1. High #1: observe_env_structured matches Bo1 VecEnv series_over=1.0
@@ -472,4 +473,28 @@ def test_trickroom_generation_always_has_two_min_speed_sweepers():
         ]
         assert len(minus_spe) >= 2
         assert classify_team_archetype(team) == "trickroom"
+
+
+def test_vgc_mix_respects_mutate_frac_zero(monkeypatch):
+    """vgc_mix must not resample Limitless OTS spreads when mutate_frac == 0.0,
+    and must resample them when mutate_frac > 0.0 (matching limitless/ots_only pools)."""
+    if not LIMITLESS_REGMD_POOL_PATH.is_file():
+        pytest.skip("pools/teams_limitless_regmd.json not available")
+
+    calls: list[int] = []
+    orig_resample = teams_mod.resample_ots_spreads
+
+    def _spy_resample(team, rng, **kw):
+        calls.append(1)
+        return orig_resample(team, rng, **kw)
+
+    monkeypatch.setattr(teams_mod, "resample_ots_spreads", _spy_resample)
+
+    teams_clean, _, _ = build_team_list("vgc_mix", random.Random(11), mutate_frac=0.0, pool_size=32, meta_frac=0.8)
+    assert teams_clean is not None and len(teams_clean) == 32
+    assert len(calls) == 0, f"vgc_mix with mutate_frac=0.0 unexpectedly resampled {len(calls)} Limitless teams"
+
+    teams_mut, _, _ = build_team_list("vgc_mix", random.Random(11), mutate_frac=0.25, pool_size=32, meta_frac=0.8)
+    assert teams_mut is not None and len(teams_mut) == 32
+    assert len(calls) > 0, "vgc_mix with mutate_frac>0.0 should resample Limitless OTS spreads"
 

@@ -14,8 +14,6 @@ from ppokemon_rl.agent import AgentConfig, load_agent, make_agent, save_agent
 from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.exit_distill import (
     SRC_SELF_SEARCH,
-    SRC_VS_BUILTIN,
-    SRC_VS_CKPT,
     SearchNashBuffer,
     collect_anchor_rollout,
     collect_search_nash,

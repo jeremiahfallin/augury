@@ -134,7 +134,7 @@ def test_diverse_candidate_proposal_guarantees_switch_protect_and_non_mega():
     big_probs = np.linspace(0.05, 0.0001, len(big_choices), dtype=np.float64)
     big_probs /= big_probs.sum()
     c_scr = _select_diverse_candidates(big_choices, big_probs, 32, is_opp=True, diverse=True)
-    picked_scr = set(big_choices[i] for i in c_scr)
+    picked_scr = {big_choices[i] for i in c_scr}
     assert len(c_scr) == 32
     for must_have in (
         "switch 4, move heatwave",

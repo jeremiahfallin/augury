@@ -173,6 +173,7 @@ def test_send_pair_pm_and_wait_ack_handles_ack_and_timeout():
 def test_build_paired_showdown_teams_recognizes_limitless(monkeypatch, tmp_path: Path):
     pytest.importorskip("poke_env")
     import random
+
     from ppokemon_rl import showdown_bench as sb
 
     fake_pool = tmp_path / "limitless.json"
@@ -251,9 +252,12 @@ def test_upgrade_engine_rollback_and_status(tmp_path: Path, monkeypatch, capsys)
     assert "up to date" in out
     assert "1 commit(s) newer" in out
 
-    # 2. Failed uv sync rolls HEAD back to c1
+    # 2. Failed uv sync rolls HEAD back to c1 (and passes --inexact to preserve optional groups)
+    sync_cmds: list[list[str]] = []
+
     def fake_run_sync_fail(cmd, *a, **kw):
         if cmd[:2] == ["uv", "sync"]:
+            sync_cmds.append(list(cmd))
             return SimpleNamespace(returncode=1)
         return _run_no_fetch(cmd, *a, **kw)
 
@@ -261,16 +265,16 @@ def test_upgrade_engine_rollback_and_status(tmp_path: Path, monkeypatch, capsys)
     monkeypatch.setattr(sys, "argv", ["upgrade_engine.py", "--latest"])
     with pytest.raises(SystemExit, match="Rolled engine checkout back"):
         ue.main()
+    assert len(sync_cmds) == 1 and "--inexact" in sync_cmds[0]
     head_after = orig_run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     assert head_after == c1
 
-    # 3. Failed post-rebuild validation rolls HEAD back to c1 AND re-syncs previous bindings
-    sync_calls = 0
+    # 3. Failed post-rebuild validation rolls HEAD back to c1 AND re-syncs previous bindings with --inexact
+    val_sync_cmds: list[list[str]] = []
 
     def fake_run_ok(cmd, *a, **kw):
-        nonlocal sync_calls
         if cmd[:2] == ["uv", "sync"]:
-            sync_calls += 1
+            val_sync_cmds.append(list(cmd))
             return SimpleNamespace(returncode=0)
         return _run_no_fetch(cmd, *a, **kw)
 
@@ -279,7 +283,8 @@ def test_upgrade_engine_rollback_and_status(tmp_path: Path, monkeypatch, capsys)
     monkeypatch.setattr(sys, "argv", ["upgrade_engine.py", "--latest"])
     with pytest.raises(SystemExit, match="Rolled engine checkout back"):
         ue.main()
-    assert sync_calls == 2  # initial rebuild + restore sync after rollback
+    assert len(val_sync_cmds) == 2  # initial rebuild + restore sync after rollback
+    assert all("--inexact" in c for c in val_sync_cmds)
     head_after_val = orig_run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     assert head_after_val == c1
 
@@ -327,6 +332,12 @@ def test_server_scripts_preserve_tower_cpu_pinning_and_safety():
     assert "docker run --rm --gpus all --cpuset-cpus=0-9,12-19" in hibiki_sh
     assert "torch.version.cuda is not None and torch.cuda.is_available()" in hibiki_sh
     assert '"$n" -lt 1' in hibiki_sh
+
+    fp_sh = (PROJECT_DIR / "server" / "foulplay.sh").read_text(encoding="utf-8")
+    assert "--cpuset-cpus=0-9,12-19" in fp_sh
+    assert "$TEAMS:/teams/teams_meta.json:ro" in fp_sh
+    assert "$ROOT/ppokemon-rl/pools:/pools:ro" in fp_sh
+    assert "$ROOT/ppokemon-rl/runs:/runs:ro" in fp_sh
 
     fp_df = (PROJECT_DIR / "server" / "foulplay" / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM python:3.11-slim-bookworm" in fp_df

@@ -8,7 +8,6 @@ import random
 from pathlib import Path
 
 import pytest
-import torch
 
 from ppokemon_rl import auxiliary
 from ppokemon_rl.agent import AgentConfig, make_agent, save_agent

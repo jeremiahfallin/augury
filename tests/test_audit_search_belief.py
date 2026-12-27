@@ -24,14 +24,11 @@ from ppokemon_rl.belief import (
 )
 from ppokemon_rl.cts import (
     SingleEnvCTSTracker,
-    VecCTSTracker,
     _normalize_prior_key,
     cts_dex_maps,
     sample_cts_world_sets,
 )
 from ppokemon_rl.cts_belief import (
-    BeliefConfig,
-    CTSBeliefTransformer,
     mask_dropped_history,
 )
 from ppokemon_rl.lying_test import _swap_species_structured
@@ -40,7 +37,10 @@ from ppokemon_rl.search import (
     MatrixSearcher,
     SearchConfig,
     _is_mega_forme,
+    _is_rest_sleep,
     _matrix_game_values,
+    _resample_hidden_counters,
+    _state_has_hidden_counters,
     solve_bayesian_nash_rm_plus,
 )
 from ppokemon_rl.showdown import Mirror
@@ -359,3 +359,75 @@ def test_analyze_replays_auto_detects_cts(tmp_path, monkeypatch):
     res = analyze_dir(replay_dir, str(ckpt), device="cpu", loops=None, mc_rollouts=2, seed=1)
     assert res["battles"] == 1
     assert res["calibration"]["by_phase"]["all"]["n"] > 0
+
+
+def test_search_rest_sleep_talk_not_misclassified_as_random_sleep():
+    """Stage 1: Rest + Sleep Talk mon keeps deterministic Rest sleep while Sleep Powder is randomized."""
+    t0 = [
+        {"species": "Dondozo", "level": 50, "ability": "Unaware", "item": "Leftovers",
+         "nature": "Impish", "evs": {"hp": 252, "def": 252, "spd": 4},
+         "moves": ["Rest", "Sleep Talk", "Wave Crash", "Protect"]},
+        {"species": "Dragonite", "level": 50, "ability": "Multiscale", "item": "Sitrus Berry",
+         "nature": "Adamant", "evs": {"hp": 252, "atk": 252, "spd": 4},
+         "moves": ["Protect", "Extreme Speed", "Dragon Claw", "Roost"]},
+        {"species": "Incineroar", "level": 50, "ability": "Intimidate", "item": "Safety Goggles",
+         "nature": "Careful", "evs": {"hp": 252, "spd": 252, "def": 4},
+         "moves": ["Protect", "Fake Out", "Knock Off", "Flare Blitz"]},
+        {"species": "Garchomp", "level": 50, "ability": "Rough Skin", "item": "Clear Amulet",
+         "nature": "Jolly", "evs": {"atk": 252, "spe": 252, "hp": 4},
+         "moves": ["Protect", "Earthquake", "Dragon Claw", "Swords Dance"]},
+    ]
+    t1 = [
+        {"species": "Venusaur", "level": 50, "ability": "Overgrow", "item": "Focus Sash",
+         "nature": "Timid", "evs": {"spa": 252, "spe": 252, "hp": 4},
+         "moves": ["Sleep Powder", "Protect", "Sludge Bomb", "Energy Ball"]},
+        {"species": "Incineroar", "level": 50, "ability": "Intimidate", "item": "Leftovers",
+         "nature": "Careful", "evs": {"hp": 252, "spd": 252, "def": 4},
+         "moves": ["Knock Off", "Protect", "Flare Blitz", "Parting Shot"]},
+        {"species": "Dragonite", "level": 50, "ability": "Multiscale", "item": "Sitrus Berry",
+         "nature": "Adamant", "evs": {"hp": 252, "atk": 252, "spd": 4},
+         "moves": ["Protect", "Extreme Speed", "Dragon Claw", "Roost"]},
+        {"species": "Garchomp", "level": 50, "ability": "Rough Skin", "item": "Clear Amulet",
+         "nature": "Jolly", "evs": {"atk": 252, "spe": 252, "hp": 4},
+         "moves": ["Protect", "Earthquake", "Dragon Claw", "Swords Dance"]},
+    ]
+
+    # 1. Rest alone -> Sleep Talk (which overwrites lastMove="sleeptalk", lastMoveUsed="wavecrash")
+    env = ppk_py.Env("1,2,3,4", t0, t1)
+    env.step("team 1, 2, 3, 4", "team 1, 2, 3, 4")
+    env.step("move sleeptalk, move protect", "move protect, move knockoff +1")
+    env.step("move rest, move protect", "move protect, move protect")
+    st_rest = env.omniscient_state()
+    dondozo_rest = st_rest["sides"][0]["mons"][0]
+    assert dondozo_rest["status"] == "slp"
+    assert _is_rest_sleep(dondozo_rest)
+    assert not _state_has_hidden_counters(st_rest)
+
+    env.step("move sleeptalk, move protect", "move protect, move protect")
+    st_talk = env.omniscient_state()
+    dondozo_talk = st_talk["sides"][0]["mons"][0]
+    assert dondozo_talk["status"] == "slp"
+    assert dondozo_talk["lastMove"] == "sleeptalk"
+    assert dondozo_talk["lastMoveUsed"] != "rest"
+    assert _is_rest_sleep(dondozo_talk)
+    assert not _state_has_hidden_counters(st_talk)
+
+    orig_ss = dict(dondozo_talk["statusState"])
+    _resample_hidden_counters(st_talk, random.Random(0))
+    assert st_talk["sides"][0]["mons"][0]["statusState"] == orig_ss
+
+    # 2. Regular sleep (Sleep Powder) is still detected and resampled even when Sleep Talk is used
+    fake_powder_sleeptalk = {
+        "fainted": False,
+        "status": "slp",
+        "lastMove": "sleeptalk",
+        "lastMoveUsed": "wavecrash",
+        "statusState": {"packed": "deadbeef", "startTime": 3, "time": 2},
+        "moves": [{"id": "rest", "pp": 8, "maxpp": 8, "used": False}, {"id": "sleeptalk", "pp": 11, "maxpp": 12, "used": True}],
+        "volatiles": [],
+    }
+    assert not _is_rest_sleep(fake_powder_sleeptalk)
+    st_powder = {"sides": [{"mons": [fake_powder_sleeptalk]}, {"mons": []}]}
+    assert _state_has_hidden_counters(st_powder)
+    _resample_hidden_counters(st_powder, random.Random(42))
+    assert "packed" not in st_powder["sides"][0]["mons"][0]["statusState"]

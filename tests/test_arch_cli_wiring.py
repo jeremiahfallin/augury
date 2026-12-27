@@ -17,19 +17,19 @@ from ppokemon_rl.distill import (
     _build_rollout_arena,
     build_student_config,
     distill_update,
-    parse_args as distill_parse_args,
 )
+from ppokemon_rl.distill import parse_args as distill_parse_args
 from ppokemon_rl.league import League, _arch_key
+from ppokemon_rl.ppo import Config as PPOConfig
 from ppokemon_rl.ppo import (
-    Config as PPOConfig,
     build_agent_config,
     build_priv_critic_config,
     collect,
     load_resume,
     make_adam,
-    parse_args as ppo_parse_args,
     ppo_update,
 )
+from ppokemon_rl.ppo import parse_args as ppo_parse_args
 
 
 def _small_xformer_cfg(*, event_age_emb: bool = False, aux: dict | None = None) -> AgentConfig:

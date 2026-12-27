@@ -13,13 +13,26 @@ from ppokemon_rl.agent import AgentConfig, load_agent, make_agent, save_agent
 from ppokemon_rl.arena import Arena, PolicyPlayer
 from ppokemon_rl.evaluate import play_match
 from ppokemon_rl.league import League
-from ppokemon_rl.ppo import Config as PPOConfig, collect, load_specialists, make_pairing, ppo_update
+from ppokemon_rl.ppo import Config as PPOConfig
+from ppokemon_rl.ppo import collect, load_specialists, make_pairing, ppo_update
 from ppokemon_rl.specialist import PerishShapingTracker, SpecialistConfig, shadow_tag_ability_id, train_specialist
-from ppokemon_rl.structured import (MON_FAINTED_COL, MON_PERISH_DURATION_COL, MON_PERISH_PRESENT_COL,
-                                    observe_env_structured)
-from ppokemon_rl.teams import (MAX_STAT_POINTS, MAX_TOTAL_POINTS, REGMD_META_POOL_PATH,
-                               build_archetype_team_pool, build_team_pool, classify_team_archetype,
-                               generate_vgc_team, load_teams_json, parse_vgc_archetype_spec)
+from ppokemon_rl.structured import (
+    MON_FAINTED_COL,
+    MON_PERISH_DURATION_COL,
+    MON_PERISH_PRESENT_COL,
+    observe_env_structured,
+)
+from ppokemon_rl.teams import (
+    MAX_STAT_POINTS,
+    MAX_TOTAL_POINTS,
+    REGMD_META_POOL_PATH,
+    build_archetype_team_pool,
+    build_team_pool,
+    classify_team_archetype,
+    generate_vgc_team,
+    load_teams_json,
+    parse_vgc_archetype_spec,
+)
 
 
 def _tiny_cts_agent(seed: int = 0) -> torch.nn.Module:

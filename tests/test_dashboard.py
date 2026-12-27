@@ -485,6 +485,7 @@ def test_dashboard_resumed_run_eta_and_cache_eviction(tmp_path):
 
 def test_dashboard_query_system_ttl_cache_and_na_fields(monkeypatch):
     from types import SimpleNamespace
+
     from ppokemon_rl import dashboard
 
     calls = 0

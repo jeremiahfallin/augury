@@ -5,10 +5,18 @@ import torch
 
 from ppokemon_rl.agent import Agent, AgentConfig, load_agent, save_agent
 from ppokemon_rl.arena import PolicyPlayer
-from ppokemon_rl.auxiliary import (HEADS, TERRAIN, TERRAINS, WEATHER, WEATHERS, FieldNames, parse_heads,
-                                   pokemon_targets)
-from ppokemon_rl.features import (FOE_BASE, FOE_COUNT, FOE_STRIDE, OBS_LEN, OWN_BASE, OWN_COUNT, OWN_STRIDE,
-                                  R07_FOE_BASE, R07_FOE_STRIDE)
+from ppokemon_rl.auxiliary import HEADS, TERRAIN, TERRAINS, WEATHER, WEATHERS, FieldNames, parse_heads, pokemon_targets
+from ppokemon_rl.features import (
+    FOE_BASE,
+    FOE_COUNT,
+    FOE_STRIDE,
+    OBS_LEN,
+    OWN_BASE,
+    OWN_COUNT,
+    OWN_STRIDE,
+    R07_FOE_BASE,
+    R07_FOE_STRIDE,
+)
 from ppokemon_rl.league import League
 from ppokemon_rl.ppo import Config, collect, make_arena, ppo_update
 

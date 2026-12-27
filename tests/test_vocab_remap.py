@@ -179,7 +179,7 @@ def test_infer_checkpoint_vocab_recovers_legacy_checkpoint() -> None:
     assert inferred == engine.active_dex_vocab()
 
 
-def test_ppo_load_resume_handles_resized_cts_vocab_cleanly(tmp_path: Path, monkeypatch) -> None:
+def test_ppo_load_resume_handles_resized_cts_vocab_cleanly(tmp_path: Path) -> None:
     """`ppo.load_resume` should remap weights and reset optimizer cleanly when a checkpoint's
     CTS aux widths / dex_vocab differ from the active engine."""
     dst_vocab = engine.active_dex_vocab()

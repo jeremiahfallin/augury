@@ -15,17 +15,17 @@ from ppokemon_rl.transformer import frozen_inference_tables
 
 
 def _small_cfg(**overrides) -> AgentConfig:
-    base = dict(
-        arch="transformer",
-        d_model=32,
-        n_heads=4,
-        prelude_layers=1,
-        core_layers=1,
-        loops=2,
-        postlude_layers=1,
-        inj_mode="norm_gate",
-        pair_dim=8,
-    )
+    base = {
+        "arch": "transformer",
+        "d_model": 32,
+        "n_heads": 4,
+        "prelude_layers": 1,
+        "core_layers": 1,
+        "loops": 2,
+        "postlude_layers": 1,
+        "inj_mode": "norm_gate",
+        "pair_dim": 8,
+    }
     base.update(overrides)
     return AgentConfig(**base)
 

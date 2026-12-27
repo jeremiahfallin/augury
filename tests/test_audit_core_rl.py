@@ -12,27 +12,32 @@ import ppk_py
 import pytest
 import torch
 
-from ppokemon_rl import auxiliary
+from ppokemon_rl import auxiliary, example
 from ppokemon_rl.actions import encode_env_actions
 from ppokemon_rl.agent import Agent, AgentConfig, load_agent, make_agent, save_agent
 from ppokemon_rl.arena import Arena, PolicyPlayer
 from ppokemon_rl.bring_value import BringConfig, BringValueTransformer
 from ppokemon_rl.cts import SingleEnvCTSTracker
 from ppokemon_rl.distill import DistillConfig, _build_rollout_arena, distill_update
+from ppokemon_rl.engine import new_battle
 from ppokemon_rl.exit_distill import SearchNashBuffer, train_exit_distill
 from ppokemon_rl.exploiter import ExploiterManager
 from ppokemon_rl.league import League
+from ppokemon_rl.ppo import Config as PPOConfig
 from ppokemon_rl.ppo import (
-    Config as PPOConfig,
     _release_arena_snapshots,
+    assert_model_finite,
     collect,
     make_exploiter_arena,
-    parse_args as ppo_parse_args,
+    maybe_compile,
     ppo_update,
+    resolve_amp,
+    update_ema,
 )
+from ppokemon_rl.ppo import parse_args as ppo_parse_args
 from ppokemon_rl.samples import SampleWriter
 from ppokemon_rl.specialist import SpecialistConfig, train_specialist
-from ppokemon_rl.structured import StructuredObs, observe_env_structured
+from ppokemon_rl.structured import observe_env_structured
 from ppokemon_rl.value_ft import MCRolloutLabeler, SampleBuffer, train_value_ft
 from ppokemon_rl.value_loss import (
     compute_value_loss,
@@ -61,7 +66,6 @@ def _tiny_xformer_cfg(*, value_mode: str = "scalar", value_bins: int = 11, speci
 
 
 def _make_dummy_value_ft_data(n_pairs: int = 6) -> dict[str, np.ndarray]:
-    rng = random.Random(11)
     buf = SampleBuffer()
     for b in range(n_pairs):
         env = ppk_py.Env(f"fast,{b + 1:016x}", ppk_py.random_team("sodium,0102030405060708090a0b0c0d0e0f10", fast=True),
@@ -360,3 +364,100 @@ def test_mc_rollout_labeler_resets_odd_slots_when_cts1_is_none():
     assert (labeler._cts_vec.rev_ability[1::2] == 0).all()
     assert (labeler._cts_vec.rev_move_cnt[1::2] == 0).all()
     assert labeler._cts_vec.side_mask[1::2].all()
+
+
+def test_ppo_resolve_amp_and_maybe_compile(monkeypatch):
+    import importlib.util
+
+    # resolve_amp is always False on CPU or when amp=False
+    assert resolve_amp("cpu", True) is False
+    assert resolve_amp(torch.device("cpu"), True) is False
+    assert resolve_amp("cpu", False) is False
+    assert resolve_amp("cuda", False) is False
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    assert resolve_amp("cuda", True) is True
+    assert resolve_amp(torch.device("cuda", 0), True) is True
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    assert resolve_amp("cuda", True) is False
+
+    model = torch.nn.Linear(4, 2)
+
+    # Disabled or CPU -> no-op returning (model, False) without invoking torch.compile
+    compile_calls: list[tuple[torch.nn.Module, dict]] = []
+
+    def fake_compile(m, **kwargs):
+        compile_calls.append((m, kwargs))
+        return ("compiled_wrapper", m)
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+
+    out_m, ok = maybe_compile(model, enabled=False, device="cuda")
+    assert out_m is model and ok is False and not compile_calls
+
+    out_m, ok = maybe_compile(model, enabled=True, device="cpu")
+    assert out_m is model and ok is False and not compile_calls
+
+    # CUDA with no Triton installed -> graceful fallback to (model, False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "triton" else object())
+    out_m, ok = maybe_compile(model, enabled=True, device="cuda")
+    assert out_m is model and ok is False and not compile_calls
+
+    # CUDA with Triton available -> compiles with dynamic=True and leaves original model unmutated
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "triton" else None)
+    out_m, ok = maybe_compile(model, enabled=True, device="cuda")
+    assert ok is True
+    assert out_m == ("compiled_wrapper", model)
+    assert compile_calls == [(model, {"dynamic": True})]
+
+
+def test_ppo_assert_model_finite_and_update_ema():
+    src = torch.nn.Linear(3, 2)
+    ema = torch.nn.Linear(3, 2)
+    with torch.no_grad():
+        src.weight.fill_(2.0)
+        src.bias.fill_(4.0)
+        ema.weight.fill_(0.0)
+        ema.bias.fill_(0.0)
+
+    assert_model_finite(src, "src")
+    update_ema(ema, src, tau=0.75)
+    assert torch.allclose(ema.weight, torch.full_like(ema.weight, 0.5))
+    assert torch.allclose(ema.bias, torch.full_like(ema.bias, 1.0))
+
+    with torch.no_grad():
+        src.bias[0] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite test_agent parameters: bias"):
+        assert_model_finite(src, "test_agent")
+
+
+def test_example_helpers_and_cli_smoke(monkeypatch, capsys):
+    rng = random.Random(123)
+    env = new_battle(rng)
+    c1 = example.pick(env, "p1", rng)
+    assert c1 in env.legal_choices("p1")
+    assert example.result(env) == "unfinished"
+
+    # Zero max_decisions stops immediately without stepping
+    assert example.play(env.clone(), random.Random(1), max_decisions=0) == 0
+
+    decisions = example.play(env, rng, max_decisions=200)
+    assert decisions > 0
+    assert example.result(env) in ("p1", "p2", "tie", "unfinished")
+
+    # tour() runs end-to-end and prints expected summary sections
+    example.tour(random.Random(7))
+    tour_out = capsys.readouterr().out
+    assert "Request:" in tour_out
+    assert "After team preview:" in tour_out
+    assert "Observation:" in tour_out
+    assert "The original battle:" in tour_out
+
+    # main() CLI smoke test with 2 battles and PPK_SAMPLES_DIR disabled
+    monkeypatch.delenv("PPK_SAMPLES_DIR", raising=False)
+    monkeypatch.setattr("sys.argv", ["ppk-example", "--battles", "2", "--seed", "5"])
+    example.main()
+    main_out = capsys.readouterr().out
+    assert "Engine " in main_out
+    assert "2 random battles:" in main_out
+    assert "0 saved as samples" in main_out

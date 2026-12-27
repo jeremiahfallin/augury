@@ -296,6 +296,7 @@ def test_eval_defaults_at_least_1000():
 
 def test_showdown_parallel_helpers(tmp_path: Path):
     import json
+
     from ppokemon_rl import showdown as sd
 
     assert sd.DEFAULT_SHOWDOWN_BATTLES >= 1000
@@ -353,6 +354,7 @@ def test_mirror_player_ots_rejection_before_teampreview_does_not_stall(tmp_path:
     pytest.importorskip("poke_env")
     import asyncio
     from types import SimpleNamespace
+
     from ppokemon_rl.showdown_bench import MirrorPlayer
 
     sent: list[tuple[str, str]] = []

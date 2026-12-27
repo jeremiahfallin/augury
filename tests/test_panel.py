@@ -93,7 +93,8 @@ def test_the_committed_regmd_panel_is_consistent():
 def test_rows_selects_a_slice_of_the_pool_file():
     teams = load_teams_json(REGMD)[0]
     got = build_panel_teams({"name": "x", "teams": str(REGMD), "rows": [0, 20]}, seed=5, pool_size=200)
-    key = lambda t: json.dumps(t, sort_keys=True)
+    def key(t):
+        return json.dumps(t, sort_keys=True)
     assert len(got) == 200 and {key(t) for t in got} == {key(t) for t in teams[:20]}
 
 

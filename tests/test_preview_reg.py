@@ -118,6 +118,7 @@ def test_ppo_preview_telemetry_and_regularization() -> None:
     )
     for k in ("preview_entropy", "battle_entropy", "preview_approx_kl", "preview_magnet_kl", "battle_magnet_kl"):
         assert k in st1 and np.isfinite(st1[k])
+        assert k in st2 and np.isclose(st1[k], st2[k], atol=1e-5)
     for p1, p2 in zip(a1.parameters(), a2.parameters(), strict=True):
         assert torch.allclose(p1, p2, atol=1e-6)
 

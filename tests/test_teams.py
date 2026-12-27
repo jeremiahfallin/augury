@@ -9,9 +9,17 @@ from ppokemon_rl.agent import Agent
 from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.ppo import Config, collect, make_arena
 from ppokemon_rl.samples import SampleWriter
-from ppokemon_rl.teams import (META_POOL_PATH, REGMD_META_POOL_PATH, STATS, active_meta_pool_path,
-                               build_species_overrides_list, build_team_pool, generate_vgc_team,
-                               load_teams_json, sample_species_overrides)
+from ppokemon_rl.teams import (
+    META_POOL_PATH,
+    REGMD_META_POOL_PATH,
+    STATS,
+    active_meta_pool_path,
+    build_species_overrides_list,
+    build_team_pool,
+    generate_vgc_team,
+    load_teams_json,
+    sample_species_overrides,
+)
 
 
 def test_meta_pool_loads_and_builds_teampool():

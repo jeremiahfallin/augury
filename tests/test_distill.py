@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from ppokemon_rl.agent import AgentConfig, make_agent, save_agent
-from ppokemon_rl.arena import Arena, PolicyPlayer
+from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.auxiliary import parse_heads
 from ppokemon_rl.distill import DistillConfig, _build_rollout_arena, distill_update
 from ppokemon_rl.league import League

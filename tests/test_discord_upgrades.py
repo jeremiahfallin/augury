@@ -16,7 +16,7 @@ import torch
 
 from ppokemon_rl import auxiliary
 from ppokemon_rl.agent import AgentConfig, load_agent, make_agent, save_agent
-from ppokemon_rl.arena import Arena, PolicyPlayer
+from ppokemon_rl.arena import PolicyPlayer
 from ppokemon_rl.lying_test import run_lying_test
 from ppokemon_rl.ppo import Config, collect, load_resume, make_arena, ppo_update
 from ppokemon_rl.search import (
@@ -29,7 +29,6 @@ from ppokemon_rl.structured import MON_STAT_SLICE, StructuredObs, observe_env_st
 from ppokemon_rl.value_loss import (
     compute_static_bce,
     compute_value_loss,
-    expected_value_from_logits,
     hl_gauss_bin_centers,
     hl_gauss_target_probs,
     value_mode_for_loss,
@@ -37,16 +36,16 @@ from ppokemon_rl.value_loss import (
 
 
 def _tiny_xformer(**kw) -> torch.nn.Module:
-    base = dict(
-        arch="transformer",
-        d_model=64,
-        n_heads=4,
-        prelude_layers=1,
-        core_layers=1,
-        loops=2,
-        pair_dim=8,
-        aux=auxiliary.parse_heads("all"),
-    )
+    base = {
+        "arch": "transformer",
+        "d_model": 64,
+        "n_heads": 4,
+        "prelude_layers": 1,
+        "core_layers": 1,
+        "loops": 2,
+        "pair_dim": 8,
+        "aux": auxiliary.parse_heads("all"),
+    }
     base.update(kw)
     return make_agent(AgentConfig(**base))
 
@@ -66,7 +65,7 @@ def test_hl_gauss_and_bce_math_and_checkpoint_roundtrip(tmp_path):
         env = ppk_py.Env("fast,01", ppk_py.random_team("fast,02"), ppk_py.random_team("fast,03"))
         f = np.frombuffer(env.observation_array(0), dtype=np.float32).copy()
         obs = StructuredObs.stack([observe_env_structured(env, 0, f)]).to("cpu")
-        logits, val, pair, v_raw = net(obs, return_v_logits=True)
+        _logits, val, _pair, v_raw = net(obs, return_v_logits=True)
         assert val.shape == (1,) and -1.0 <= float(val.item()) <= 1.0
         if loss_type == "hl_gauss":
             assert v_raw.shape == (1, 21)
