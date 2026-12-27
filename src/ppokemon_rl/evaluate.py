@@ -358,6 +358,8 @@ def main() -> None:
     ap.add_argument("--search-depth2-children", type=int, default=0,
                     help="non-terminal ply-1 outcomes averaged per refined depth-2 cell (0 = all, 1 = first only)")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
+    ap.add_argument("--search-preview-temp", type=float, default=-1.0,
+                    help="Team Preview policy temperature when --search is active without --search-preview (<0=legacy, 0=greedy argmax, >0=sharpened)")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
     ap.add_argument("--bring-ckpt", default="", help="optional dedicated CTS BringValueTransformer checkpoint for Team Preview")
@@ -457,6 +459,7 @@ def main() -> None:
             depth2_seeds=args.search_depth2_seeds,
             depth2_children=args.search_depth2_children,
             search_preview=args.search_preview,
+            preview_temp=args.search_preview_temp,
             bring_mode=args.bring_mode,
             bring_temp=args.bring_temp,
             greedy=args.greedy,

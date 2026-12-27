@@ -378,3 +378,24 @@ def test_endgame_closer_blocks_noisy_low_prior_and_prefers_safe_floor():
     ], dtype=np.float64)
     prior3 = np.array([0.50, 0.45, 0.05], dtype=np.float64)
     assert _pick_closer_action(M3, q, prior3) == 1
+
+
+def test_search_preview_temp_controls_team_preview_independently_of_battle_greedy():
+    agent = _tiny_transformer()
+    pool, _ = build_team_pool("vgc", random.Random(0), pool_size=4)
+    env = ppk_py.Env("fast,0000000000000001", pool.team(0), pool.team(1))
+    assert env.request_state(0) == "teampreview"
+
+    # preview_temp=0.0 picks exact argmax even when battle `greedy=False`
+    s_greedy = MatrixSearcher(agent, "cpu", SearchConfig(greedy=False, preview_temp=0.0, amp=False), rng=random.Random(7))
+    r0 = s_greedy.decide(env, 0)
+    assert r0.index == int(np.argmax(r0.probs))
+    for sd in range(1, 6):
+        r = MatrixSearcher(agent, "cpu", SearchConfig(greedy=False, preview_temp=0.0, amp=False), rng=random.Random(sd)).decide(env, 0)
+        assert r.index == r0.index
+
+    # preview_temp=0.25 sharpens the Team Preview distribution (`max(probs)` strictly rises)
+    s_sharp = MatrixSearcher(agent, "cpu", SearchConfig(greedy=False, preview_temp=0.25, amp=False), rng=random.Random(7))
+    r_sharp = s_sharp.decide(env, 0)
+    assert float(r_sharp.probs.max()) > float(r0.probs.max())
+    assert abs(float(r_sharp.probs.sum()) - 1.0) < 1e-6

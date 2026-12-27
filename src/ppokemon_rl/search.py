@@ -229,6 +229,7 @@ class SearchConfig:
     greedy: bool = False  # if True, pick argmax of equilibrium; False samples mixed Nash
     closer_val: float = 0.0  # when > 0 and raw_val >= this, switch to risk-averse deterministic closing (e.g. 0.45)
     search_preview: bool = False  # also run matrix search at Team Preview (default: trust trained policy)
+    preview_temp: float = -1.0  # Team Preview sampling temp when not searching preview (<0=legacy, 0=greedy, >0=p^(1/T))
     bring_mode: str = "marginal"  # dedicated BringValueTransformer mode at Team Preview: "marginal" or "nash"
     bring_temp: float = 0.25  # z-scored Boltzmann temp for marginal preview / PiKL prior in nash mode
     opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
@@ -1786,15 +1787,24 @@ class MatrixSearcher:
         )
 
         if req_me == "teampreview" and not cfg.search_preview:
-            idx = int(np.argmax(my_probs_all)) if cfg.greedy else int(
-                self.rng.choices(range(n_choices), weights=my_probs_all, k=1)[0]
-            )
+            if cfg.greedy or cfg.preview_temp == 0.0:
+                tp_probs = my_probs_all
+                idx = int(np.argmax(my_probs_all))
+            elif cfg.preview_temp > 0.0:
+                log_p = np.log(np.maximum(my_probs_all.astype(np.float64), 1e-12)) / cfg.preview_temp
+                log_p -= log_p.max()
+                tp_probs = np.exp(log_p)
+                tp_probs /= tp_probs.sum()
+                idx = int(self.rng.choices(range(n_choices), weights=tp_probs, k=1)[0])
+            else:
+                tp_probs = my_probs_all
+                idx = int(self.rng.choices(range(n_choices), weights=my_probs_all, k=1)[0])
             return SearchResult(
-                index=idx, choice=choices[idx], probs=my_probs_all, value=root_val, exploitability=0.0,
+                index=idx, choice=choices[idx], probs=tp_probs, value=root_val, exploitability=0.0,
                 candidates=np.arange(n_choices, dtype=np.int32),
                 payoff_matrix=np.zeros((1, n_choices, 1), dtype=np.float64),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0, leaves=0,
-                nash_probs=my_probs_all, raw_value=root_val,
+                nash_probs=tp_probs, raw_value=root_val,
             )
 
         k_me = min(cfg.top_k, n_choices)
