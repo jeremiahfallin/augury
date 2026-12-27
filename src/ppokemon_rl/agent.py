@@ -16,6 +16,7 @@ team-preview picks coordinate with each other. The value is the expected result 
 loss) for the side the observation is from.
 """
 
+import itertools
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ class AgentConfig:
 
 def _mlp(*dims: int) -> nn.Sequential:
     layers = []
-    for a, b in zip(dims, dims[1:]):
+    for a, b in itertools.pairwise(dims):
         layers += [nn.Linear(a, b), nn.ReLU()]
     return nn.Sequential(*layers)
 
@@ -403,7 +404,7 @@ def load_agent(path: str | Path, device: str | torch.device = "cpu") -> tuple[nn
     cfg.setdefault("value_bins", 51)
     cfg.setdefault("hl_gauss_sigma", 0.75)
     cfg.setdefault("event_age_emb", False)
-    if "aux" in cfg and cfg["aux"]:
+    if cfg.get("aux"):
         cfg["aux"] = sync_cts_aux_widths(cfg["aux"])
     agent = make_agent(AgentConfig(**cfg)).to(device)
     raw_model = ckpt.pop("model")

@@ -22,7 +22,7 @@ LATEST = "origin/agent-accepted"
 
 
 def git(*args: str, check: bool = True) -> str:
-    r = subprocess.run(["git", "-C", str(ENGINE), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(ENGINE), *args], capture_output=True, text=True, check=False)
     if check and r.returncode != 0:
         sys.exit(f"git {' '.join(args)} failed: {r.stderr.strip()}")
     return r.stdout.strip()
@@ -47,16 +47,17 @@ def read_showdown_pin() -> str:
 
 
 def validate_bindings() -> tuple[bool, str]:
+    check_script = (
+        "from ppokemon_rl.features import check_engine; "
+        "from ppokemon_rl.structured import check_structured_engine; "
+        "check_engine(); check_structured_engine()"
+    )
     r = subprocess.run(
-        [
-            "uv", "run", "python", "-c",
-            "from ppokemon_rl.features import check_engine; "
-            "from ppokemon_rl.structured import check_structured_engine; "
-            "check_engine(); check_structured_engine()",
-        ],
+        ["uv", "run", "python", "-c", check_script],
         cwd=PROJECT,
         capture_output=True,
         text=True,
+        check=False,
     )
     if r.returncode != 0:
         msg = (r.stderr or r.stdout).strip()
@@ -120,17 +121,26 @@ def main() -> None:
         if moved and not args.no_rollback:
             git("checkout", "-q", "--detach", current)
             if rebuild:
-                restore = subprocess.run(["uv", "sync", "--reinstall-package", "ppk-py"], cwd=PROJECT)
+                restore = subprocess.run(
+                    ["uv", "sync", "--inexact", "--reinstall-package", "ppk-py"],
+                    cwd=PROJECT,
+                    check=False,
+                )
                 if restore.returncode != 0:
                     sys.exit(
                         f"{reason} Rolled engine checkout back to {current[:10]}, "
-                        "but restoring previous ppk-py bindings via `uv sync` failed — rerun `uv sync --reinstall-package ppk-py`."
+                        "but restoring previous ppk-py bindings via `uv sync` failed — rerun `uv sync --inexact --reinstall-package ppk-py`."
                     )
             sys.exit(f"{reason} Rolled engine checkout back to {current[:10]} so engine_commit() stays accurate.")
         sys.exit(f"{reason} (engine checkout left at {new[:10]}; bindings may be stale).")
 
     # Rebuild: uv doesn't notice Rust source changes in a path dependency by itself.
-    r = subprocess.run(["uv", "sync", "--reinstall-package", "ppk-py"], cwd=PROJECT)
+    # `--inexact` preserves optional dependency groups (e.g. `--group showdown` / `poke-env`).
+    r = subprocess.run(
+        ["uv", "sync", "--inexact", "--reinstall-package", "ppk-py"],
+        cwd=PROJECT,
+        check=False,
+    )
     if r.returncode != 0:
         _rollback("uv sync failed.")
     ok, err = validate_bindings()

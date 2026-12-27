@@ -37,12 +37,17 @@ from .engine import PROJECT_DIR, active_dex_vocab, engine_commit
 from .evaluate import play_match
 from .features import check_engine
 from .league import League
-from .ppo import (Config as PPOConfig, assert_model_finite, collect, make_adam, maybe_compile,
-                  ppo_update, resolve_amp, update_ema)
-from .structured import (MON_ACTIVE_A_COL, MON_ACTIVE_B_COL, MON_FAINTED_COL,
-                         MON_PERISH_DURATION_COL, StructuredObs, check_structured_engine)
-from .teams import (VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list,
-                    build_team_pool)
+from .ppo import Config as PPOConfig
+from .ppo import assert_model_finite, collect, make_adam, maybe_compile, ppo_update, resolve_amp, update_ema
+from .structured import (
+    MON_ACTIVE_A_COL,
+    MON_ACTIVE_B_COL,
+    MON_FAINTED_COL,
+    MON_PERISH_DURATION_COL,
+    StructuredObs,
+    check_structured_engine,
+)
+from .teams import VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list, build_team_pool
 from .tournament import discover_run_checkpoints
 from .value_loss import VALID_VALUE_LOSSES, default_value_loss_for_mode
 

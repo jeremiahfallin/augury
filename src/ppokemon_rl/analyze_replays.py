@@ -391,7 +391,7 @@ def analyze_dir(
         turn_mc_cache: dict[int, float] = {}
         cts_pair = (SingleEnvCTSTracker(), SingleEnvCTSTracker()) if (not style_only and use_cts) else None
 
-        for step_idx, ch in enumerate(rec["choices"]):
+        for ch in rec["choices"]:
             c0, c1 = ch.get("p1"), ch.get("p2")
             c_me = c0 if our_side == 0 else c1
             c_opp = c1 if our_side == 0 else c0
@@ -556,9 +556,11 @@ def analyze_dir(
                 t_no: int,
                 snap: ppk_py.Env | None,
                 snap_cts: tuple[SingleEnvCTSTracker, SingleEnvCTSTracker] | None,
+                _cache: dict[int, float] = turn_mc_cache,
+                _side: int = our_side,
             ) -> float | None:
-                if t_no in turn_mc_cache:
-                    return turn_mc_cache[t_no]
+                if t_no in _cache:
+                    return _cache[t_no]
                 if snap is None:
                     return None
                 z0 = (
@@ -566,8 +568,8 @@ def analyze_dir(
                     if snap_cts is not None
                     else mc.label(snap)
                 )
-                val = z0 if our_side == 0 else -z0
-                turn_mc_cache[t_no] = val
+                val = z0 if _side == 0 else -z0
+                _cache[t_no] = val
                 return val
 
             if peak_turn > 0 and peak_env is not None:
@@ -759,7 +761,7 @@ def analyze_dir(
     conf_all = compute_confidence_buckets(*cal_by_phase["all"])
     conf_early = compute_confidence_buckets(*cal_by_phase["early"])
     if phase_cal["all"]["n"] > 0:
-        print(f"\n--- 1c. Value Calibration by Game Phase (positive bias = overconfident) ---")
+        print("\n--- 1c. Value Calibration by Game Phase (positive bias = overconfident) ---")
         print(
             f"  {'Phase':12s} {'n':>5s}  {'mean_V':>7s}  {'pred_WR':>7s}  {'act_WR':>7s}  {'bias':>7s}  "
             f"{'BCE':>6s}  {'Brier':>6s}  |  {'V>=' + f'{lead_thresh:+.2f}':>8s} {'pred':>6s} {'act':>6s} {'bias':>7s}"

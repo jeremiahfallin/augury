@@ -11,7 +11,6 @@ decision limit, engine panics) count half.
 """
 
 import argparse
-from contextlib import ExitStack
 import json
 import math
 import random
@@ -20,14 +19,13 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import ppk_py
 import torch
 
 from .agent import load_agent
-from .bring_value import load_bring_model
-from .cts_belief import load_belief_model
 from .arena import (
     Arena,
     Player,
@@ -38,6 +36,8 @@ from .arena import (
     strip_cli_flags,
     summarize_match,
 )
+from .bring_value import load_bring_model
+from .cts_belief import load_belief_model
 from .engine import engine_commit, random_seed
 from .features import check_engine
 from .move_style import MoveStyleCounter, format_style_table

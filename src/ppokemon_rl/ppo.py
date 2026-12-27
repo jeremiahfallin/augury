@@ -26,7 +26,6 @@ Output goes to `runs/<run>/`: `config.json`, `train.log`, `metrics.jsonl`, check
 """
 
 import argparse
-from contextlib import ExitStack
 import copy
 import dataclasses
 import gc
@@ -35,6 +34,7 @@ import json
 import platform
 import random
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,9 +43,18 @@ import torch
 
 from . import auxiliary
 from .actions import is_preview_mask
-from .agent import (AgentConfig, choice_logits, load_agent, make_agent,
-                    masked_entropy, pad_choices, remap_state_dict_vocab, save_agent,
-                    sync_cts_aux_widths, uniform_kl)
+from .agent import (
+    AgentConfig,
+    choice_logits,
+    load_agent,
+    make_agent,
+    masked_entropy,
+    pad_choices,
+    remap_state_dict_vocab,
+    save_agent,
+    sync_cts_aux_widths,
+    uniform_kl,
+)
 from .arena import SIDES, Arena, PolicyPlayer, normalize_builtin_opponent
 from .cts import CTSTargets
 from .engine import PROJECT_DIR, engine_commit
@@ -57,12 +66,10 @@ from .midgame import RARE_TURNS, START_TURNS
 from .move_style import MoveStyleCounter
 from .samples import SampleWriter
 from .structured import StructuredObs, check_structured_engine
-from .teams import (VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list,
-                    build_team_pool)
+from .teams import VGC_ARCHETYPES, build_archetype_team_pool, build_species_overrides_list, build_team_pool
 from .tournament import Participant, TournamentLedger, discover_run_checkpoints, load_participant
 from .transformer import VALID_SPECIES_MODES, frozen_inference_tables
-from .value_loss import (VALID_VALUE_LOSSES, compute_static_bce, compute_value_loss,
-                         value_mode_for_loss)
+from .value_loss import VALID_VALUE_LOSSES, compute_static_bce, compute_value_loss, value_mode_for_loss
 
 
 @dataclass
@@ -924,7 +931,9 @@ def ppo_update(
     use_priv_tuple = compiled_priv_critic is not None
     # Even minibatches of about --minibatch decisions, so no short leftover one gets a full step.
     chunks = max(1, round(n_kept / cfg.minibatch))
-    for epochs in range(1, cfg.epochs + 1):
+    epochs = 0
+    for ep in range(1, cfg.epochs + 1):
+        epochs = ep
         kls_t: list[torch.Tensor] = []
         for mb_cpu in torch.randperm(n_kept).tensor_split(chunks):
             mb_np = mb_cpu.numpy()
@@ -1404,7 +1413,7 @@ def load_resume(
         ckpt_cfg.setdefault("value_mode", "scalar")
         ckpt_cfg.setdefault("value_bins", 51)
         ckpt_cfg.setdefault("hl_gauss_sigma", 0.75)
-        if "aux" in ckpt_cfg and ckpt_cfg["aux"]:
+        if ckpt_cfg.get("aux"):
             ckpt_cfg["aux"] = sync_cts_aux_widths(ckpt_cfg["aux"])
         normalized = dataclasses.asdict(AgentConfig(**ckpt_cfg))
         cur_cfg = dataclasses.asdict(agent.config)
@@ -1440,12 +1449,14 @@ def load_resume(
             if k not in target_sd and k.startswith(_mp_prefixes):
                 filtered.pop(k)
             elif k in target_sd and filtered[k].shape != target_sd[k].shape and (
-                k.startswith("value_head.") or k.startswith("value.")
+                k.startswith(("value_head.", "value."))
             ):
                 filtered.pop(k)
                 dropped_val.append(k)
         incompat = agent.load_state_dict(filtered, strict=False)
-        allowed_missing = lambda k: k.startswith("aux.") or k.startswith(_mp_prefixes) or k in dropped_val
+
+        def allowed_missing(k: str) -> bool:
+            return k.startswith("aux.") or k.startswith(_mp_prefixes) or k in dropped_val
         if incompat.unexpected_keys or any(not allowed_missing(k) for k in incompat.missing_keys):
             raise SystemExit(
                 f"--resume warm-start mismatch: missing={incompat.missing_keys}, "
@@ -2027,8 +2038,8 @@ def main() -> None:
             player = PolicyPlayer(agent, cfg.device, amp=use_amp, loops=eval_loops)
             # Recordable sodium eval battles feed SampleWriter when $PPK_SAMPLES_DIR is set.
             eval_fast_rng = samples.folder is None
-            eval_kw = dict(envs=cfg.envs, max_decisions=cfg.max_decisions, team_pool=eval_pool,
-                           threads=cfg.threads, fast_rng=eval_fast_rng, samples=samples, cts=cfg.cts)
+            eval_kw = {"envs": cfg.envs, "max_decisions": cfg.max_decisions, "team_pool": eval_pool,
+                           "threads": cfg.threads, "fast_rng": eval_fast_rng, "samples": samples, "cts": cfg.cts}
             stats["vs_random"] = play_match(player, "random", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_maxbp"] = play_match(player, "max_base_power", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]
             stats["vs_heuristic"] = play_match(player, "simple_heuristics", cfg.eval_battles, eval_rng, **eval_kw)["win_rate"]

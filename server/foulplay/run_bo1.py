@@ -21,7 +21,6 @@ from pathlib import Path
 # Imported from /foul-play inside the container
 import constants
 from config import BotModes, FoulPlayConfig, SaveReplay, init_logging
-from data import all_move_json, pokedex
 from data.mods.apply_mods import apply_mods
 from data.pkmn_sets import CUSTOM_SET_DATA, SmogonSets
 from fp import run_battle
@@ -30,6 +29,11 @@ from fp.search import main as search_main
 from fp.websocket_client import PSWebsocketClient
 from teams.load_team import load_team
 from teams.team_converter import export_to_dict, export_to_packed
+
+try:
+    from websockets.exceptions import WebSocketException
+except ImportError:
+    WebSocketException = OSError
 
 logger = logging.getLogger("foulplay_bo1")
 
@@ -129,7 +133,7 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                     data = json.loads(parts[2])
                     pending.clear()
                     pending.update(data.get("challengesFrom") or {})
-                except Exception:
+                except (json.JSONDecodeError, TypeError, AttributeError):
                     pass
             elif len(parts) >= 5 and parts[1] == "pm" and _norm(parts[3]) == want_user:
                 sender = parts[2].strip()
@@ -255,7 +259,7 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
         frames = [msg]
         prefix = f"|showteam|{battle.opponent.name}|"
         saw_tp = constants.START_TEAM_PREVIEW in msg
-        showteam_line = next((l for l in msg.split("\n") if l.startswith(prefix)), None)
+        showteam_line = next((line for line in msg.split("\n") if line.startswith(prefix)), None)
         deadline = asyncio.get_running_loop().time() + 30.0
 
         def _check_startup_abort(text: str) -> str | None:
@@ -277,21 +281,21 @@ def patch_foul_play(tp_time_ms: int, no_security: bool) -> None:
                 break
             try:
                 msg = await asyncio.wait_for(ps_websocket_client.receive_message(), timeout=rem)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 abort = "timeout"
                 break
             frames.append(msg)
             if constants.START_TEAM_PREVIEW in msg:
                 saw_tp = True
             if showteam_line is None:
-                showteam_line = next((l for l in msg.split("\n") if l.startswith(prefix)), None)
+                showteam_line = next((line for line in msg.split("\n") if line.startswith(prefix)), None)
             abort = _check_startup_abort(msg)
 
         if abort is not None or showteam_line is None or not saw_tp:
             try:
                 await ps_websocket_client.send_message(battle.battle_tag, ["/forfeit"])
                 await ps_websocket_client.send_message("", [f"/leave {battle.battle_tag}"])
-            except Exception:
+            except (TimeoutError, OSError, WebSocketException, RuntimeError):
                 pass
             if abort == "ots_rejected":
                 raise RuntimeError(
@@ -452,7 +456,7 @@ async def main_async(args: argparse.Namespace) -> None:
             await ws.accept_challenge(
                 FoulPlayConfig.pokemon_format, current_team[0][0], None, on_pair_cmd=_on_pair_cmd,
             )
-            team_packed, team_dict, team_label, pair_tag = current_team[0]
+            _team_packed, team_dict, team_label, pair_tag = current_team[0]
             winner, _, _ = await run_battle.pokemon_battle(
                 ws,
                 FoulPlayConfig.pokemon_format,
@@ -474,7 +478,7 @@ async def main_async(args: argparse.Namespace) -> None:
             traceback.print_exc()
             try:
                 await ws.close()
-            except Exception:
+            except (TimeoutError, OSError, WebSocketException, RuntimeError):
                 pass
             await asyncio.sleep(1.0)
             ws = await PSWebsocketClient.create(

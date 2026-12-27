@@ -1,11 +1,11 @@
 """The engine this project trains on: the sibling `ppokemon-engine` checkout."""
 
-from functools import lru_cache
 import json
 import os
 import random
 import secrets
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +88,7 @@ def active_regulation_dir() -> Path | None:
     for d in cands:
         try:
             vocab = regulation_vocab(d)
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError):
             continue
         sp_last = vocab["species"][-1]
         mv_last = vocab["moves"][-1]
@@ -121,7 +121,7 @@ def active_format_id(default: str = _DEFAULT_FORMAT_ID) -> str:
                 fid = str(json.loads(fmt_path.read_text(encoding="utf-8")).get("id") or "").strip()
                 if fid:
                     return fid
-            except Exception:
+            except (OSError, ValueError, AttributeError, TypeError):
                 pass
     return default
 
@@ -160,7 +160,7 @@ def infer_checkpoint_vocab(state_dict: dict[str, Any]) -> dict[str, list[str]] |
             continue
         try:
             vocab = regulation_vocab(d)
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError):
             continue
         # Rust `ppk_py` sizes `*_VOCAB` = table_len + 1 (pad) + 16 headroom (+1..2 pre-interned moves).
         d_sp = sp_rows - len(vocab["species"])
@@ -188,7 +188,7 @@ def greninja_bond_legal() -> bool:
     try:
         species = json.loads(leg_path.read_text(encoding="utf-8")).get("species") or ()
         return "greninjabond" in species
-    except Exception:
+    except (OSError, ValueError, AttributeError, TypeError):
         return False
 
 

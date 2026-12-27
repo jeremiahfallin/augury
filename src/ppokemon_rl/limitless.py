@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -449,7 +449,7 @@ def _build_reference_spread_index(path: Path = REGMD_META_POOL_PATH) -> dict[tup
         return idx
     try:
         teams, _ = load_teams_json(path)
-    except Exception:
+    except (OSError, ValueError, KeyError, TypeError):
         return idx
     for team in teams:
         for mon in team:
@@ -536,8 +536,8 @@ def convert_limitless_decklist(
             "ability": ab_name,
             "moves": moves,
             "nature": nature,
-            "evs": {s: 0 for s in STATS},
-            "ivs": {s: 31 for s in STATS},
+            "evs": dict.fromkeys(STATS, 0),
+            "ivs": dict.fromkeys(STATS, 31),
             "gender": "",
             "level": 50,
         })
@@ -769,7 +769,7 @@ def scrape_limitless_regmd(
         fmt = str(t.get("format") or "")
         try:
             standings = client.get_standings(tid)
-        except Exception as e:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
             if verbose:
                 print(f"[limitless] WARN {tid} ({tname}): {e}", flush=True)
             continue
@@ -886,7 +886,7 @@ def scrape_limitless_regmd(
             regmd_teams, _ = load_teams_json(REGMD_META_POOL_PATH)
             regmd_sigs = {team_ots_signature(t) for t in regmd_teams}
             overlap_with_regmd = sum(1 for t in teams_out if team_ots_signature(t) in regmd_sigs)
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError):
             pass
 
     return {
@@ -896,7 +896,7 @@ def scrape_limitless_regmd(
         "source": {
             "platform": "Limitless Tournament Platform",
             "api": LIMITLESS_API_BASE,
-            "scraped_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "scraped_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "since": since,
             "min_players": min_players,
             "min_wins": min_wins,

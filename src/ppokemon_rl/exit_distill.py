@@ -290,10 +290,10 @@ def collect_search_nash(
         host = None
         if mode == "builtin":
             bname = "simple_heuristics" if rng.random() < 0.75 else "max_base_power"
-            common = dict(
-                threads=1, record=False, fast_rng=True, autoreset="off",
-                opponent=bname, side_randomize=True, observe_builtin=False,
-            )
+            common = {
+                "threads": 1, "record": False, "fast_rng": True, "autoreset": "off",
+                "opponent": bname, "side_randomize": True, "observe_builtin": False,
+            }
             host = (
                 ppk_py.VecEnv.from_pool(1, team_pool, random_seed(rng), **common)
                 if team_pool is not None

@@ -27,13 +27,13 @@ Supports three fine-tuning modes on a strict battle-ID train/val split:
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import copy
 import glob
 import json
 import math
 import random
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,8 @@ from .structured import (
     inject_world_stats,
     observe_env_structured,
 )
+from .teams import build_team_pool
+from .transformer import frozen_inference_tables
 from .value_loss import (
     VALID_VALUE_LOSSES,
     compute_static_bce,
@@ -71,8 +73,6 @@ from .value_loss import (
     default_value_loss_for_mode,
     value_mode_for_loss,
 )
-from .teams import build_team_pool
-from .transformer import frozen_inference_tables
 
 SRC_OFFPOLICY = 0
 SRC_SEARCH_TRAJ = 1
@@ -291,15 +291,15 @@ def collect_offpolicy_vec(
     builtin = normalize_builtin_opponent(opponent) if isinstance(opponent, str) else None
     opp_is_cts = bool(cts if opponent is agent else getattr(opponent, "cts", False))
     master = random_seed(rng)
-    common = dict(
-        threads=threads or None,
-        record=False,
-        fast_rng=True,
-        autoreset="same_step",
-        opponent=builtin,
-        side_randomize=bool(builtin is not None),
-        observe_builtin=bool(builtin is not None),
-    )
+    common = {
+        "threads": threads or None,
+        "record": False,
+        "fast_rng": True,
+        "autoreset": "same_step",
+        "opponent": builtin,
+        "side_randomize": bool(builtin is not None),
+        "observe_builtin": bool(builtin is not None),
+    }
     venv = (
         ppk_py.VecEnv.from_pool(n_envs, team_pool, master, **common)
         if team_pool is not None
@@ -673,10 +673,10 @@ def collect_offpolicy_mc(
         host = None
         if kind in ("heuristic", "maxbp"):
             bname = "simple_heuristics" if kind == "heuristic" else "max_base_power"
-            common = dict(
-                threads=1, record=False, fast_rng=True, autoreset="off",
-                opponent=bname, side_randomize=True, observe_builtin=False,
-            )
+            common = {
+                "threads": 1, "record": False, "fast_rng": True, "autoreset": "off",
+                "opponent": bname, "side_randomize": True, "observe_builtin": False,
+            }
             host = (
                 ppk_py.VecEnv.from_pool(1, team_pool, random_seed(rng), **common)
                 if team_pool is not None
@@ -1042,7 +1042,7 @@ def _split_pairs_by_battle(
     by_src: dict[int, list[int]] = {}
     for b, s in bid_to_src.items():
         by_src.setdefault(s, []).append(b)
-    for s, bids in by_src.items():
+    for bids in by_src.values():
         bids_sorted = sorted(bids)
         rng.shuffle(bids_sorted)
         n_val = max(1, int(round(len(bids_sorted) * val_frac))) if len(bids_sorted) >= 2 else 0
@@ -1257,7 +1257,8 @@ def train_value_ft(
             if k in dst_sd and src_sd[k].shape != dst_sd[k].shape and k.startswith("value_head."):
                 src_sd.pop(k)
         missing, unexpected = upgraded.load_state_dict(src_sd, strict=False)
-        ok_miss = lambda k: k.startswith("world_stat_proj.") or k.startswith("value_head.")
+        def ok_miss(k: str) -> bool:
+            return k.startswith(("world_stat_proj.", "value_head."))
         if unexpected or not all(ok_miss(k) for k in missing):
             raise RuntimeError(f"unexpected state_dict diff upgrading checkpoint: missing={missing}, unexpected={unexpected}")
         upgraded.world_stats = bool(new_cfg.world_stats)

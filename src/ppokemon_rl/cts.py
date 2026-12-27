@@ -38,8 +38,13 @@ from .structured import (
     StructuredObs,
     observe_env_structured,
 )
-from .teams import (LIMITLESS_REGMD_POOL_PATH, META_POOL_PATH, REGMD_META_POOL_PATH,
-                    active_meta_pool_path, load_teams_json)
+from .teams import (
+    LIMITLESS_REGMD_POOL_PATH,
+    META_POOL_PATH,
+    REGMD_META_POOL_PATH,
+    active_meta_pool_path,
+    load_teams_json,
+)
 
 # `mon_feats` column indices from Rust `structured.rs`
 MON_MEGA_COL = 20
@@ -125,7 +130,7 @@ def _is_mega_stone_name(it: str) -> bool:
     n = _norm(it)
     if not n or n in ("eviolite", "lightclay", "whiteherb", "miracleseed"):
         return False
-    return n.endswith("ite") or n.endswith("itex") or n.endswith("itey") or n.endswith("itez")
+    return n.endswith(("ite", "itex", "itey", "itez"))
 
 
 def _probe_item_ability_ids(
@@ -182,13 +187,13 @@ def _probe_item_ability_ids(
                     n = _norm(chunk_ab[j])
                     ability_to_id[n] = aid
                     id_to_ability.setdefault(aid, n)
-        except Exception:
+        except (ValueError, RuntimeError, KeyError, TypeError):
             for j in range(max(len(chunk_it), len(chunk_ab))):
                 single_t1 = [team1[j]] + [{"species": probe_species, "level": 50, "moves": [probe_move]}] * 5
                 try:
                     env = ppk_py.Env("1,2,3,4", single_t1, dummy_t2)
                     env.observe_structured_into(0, field_b, ids_b, feats_b, hist_b)
-                except Exception:
+                except (ValueError, RuntimeError, KeyError, TypeError):
                     continue
                 if j < len(chunk_it) and int(ids_b[0, 1]) > 0:
                     n = _norm(chunk_it[j])
@@ -241,7 +246,7 @@ def _base_dex_id_maps() -> tuple[
     for sp_name in list(all_sp_names):
         try:
             sd = ppk_py.species_data(sp_name)
-        except Exception:
+        except (ValueError, KeyError, RuntimeError):
             continue
         all_sp_names.add(sd["name"])
         for of in sd.get("otherFormes") or ():
@@ -427,7 +432,7 @@ def _cts_dex_maps_cached(prior_key: str) -> CTSDexMaps:
             try:
                 sd = ppk_py.species_data(sp_name)
                 cands.extend(sd.get("otherFormes") or ())
-            except Exception:
+            except (ValueError, KeyError, RuntimeError):
                 pass
             for cand in cands:
                 idx = ppk_py.dex_lookup("species", _norm(cand))
@@ -519,7 +524,7 @@ class CTSTargets:
         return int(self.foe_item.shape[0])
 
     @staticmethod
-    def concat(items: list["CTSTargets"]) -> "CTSTargets":
+    def concat(items: list[CTSTargets]) -> CTSTargets:
         if len(items) == 1:
             return items[0]
         return CTSTargets(
@@ -531,7 +536,7 @@ class CTSTargets:
             unrev_ability=np.concatenate([x.unrev_ability for x in items], axis=0),
         )
 
-    def slice_rows(self, idx: np.ndarray) -> "CTSTargets":
+    def slice_rows(self, idx: np.ndarray) -> CTSTargets:
         return CTSTargets(
             foe_item=self.foe_item[idx].copy(),
             foe_ability=self.foe_ability[idx].copy(),
@@ -603,8 +608,8 @@ class VecCTSTracker:
 
     def seed_from_single(
         self,
-        me_tracker: "SingleEnvCTSTracker",
-        opp_tracker: "SingleEnvCTSTracker | None",
+        me_tracker: SingleEnvCTSTracker,
+        opp_tracker: SingleEnvCTSTracker | None,
         side: int,
         slot_indices: np.ndarray | None = None,
     ) -> None:
@@ -870,7 +875,7 @@ class SingleEnvCTSTracker:
         self._nick_to_ti: dict[str, int] = {}
         self._active_slot_to_ti: dict[str, int] = {}
 
-    def snapshot(self) -> "SingleEnvCTSTracker":
+    def snapshot(self) -> SingleEnvCTSTracker:
         """Cheap independent copy (for 1-ply lookahead leaves so hypothetical reveals don't leak to root)."""
         dup = SingleEnvCTSTracker()
         dup._vec.rev_item = self._vec.rev_item.copy()
@@ -1086,7 +1091,7 @@ def sample_cts_world_sets(
             try:
                 sd = ppk_py.species_data(sp_raw)
                 has_mega_forme = any("mega" in _norm(of) for of in (sd.get("otherFormes") or ()))
-            except Exception:
+            except (ValueError, KeyError, RuntimeError):
                 pass
 
         # 1. Sample or fix item (honoring itemGone, revealed item, species Mega Stone, and Item Clause)

@@ -41,6 +41,8 @@ start() {
   docker run -d --name "$NAME" --cpuset-cpus=0-9,12-19 --memory 4g \
     -v "$RUNNER:/foul-play/run_bo1.py:ro" \
     -v "$TEAMS:/teams/teams_meta.json:ro" \
+    -v "$ROOT/ppokemon-rl/pools:/pools:ro" \
+    -v "$ROOT/ppokemon-rl/runs:/runs:ro" \
     "$IMAGE" python3 /foul-play/run_bo1.py "$@" >/dev/null
   sleep 2
   docker logs "$NAME" 2>&1 | tail -n 10

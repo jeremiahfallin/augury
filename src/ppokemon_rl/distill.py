@@ -174,7 +174,9 @@ def distill_update(
     teacher.eval()
     v_mode = str(getattr(student.config, "value_mode", "scalar"))
     v_loss_type = str(cfg.value_loss).lower().strip()
-    stats: dict[str, list[float]] = {"kl": [], "val_mse": [], "top1_agree": [], "aux_loss": []}
+    stats: dict[str, list[float]] = {
+        "kl": [], "val_mse": [], "val_loss": [], "top1_agree": [], "aux_loss": [],
+    }
     n = len(roll)
     chunks = max(1, round(n / cfg.minibatch))
     inv_t = 1.0 / max(cfg.temp, 1e-3)
@@ -238,8 +240,10 @@ def distill_update(
 
             with torch.no_grad():
                 agree = (s_scores.argmax(dim=1) == t_scores.argmax(dim=1)).float().mean().item()
+                val_mse = float(F.mse_loss(s_val.float(), t_val).item())
             stats["kl"].append(float(kl_loss.item()))
-            stats["val_mse"].append(float(val_loss.item()))
+            stats["val_mse"].append(val_mse)
+            stats["val_loss"].append(float(val_loss.item()))
             stats["top1_agree"].append(float(agree))
             stats["aux_loss"].append(aux_l_val)
 
@@ -486,9 +490,14 @@ def main() -> None:
 
         mode_tag = "DAgger" if dagger_active else "Teach "
         opp_str = f"  opp {u_stats['opp_acc']:.0%}" if "opp_acc" in u_stats else ""
+        val_str = (
+            f"vmse {u_stats['val_mse']:.4f}"
+            if cfg.value_loss == "mse"
+            else f"vloss({cfg.value_loss}) {u_stats['val_loss']:.4f}  vmse {u_stats['val_mse']:.4f}"
+        )
         msg = (
             f"chunk {ch:3d}/{cfg.chunks} [{mode_tag}]  {len(roll):6,d} dec ({total_dec/1e6:4.2f}M)  "
-            f"lr {lr:.1e}  kl {u_stats['kl']:.4f}  vmse {u_stats['val_mse']:.4f}  "
+            f"lr {lr:.1e}  kl {u_stats['kl']:.4f}  {val_str}  "
             f"top1 {u_stats['top1_agree']:.1%}{opp_str}  "
             f"({t1-t0:.1f}s col + {t2-t1:.1f}s trn)"
         )

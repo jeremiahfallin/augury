@@ -630,18 +630,18 @@ class Arena:
             self._slot_pair_id = [None] * n
         else:
             master = random_seed(rng)
-            common = dict(
-                species_overrides=species_overrides,
-                threads=threads if (threads and threads > 0) else None,
-                record=want_record,
-                fast_rng=fast_rng,
-                autoreset=autoreset,
-                reset_fast_rng=fast_rng,
-                spin_us=spin_us,
-                opponent=builtin_opponent if builtin_opponent is not None else "external",
-                side_randomize=builtin_opponent is not None,
-                observe_builtin=False,
-            )
+            common = {
+                "species_overrides": species_overrides,
+                "threads": threads if (threads and threads > 0) else None,
+                "record": want_record,
+                "fast_rng": fast_rng,
+                "autoreset": autoreset,
+                "reset_fast_rng": fast_rng,
+                "spin_us": spin_us,
+                "opponent": builtin_opponent if builtin_opponent is not None else "external",
+                "side_randomize": builtin_opponent is not None,
+                "observe_builtin": False,
+            }
             if team_pool is not None:
                 self.venv = ppk_py.VecEnv.from_pool(n, team_pool, master, **common)
             else:

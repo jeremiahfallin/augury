@@ -22,8 +22,18 @@ import numpy as np
 import ppk_py
 import torch
 
-from .features import (MOVE_REQUESTS, NO_ID, OVR_FOE_BASE, OVR_FOE_STRIDE, OVR_OWN_BASE,
-                       OVR_OWN_STRIDE, OWN_BASE, OWN_COUNT, OWN_STRIDE, TEAM_SIZE)
+from .features import (
+    MOVE_REQUESTS,
+    NO_ID,
+    OVR_FOE_BASE,
+    OVR_FOE_STRIDE,
+    OVR_OWN_BASE,
+    OVR_OWN_STRIDE,
+    OWN_BASE,
+    OWN_COUNT,
+    OWN_STRIDE,
+    TEAM_SIZE,
+)
 
 STRUCT_VERSION = 1
 FIELD_DIM = 42
@@ -144,6 +154,7 @@ def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     import json
     import re
+
     from .cts import cts_dex_maps
     from .engine import active_regulation_dir
 
@@ -157,7 +168,8 @@ def legal_dex_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     mega_mask = np.zeros((n_sp, n_it), dtype=bool)
 
     maps = cts_dex_maps("none")
-    norm = lambda s: re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+    def norm(s):
+        return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
 
     # Resolve changesFrom & baseSpecies maps from active regulation species.json so Mega/alt
     # formes inherit learnsets (e.g. Floette-Mega -> changesFrom Floette-Eternal, since base

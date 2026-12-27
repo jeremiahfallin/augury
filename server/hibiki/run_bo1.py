@@ -25,6 +25,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+
 # Expects openVGCengine repo root via --openvgc-root (default /hibiki)
 def _add_paths(root: Path) -> None:
     for p in (root / "trainer", root / "suite"):
@@ -269,7 +270,7 @@ async def main_async(args: argparse.Namespace) -> None:
         battle = None
         try:
             # Wait for the next challenge, skipping duplicate queue entries from |updatechallenges| + |pm|
-            user, fmt = await client.challenges.get()
+            user, _fmt = await client.challenges.get()
             while not client.challenges.empty():
                 u2, f2 = client.challenges.get_nowait()
                 if to_id(u2) != to_id(user):

@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import random
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -307,13 +306,16 @@ def run_lying_test(
 
 
 def format_lying_report(res: dict[str, Any]) -> str:
-    lines = [
+    header = (
         f"Species Lying Test | arch={res['arch']} cts={res['cts']} "
         f"species_mode={res.get('species_mode', 'legacy')} "
-        f"hide_species={res['hide_species']} teams={res['teams']} n={res['n_positions']}",
+        f"hide_species={res['hide_species']} teams={res['teams']} n={res['n_positions']}"
+    )
+    cols = (
         f"{'mode':14s} {'|Δval| mean':>11s} {'|Δlogit| mean':>13s} {'|Δlogit| p95':>12s} "
-        f"{'KL(orig||lie)':>13s} {'top1 flip%':>10s}",
-    ]
+        f"{'KL(orig||lie)':>13s} {'top1 flip%':>10s}"
+    )
+    lines = [header, cols]
     for mode, m in res["modes"].items():
         lines.append(
             f"{mode:14s} {m['mean_abs_dval']:11.4f} {m['mean_abs_dlogit']:13.4f} "

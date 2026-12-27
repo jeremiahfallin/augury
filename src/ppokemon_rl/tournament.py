@@ -330,11 +330,11 @@ class TournamentLedger:
                     continue
                 if a < b:
                     m = self.matches.get((a, b))
-                    w, l, d = (m["wins"], m["losses"], m["draws"]) if m else (0, 0, 0)
+                    w, losses, d = (m["wins"], m["losses"], m["draws"]) if m else (0, 0, 0)
                 else:
                     m = self.matches.get((b, a))
-                    w, l, d = (m["losses"], m["wins"], m["draws"]) if m else (0, 0, 0)
-                g = w + l + d
+                    w, losses, d = (m["losses"], m["wins"], m["draws"]) if m else (0, 0, 0)
+                g = w + losses + d
                 row_wr.append(round((w + 0.5 * d) / g, 4) if g > 0 else None)
                 row_g.append(g)
             matrix.append(row_wr)
@@ -365,7 +365,7 @@ class TournamentLedger:
         tmp.replace(path)
 
     @classmethod
-    def load(cls, path: Path) -> "TournamentLedger":
+    def load(cls, path: Path) -> TournamentLedger:
         data = json.loads(path.read_text(encoding="utf-8"))
         led = cls(
             teams=data.get("teams", "meta"),
@@ -432,7 +432,7 @@ def discover_run_checkpoints(run_dir: Path, max_milestones: int = 8, max_exploit
     milestones = sorted(run_dir.glob("update_*.pt"))
     if len(milestones) > max_milestones:
         idxs = np.linspace(0, len(milestones) - 1, max_milestones, dtype=int)
-        milestones = [milestones[i] for i in sorted(set(int(x) for x in idxs))]
+        milestones = [milestones[i] for i in sorted({int(x) for x in idxs})]
     for p in milestones:
         found.append((p.stem, p, "milestone"))
     exp_dir = run_dir / "exploiters"

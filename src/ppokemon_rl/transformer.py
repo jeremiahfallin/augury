@@ -23,8 +23,8 @@ Attention uses explicit `matmul` + masking (sequence length T=29) so `torch.vmap
 and CUDA BF16 autocast work reliably without SDPA vmap limitations.
 """
 
-from contextlib import contextmanager
 import math
+from contextlib import contextmanager
 
 import numpy as np
 import ppk_py
@@ -35,9 +35,20 @@ from torch.nn import functional as F
 from .actions import N_LOGITS, NULL
 from .agent import AgentConfig
 from .features import TEAM_SIZE, symlog
-from .structured import (FIELD_DIM, HISTORY_LEN, MON_FEATS, MON_ITEM_GONE_COL, MON_MEGA_COL,
-                         MON_ROWS, MON_STAT_SLICE, MOVE_NUM_DIM, SPECIES_FEAT_DIM, StructuredObs,
-                         dex_tables_arrays, legal_dex_tables)
+from .structured import (
+    FIELD_DIM,
+    HISTORY_LEN,
+    MON_FEATS,
+    MON_ITEM_GONE_COL,
+    MON_MEGA_COL,
+    MON_ROWS,
+    MON_STAT_SLICE,
+    MOVE_NUM_DIM,
+    SPECIES_FEAT_DIM,
+    StructuredObs,
+    dex_tables_arrays,
+    legal_dex_tables,
+)
 from .value_loss import VALID_VALUE_MODES, expected_value_from_logits, hl_gauss_bin_centers
 
 COND_VOCAB = 1024

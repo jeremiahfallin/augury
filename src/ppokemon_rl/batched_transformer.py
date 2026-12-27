@@ -400,7 +400,7 @@ class BatchedTransformerRunner:
         entity_q = 1 + MON_ROWS
         has_post = self.n_post > 0
         has_core = self.n_core > 0 and self.n_loops > 0
-        blk_kw = dict(n_heads=self.n_heads, head_dim=self.head_dim, scale=self.attn_scale)
+        blk_kw = {"n_heads": self.n_heads, "head_dim": self.head_dim, "scale": self.attn_scale}
 
         x0 = tokens
         for bi in range(self.n_pre):

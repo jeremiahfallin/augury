@@ -105,7 +105,7 @@ class Block:
 
 def _layout() -> tuple[Block, Block, Block]:
     """The global, own-Pokémon and foe-Pokémon blocks (docs/OBSERVATION.md, v2)."""
-    g = Block(list(range(0, OWN_BASE)) + list(range(1251, FOE_BASE))
+    g = Block(list(range(OWN_BASE)) + list(range(1251, FOE_BASE))
               + list(range(R07_VOL_BASE, R07_VOL_BASE + 2 * R07_VOL_STRIDE)))
     g.opt(5)  # team preview maxChosenTeamSize
     for at in MOVE_REQUESTS:

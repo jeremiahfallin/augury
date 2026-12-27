@@ -27,9 +27,18 @@ import torch
 from torch.nn import functional as F
 
 from .actions import COMPONENTS, N_LOGITS, NULL
-from .agent import choice_logits, pad_choices
-from .features import (FOE_BASE, FOE_STRIDE, NO_ID, OWN_BASE, OWN_COUNT, OWN_STRIDE,
-                       R07_FOE_BASE, R07_FOE_STRIDE, TEAM_SIZE)
+from .agent import choice_logits
+from .features import (
+    FOE_BASE,
+    FOE_STRIDE,
+    NO_ID,
+    OWN_BASE,
+    OWN_COUNT,
+    OWN_STRIDE,
+    R07_FOE_BASE,
+    R07_FOE_STRIDE,
+    TEAM_SIZE,
+)
 
 TURN, WEATHER, TERRAIN = 0, 42, 50  # observation offsets
 WEATHERS = ("", "sunnyday", "raindance", "sandstorm", "snowscape")

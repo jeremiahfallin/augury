@@ -21,6 +21,7 @@ If both sides did play the same way, every gap and every change after preview wo
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import random
@@ -35,8 +36,8 @@ import ppk_py
 import torch
 
 from .actions import COMPONENTS, TEAM_PREVIEW, encode_vec_rows
-from .arena import MAX_ROWS_PER_SIDE, Player, PolicyPlayer
 from .agent import load_agent
+from .arena import MAX_ROWS_PER_SIDE, Player, PolicyPlayer
 from .cts import SingleEnvCTSTracker, VecCTSTracker
 from .engine import engine_commit, random_seed
 from .features import OBS_LEN, REQUEST_STATE, check_engine
@@ -213,7 +214,7 @@ def ground_table(games: list[Rated], turns: list[int]) -> list[dict[str, Any]]:
     and from the last turn in `turns` to the end. A finished game stays at its result, so each change
     is an average over all games; `games` counts those still going when the stretch began."""
     marks = sorted(turns)
-    names = ["preview"] + [f"turns {a}-{b - 1}" if b - a > 1 else f"turn {a}" for a, b in zip(marks, marks[1:])]
+    names = ["preview"] + [f"turns {a}-{b - 1}" if b - a > 1 else f"turn {a}" for a, b in itertools.pairwise(marks)]
     names.append(f"turn {marks[-1]}+")
     paths = [[0.5, *(g.chances.get(t, g.result) for t in marks), g.result] for g in games]
     rows = []
@@ -264,7 +265,8 @@ def rate_games(blobs: Iterator[dict], even: EvenPlay, turns: list[int], *, log_e
 
 
 def format_report(report: dict) -> str:
-    pts = lambda x: f"{100 * x:+6.1f}"
+    def pts(x):
+        return f"{100 * x:+6.1f}"
     lines = [f"{len(report['games'])} games, our score {100 * report['score']:.1f}%",
              "", "On reaching a turn    games   our chance*   our score      gap"]
     for r in report["reached"]:

@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -241,7 +241,7 @@ def _is_mega_stone(item: str) -> bool:
     it = _norm(item)
     if not it or it in ("eviolite", "lightclay", "whiteherb", "miracleseed"):
         return False
-    return it.endswith("ite") or it.endswith("itex") or it.endswith("itey") or it.endswith("itez")
+    return it.endswith(("ite", "itex", "itey", "itez"))
 
 
 def calc_hp(base: int, sp: int) -> int:
@@ -611,10 +611,11 @@ def build_candidate_pool_and_prior(
     if off_mode == "mixed":
         alt = dump_stat
         d_alt = off_stat
-        kw_alt = lambda ov, **r: {
-            "hp": r.get("hp", 0), "atk": ov if alt == "atk" else 0, "dfn": r.get("dfn", 0),
-            "spa": ov if alt == "spa" else 0, "spd": r.get("spd", 0), "spe": r.get("spe", 0),
-        }
+        def kw_alt(ov, **r):
+            return {
+                "hp": r.get("hp", 0), "atk": ov if alt == "atk" else 0, "dfn": r.get("dfn", 0),
+                "spa": ov if alt == "spa" else 0, "spd": r.get("spd", 0), "spe": r.get("spe", 0),
+            }
         cands.append(_make_spread(**kw_alt(32, hp=2, spe=32), plus="spe", minus=d_alt, archetype="fast_spe"))
         cands.append(_make_spread(**kw_alt(32, hp=32, spe=2), plus=alt, minus=d_alt, archetype="bulky_off"))
 

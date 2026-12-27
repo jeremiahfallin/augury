@@ -38,7 +38,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import ppk_py
 import torch
 
 from .actions import NULL, PICKS, PREVIEW, REQUEST_STATE, TEAM_PREVIEW
@@ -475,9 +474,11 @@ def evaluate_species(
     else:
         assert player_b is not None
         if is_selfplay:
-            pairing = lambda _idx: (player_a, player_a)
+            def pairing(_idx):
+                return (player_a, player_a)
         else:
-            pairing = lambda idx: (player_a, player_b) if (idx % 2 == 0) else (player_b, player_a)
+            def pairing(idx):
+                return (player_a, player_b) if (idx % 2 == 0) else (player_b, player_a)
         arena = Arena(
             n_envs,
             pairing,

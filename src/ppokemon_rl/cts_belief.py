@@ -46,15 +46,12 @@ from torch.nn import functional as F
 from .agent import load_agent
 from .arena import Arena, PolicyPlayer
 from .cts import (
-    SWITCH_IN_BANNER_ABILITIES,
     SingleEnvCTSTracker,
-    VecCTSTracker,
-    _FALLBACK_COMPETITIVE_ITEMS,
     _norm,
     cts_dex_maps,
 )
-from .engine import active_dex_vocab, engine_commit, infer_checkpoint_vocab, random_seed
-from .features import OBS_LEN, TEAM_SIZE, symlog
+from .engine import active_dex_vocab, engine_commit, infer_checkpoint_vocab
+from .features import TEAM_SIZE, symlog
 from .structured import (
     FIELD_DIM,
     HISTORY_LEN,
@@ -62,7 +59,6 @@ from .structured import (
     MON_KNOWN_COL,
     MON_ROWS,
     SPECIES_FEAT_DIM,
-    StructuredBuffers,
     StructuredObs,
     dex_tables_arrays,
 )
@@ -1270,7 +1266,7 @@ def collect_belief_dataset(
     np_rng = np.random.default_rng(seed + 7)
     t0 = time.time()
 
-    for ch in range(n_chunks):
+    for _ in range(n_chunks):
         target_ch = min(per_chunk, battles - finished_total)
         if target_ch <= 0:
             break

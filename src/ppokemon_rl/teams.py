@@ -103,7 +103,7 @@ _TOP_VGC_ABILITIES = frozenset({
     "eartheater", "windrider", "purifyingsalt", "supremeoverlord", "swordofruin",
     "beadsofruin", "tabletsofruin", "vesselofruin", "hospitality", "costar",
     "thickfat", "magicguard", "serenegrace", "naturalcure", "compoundeyes",
-    "filter", "solidrock", "furcoat", "fluffy", "iceface", "psychicsurge",
+    "filter", "solidrock", "furcoat", "fluffy", "iceface",
     "weakarmor", "unburden", "angerpoint", "guarddog", "moxie", "beastboost",
     "chillingneigh", "grimneigh", "download", "trace", "commander", "specialorder",
     "watercompaction", "transistor", "dragonsmaw", "toxicboost", "waterveil",
@@ -691,8 +691,8 @@ def _synthesize_vgc_mon(
 
     # 5. Build synergistic Champions 66-SP spread & nature (Champions requires all IVs == 31)
     off_stat = "atk" if off_cat == "Physical" else "spa"
-    ivs = {s: 31 for s in STATS}
-    evs = {s: 0 for s in STATS}
+    ivs = dict.fromkeys(STATS, 31)
+    evs = dict.fromkeys(STATS, 0)
     if force_min_speed or (trick_room and spe <= 68):
         evs["hp"] = 32
         evs[off_stat] = 32
@@ -1199,7 +1199,7 @@ def resample_ots_spreads(
         is_fast_item = item_id in ("choicescarf", "focussash")
         is_bulk_item = item_id in ("assaultvest", "leftovers", "sitrusberry", "rockyhelmet", "safetygoggles", "covertcloak", "mentalherb", "ejectbutton", "lightclay")
 
-        evs = {s: 0 for s in STATS}
+        evs = dict.fromkeys(STATS, 0)
         if is_tr_slow:
             if is_pure_support:
                 evs["hp"] = 32
@@ -1268,7 +1268,7 @@ def resample_ots_spreads(
             evs = _jitter_ots_sp(evs, rng, zero_spe=False, sigma=3.0)
 
         mon["evs"] = evs
-        mon["ivs"] = {s: 31 for s in STATS}
+        mon["ivs"] = dict.fromkeys(STATS, 31)
         mon["level"] = 50
     return out
 
@@ -1328,7 +1328,7 @@ def is_mega_stone_name(item: str | None) -> bool:
         return n in known
     if n in ("eviolite", "whiteherb", "lightclay", "miracleseed"):
         return False
-    return n.endswith("ite") or n.endswith("itex") or n.endswith("itey") or n.endswith("itez")
+    return n.endswith(("ite", "itex", "itey", "itez"))
 
 
 def _mutate_evs(evs: dict | None, rng: random.Random, *, zero_spe: bool = False) -> dict[str, int]:
@@ -1526,9 +1526,9 @@ def build_team_list(
                 lim_w_temp = [w ** 0.6 for w in lim_w]
                 lim_raw = (expand_weighted(lim_t, lim_w_temp, n_lim, rng) if n_lim >= len(lim_t)
                            else rng.choices(lim_t, weights=lim_w_temp, k=n_lim))
-                # Always resample spreads on Limitless OTS teams during training so the
-                # policy covers spread uncertainty while preserving real tournament OTS sets.
-                lim_exp = [resample_ots_spreads(t, rng) for t in lim_raw]
+                # Resample spreads on Limitless OTS teams when mutating/training (matching
+                # `limitless` and custom `ots_only` pools so `mutate_frac == 0.0` preserves spreads).
+                lim_exp = [resample_ots_spreads(t, rng) for t in lim_raw] if mutate_frac > 0 else lim_raw
             else:
                 lim_exp = []
             mc_exp = (expand_weighted(mc_t, mc_w, n_mc, rng) if (has_mc and n_mc >= len(mc_t))

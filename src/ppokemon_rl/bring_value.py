@@ -31,12 +31,12 @@ Architectural & statistical properties:
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import itertools
 import json
 import math
 import random
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -47,7 +47,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .actions import COMPONENTS, NULL, PICKS, PREVIEW, REQUEST_STATE, TEAM_PREVIEW
+from .actions import NULL, PICKS, PREVIEW, REQUEST_STATE, TEAM_PREVIEW
 from .agent import choice_logits, load_agent, pad_flat_choices
 from .arena import Arena
 from .engine import active_dex_vocab, engine_commit

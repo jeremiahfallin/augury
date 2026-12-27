@@ -571,13 +571,41 @@ def _obs_has_hidden_counters(env: ppk_py.Env, side: int) -> bool:
     return False
 
 
+def _is_rest_sleep(m: dict[str, Any]) -> bool:
+    """Return True if a sleeping Pokémon in `omniscient_state()` is in deterministic Rest sleep.
+
+    `ppk_py`'s `omniscient_state()` exposes `statusState` with `{startTime, time, packed}`
+    (no explicit source field). Rest always sets `startTime == 3` (2 sleeping turns + wake),
+    and leaves `lastMove == "rest"` on the turn Rest was used. If the Pokémon subsequently
+    uses Sleep Talk or Snore (overwriting `lastMove`), or switches out (`lastMove is None`),
+    its `rest` move slot still records `used=True` / `pp < maxpp`.
+    """
+    ss = m.get("statusState")
+    if not isinstance(ss, dict):
+        return False
+    if m.get("lastMove") == "rest" or m.get("lastMoveUsed") == "rest":
+        return True
+    if int(ss.get("startTime", 0)) != 3:
+        return False
+    if m.get("lastMove") in ("sleeptalk", "snore", None):
+        for slot in m.get("moves") or ():
+            if isinstance(slot, dict) and slot.get("id") == "rest":
+                if slot.get("used") or (
+                    slot.get("maxpp") is not None
+                    and slot.get("pp") is not None
+                    and int(slot["pp"]) < int(slot["maxpp"])
+                ):
+                    return True
+    return False
+
+
 def _state_has_hidden_counters(st: dict[str, Any]) -> bool:
     """Check whether any alive Pokémon in `omniscient_state()` carries a hidden sleep or confusion counter."""
     for s_obj in st.get("sides", ()):
         for m in s_obj.get("mons", ()):
             if m.get("fainted"):
                 continue
-            if m.get("status") == "slp" and m.get("lastMove") != "rest" and isinstance(m.get("statusState"), dict):
+            if m.get("status") == "slp" and isinstance(m.get("statusState"), dict) and not _is_rest_sleep(m):
                 return True
             for v in m.get("volatiles") or ():
                 if isinstance(v, dict) and v.get("id") == "confusion" and isinstance(v.get("state"), dict):
@@ -602,8 +630,8 @@ def _resample_hidden_counters(st_mod: dict[str, Any], rng: random.Random) -> Non
                 # 1. Regular sleep: Gen 9 / Champions starts in {2, 3, 4}; elapsed = startTime - time is public.
                 if (
                     m.get("status") == "slp"
-                    and m.get("lastMove") != "rest"
                     and isinstance(m.get("statusState"), dict)
+                    and not _is_rest_sleep(m)
                 ):
                     ss = dict(m["statusState"])
                     orig_start = int(ss.get("startTime", 3))
@@ -2033,8 +2061,8 @@ def eval_search_match(
                 pool = team_pool
                 matchups = []
                 master = random_seed(rng)
-                common = dict(threads=1, record=False, fast_rng=True, autoreset="off",
-                              opponent=builtin, side_randomize=True, observe_builtin=False)
+                common = {"threads": 1, "record": False, "fast_rng": True, "autoreset": "off",
+                              "opponent": builtin, "side_randomize": True, "observe_builtin": False}
                 host = (ppk_py.VecEnv.from_pool(1, team_pool, master, **common)
                         if team_pool is not None else ppk_py.VecEnv.from_random(1, master, fast=True, **common))
 

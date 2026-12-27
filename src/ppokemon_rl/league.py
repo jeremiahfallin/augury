@@ -14,15 +14,15 @@ forward for twenty snapshots costs about the same as one forward for one snapsho
 """
 
 import copy
-from dataclasses import dataclass
 import random
+from dataclasses import dataclass
 
 import numpy as np
 import torch
 from torch.func import functional_call, stack_module_state
 
 from .actions import is_preview_mask
-from .agent import Agent, choice_logits, pad_flat_choices
+from .agent import choice_logits, pad_flat_choices
 from .batched_transformer import BatchedTransformerRunner, bucket_k
 from .features import OBS_LEN
 from .structured import StructuredObs
@@ -314,8 +314,10 @@ class League:
                 g_params = {k: v for k, v in g_params.items() if k in keep_keys}
                 g_runner_params = tuple(g_params[k] for k in g_runner.param_keys)
 
-            def _make_vmap_struct(base=g_base, bufs=g_buffers, has_mp=(g_tables is not None and len(g_tables) == 4),
-                                  has_tbl=(g_tables is not None)):
+            g_has_tbl = g_tables is not None
+            g_has_mp = g_has_tbl and len(g_tables) == 4
+
+            def _make_vmap_struct(base=g_base, bufs=g_buffers, has_mp=g_has_mp, has_tbl=g_has_tbl):
                 if has_tbl and has_mp:
                     def one_struct(p: dict, f, mi, mf, hi, ex, t0, t1, t2, t3):
                         return functional_call(
