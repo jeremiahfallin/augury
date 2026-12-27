@@ -273,10 +273,14 @@ def test_detect_rare_mask_real_engine_states():
     # 4. >= +2 stat boost (Swords Dance)
     obs_sd = _run_move("Swords Dance", species="Garchomp")
     assert detect_rare_mask(obs_sd, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
-    # 5. Close endgame (pokemonLeft <= 2 at turn >= 3, not at turn < 3)
+    # 5. Close endgame (pokemonLeft <= 2 on BOTH sides at turn >= 3, not blowouts or turn < 3)
     obs_eg = obs_tr.copy()
     obs_eg[:, 58] = 0.0  # clear Trick Room
     obs_eg[0, 92] = 2.0
+    obs_eg[1, 92] = 4.0
+    obs_eg[:, TURN] = 3.0
+    assert not detect_rare_mask(obs_eg, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
+    obs_eg[1, 92] = 2.0
     obs_eg[:, TURN] = 2.0
     assert not detect_rare_mask(obs_eg, np.array([0]), tailwind_id=tw_id, perish_id=ps_id)[0]
     obs_eg[:, TURN] = 3.0

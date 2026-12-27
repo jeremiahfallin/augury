@@ -31,7 +31,15 @@ import torch
 import torch.nn.functional as F
 
 from . import auxiliary
-from .agent import AgentConfig, choice_logits, load_agent, make_agent, pad_choices, save_agent
+from .agent import (
+    AgentConfig,
+    choice_logits,
+    load_agent,
+    make_agent,
+    pad_choices,
+    remap_state_dict_vocab,
+    save_agent,
+)
 from .arena import Arena, PolicyPlayer
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import play_match
@@ -95,6 +103,7 @@ class DistillConfig:
     inj_gate_rank: int = 8
     loop_rank: int = 0
     event_age_emb: bool = False  # index event_recency_emb by age (0=most recent) instead of fixed ring slot
+    init_from_teacher: bool = False  # warm-start matching weights from --teacher (flipping event_recency_emb if event_age_emb changed)
     pair_dim: int = 48
     emb_dim: int = AgentConfig.emb_dim
     pokemon_dim: int = AgentConfig.pokemon_dim
@@ -367,6 +376,34 @@ def build_student_config(cfg: DistillConfig) -> AgentConfig:
     )
 
 
+def init_student_from_teacher(
+    student: torch.nn.Module,
+    teacher: torch.nn.Module,
+    *,
+    src_vocab: dict | None = None,
+) -> dict[str, int | bool]:
+    """Warm-start `student` with all shape-matching tensors from `teacher`.
+
+    When `event_age_emb` flips between teacher and student, reverses `event_recency_emb.weight`
+    along dim 0 so full-ring states (`n_valid == HISTORY_LEN`) start bit-identical to the teacher.
+    """
+    remapped, _ = remap_state_dict_vocab(teacher.state_dict(), student, src_vocab=src_vocab)
+    dst_sd = student.state_dict()
+    matched = {
+        k: v.detach().clone()
+        for k, v in remapped.items()
+        if k in dst_sd and v.shape == dst_sd[k].shape
+    }
+    t_age = bool(getattr(getattr(teacher, "config", None), "event_age_emb", False))
+    s_age = bool(getattr(getattr(student, "config", None), "event_age_emb", False))
+    flipped = False
+    if t_age != s_age and "event_recency_emb.weight" in matched:
+        matched["event_recency_emb.weight"] = matched["event_recency_emb.weight"].flip(0).contiguous()
+        flipped = True
+    student.load_state_dict(matched, strict=False)
+    return {"copied": len(matched), "total": len(dst_sd), "flipped_event_recency": flipped}
+
+
 def main() -> None:
     cfg = parse_args()
     check_engine()
@@ -393,6 +430,9 @@ def main() -> None:
     teacher, t_info = load_agent(cfg.teacher, cfg.device)
     teacher.eval().requires_grad_(False)
     student = make_agent(build_student_config(cfg)).to(cfg.device).eval()
+    init_info: dict[str, int | bool] | None = None
+    if cfg.init_from_teacher:
+        init_info = init_student_from_teacher(student, teacher, src_vocab=t_info.get("dex_vocab"))
     opt = torch.optim.AdamW(
         student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5,
         fused=(torch.device(cfg.device).type == "cuda"),
@@ -416,6 +456,9 @@ def main() -> None:
         f"core={cfg.core_layers}x{cfg.loops} post={cfg.postlude_layers} inj={cfg.inj_mode}(r={cfg.inj_gate_rank}) "
         f"loop_rank={cfg.loop_rank} -> {eff_depth} layers, pair_dim={cfg.pair_dim} "
         f"({sum(p.numel() for p in student.parameters()):,} params)")
+    if init_info is not None:
+        log(f"Init from teacher: copied {init_info['copied']}/{init_info['total']} tensors "
+            f"(flipped_event_recency={init_info['flipped_event_recency']})")
 
     teacher_player = PolicyPlayer(teacher, cfg.device, amp=use_amp)
     student_player = PolicyPlayer(student, cfg.device, amp=use_amp)

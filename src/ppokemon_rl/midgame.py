@@ -75,7 +75,7 @@ def detect_rare_mask(
 ) -> np.ndarray:
     """Return a boolean mask over `cand_battles` flagging rare tactical positions directly from `obs`:
 
-    - close endgame (`pokemonLeft <= 2` on either side, turn >= 3),
+    - close endgame (`pokemonLeft <= 2` on both sides, turn >= 3),
     - active pseudo-weather (Trick Room / Gravity / Magic Room / Wonder Room),
     - active Tailwind on either side,
     - active Perish Song volatile on any active Pokémon, or
@@ -91,7 +91,7 @@ def detect_rare_mask(
 
     turn = obs_c[0::2, TURN]
     left = obs_c[:, _POKEMON_LEFT].reshape(m, 2)
-    rare = (turn >= 3) & ((left[:, 0] <= 2) | (left[:, 1] <= 2))
+    rare = (turn >= 3) & (left[:, 0] <= 2) & (left[:, 1] <= 2)
     rare |= obs_c[0::2, _PSEUDO_WEATHER_COUNT] > 0
 
     active = obs_c[:, _ACTIVE_FLAG] > 0.5  # [2m, 2]
@@ -216,23 +216,26 @@ class MidgameStarts:
         if (self.saved[i] or self.saved_rare[i]) and self.rng.random() < self.frac:
             prefer_rare = self.rare_frac > 0.0 and self.rng.random() < self.rare_frac
             order = (
-                ((self.saved_rare[i], True), (self.saved[i], False))
+                (self.saved_rare[i], self.saved[i])
                 if prefer_rare
-                else ((self.saved[i], False), (self.saved_rare[i], True))
+                else (self.saved[i], self.saved_rare[i])
             )
-            for buf, from_rare in order:
+            for buf in order:
                 if not buf:
                     continue
                 g = _pop_matching(buf, pilots)
                 if g is None:
                     continue
-                pool = g.rare_starts if (from_rare and g.rare_starts) else g.starts
+                use_rare = prefer_rare or not g.starts
+                pool = g.rare_starts if (use_rare and g.rare_starts) else g.starts
+                if not pool:
+                    continue
                 start = self.rng.choice(pool)
                 g.choices, g.seeds = g.choices[:start], g.seeds[:start]
                 self.venv.reset(i, g.seed, *g.teams)
                 self._games[i], self._left[i] = g, start
                 self.midgame[i] = self.replaying[i] = True
-                self.midgame_rare[i] = from_rare
+                self.midgame_rare[i] = bool(use_rare and (g.rare_starts or buf is self.saved_rare[i]))
                 return g.archetypes
         self._games[i] = self._note(i, archetypes)
         return archetypes

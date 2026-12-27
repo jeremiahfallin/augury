@@ -991,10 +991,20 @@ def ppo_update(
                     ent_bonus = cfg.ent_coef * entropy
             loss = policy_loss + cfg.vf_coef * value_loss - ent_bonus
             if cfg.floor_coef > 0.0:
-                floor_row = uniform_kl(logp_all)
+                # Apply the legal-move floor to battle decisions only; Team Preview has its own
+                # entropy/magnet controls (`--preview-ent-coef`, `--preview-magnet-mult`) and
+                # pulling 90 lead/bring combinations toward uniform inflates TP entropy.
+                floor_row = torch.where(is_tp, 0.0, uniform_kl(logp_all))
                 floor_kl = (w_mb * floor_row).sum() / ht_denom if w_mb is not None else floor_row.mean()
                 loss = loss + cfg.floor_coef * floor_kl
-                stats_t.setdefault("floor_kl", []).append(floor_kl.detach())
+                if has_bat:
+                    if w_mb is not None:
+                        w_bat = w_mb[~is_tp]
+                        stats_t.setdefault("floor_kl", []).append(
+                            ((w_bat * floor_row[~is_tp]).sum() / w_bat.sum().clamp_min(1e-8)).detach()
+                        )
+                    else:
+                        stats_t.setdefault("floor_kl", []).append(floor_row[~is_tp].mean().detach())
             if mag_logits_all is not None and mag_pair_all is not None and magnet_agent is not None:
                 with torch.no_grad():
                     m_scores = choice_logits(

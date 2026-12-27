@@ -116,6 +116,26 @@ def test_off_by_default(played, one_thread):
     assert all(torch.equal(p, q) for p, q in zip(a.parameters(), b.parameters(), strict=True))
 
 
+def test_floor_excludes_team_preview(played):
+    """--floor-coef must keep battle moves alive without inflating 90-choice Team Preview entropy."""
+    from ppokemon_rl.actions import is_preview_mask
+    from ppokemon_rl.ppo import Rollout
+
+    agent, roll, cfg = played
+    comps_np, n_np = pad_choices(roll.comps)
+    tp_idx = [i for i, is_tp in enumerate(is_preview_mask(comps_np, n_np)) if is_tp]
+    assert len(tp_idx) >= 4
+    tp_only = Rollout()
+    for i in tp_idx:
+        tp_only.add(i, 0, roll.obs[i], roll.comps[i], roll.action[i], roll.logp[i], roll.value[i])
+        tp_only.finish(i, 0, 1.0 if i % 2 == 0 else -1.0)
+    a_off, st_off = _update((agent, tp_only, cfg), epochs=2, ent_coef=0.0, target_kl=1e9, floor_coef=0.0)
+    a_on, st_on = _update((agent, tp_only, cfg), epochs=2, ent_coef=0.0, target_kl=1e9, floor_coef=1.0)
+    assert "floor_kl" not in st_off and "floor_kl" not in st_on
+    for p0, p1 in zip(a_off.parameters(), a_on.parameters(), strict=True):
+        torch.testing.assert_close(p0, p1, atol=0.0, rtol=0.0)
+
+
 def test_flags():
     with patch.object(sys, "argv", ["ppk-train", "--floor-coef", "0.001", "--clip-high", "0.28"]):
         cfg = parse_args()

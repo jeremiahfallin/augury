@@ -224,3 +224,36 @@ def test_batched_transformer_parity_and_frozen_tables(device: str, event_age_emb
         torch.testing.assert_close(lb_bf[0].float(), l1_bf.float(), atol=5e-2, rtol=5e-2)
         torch.testing.assert_close(vb_bf[0].float(), v1_bf.float(), atol=5e-2, rtol=5e-2)
         torch.testing.assert_close(pb_bf[0].float(), p1_bf.float(), atol=5e-2, rtol=5e-2)
+
+
+def test_init_student_from_teacher_event_age_flip_exact():
+    """Transferring event_age_emb=False -> True with init_student_from_teacher flips
+    event_recency_emb so Team Preview (n_valid=0) and full-ring states (n_valid=16) match
+    the teacher bit-for-bit before any distillation step."""
+    from ppokemon_rl.distill import init_student_from_teacher
+
+    torch.manual_seed(42)
+    obs = _make_varied_history_obs("cpu")
+    teacher = make_agent(_small_xformer_cfg_local(event_age_emb=False)).eval()
+    student = make_agent(_small_xformer_cfg_local(event_age_emb=True)).eval()
+    info = init_student_from_teacher(student, teacher)
+    assert info["copied"] == info["total"]
+    assert info["flipped_event_recency"] is True
+    torch.testing.assert_close(
+        student.event_recency_emb.weight,
+        teacher.event_recency_emb.weight.flip(0),
+        atol=0.0,
+        rtol=0.0,
+    )
+    with torch.no_grad():
+        lt, vt, pt = teacher(obs)
+        ls, vs, ps = student(obs)
+    # Row 0 (n_valid=0) and Row 3 (n_valid=16) must be bit-identical
+    for row in (0, 3):
+        torch.testing.assert_close(ls[row], lt[row], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(vs[row], vt[row], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(ps[row], pt[row], atol=1e-6, rtol=1e-6)
+
+
+def _small_xformer_cfg_local(**overrides) -> AgentConfig:
+    return _small_cfg(**overrides)
