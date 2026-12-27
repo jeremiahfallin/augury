@@ -679,7 +679,7 @@ async def _send_pair_pm_and_wait_ack(
         try:
             await asyncio.wait_for(ack_event.wait(), timeout=timeout)
             return True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             print(
                 f"WARN: {opponent_user} did not acknowledge '{cmd}' (expected '{expected_ack}') "
                 f"within {timeout:.1f}s; paired team schedule may be out of sync "
@@ -916,6 +916,8 @@ def main() -> None:
     ap.add_argument("--search-depth2-cells", type=int, default=4, help="top d2 x d2 cells refined to depth 2")
     ap.add_argument("--search-depth2-k", type=int, default=6, help="max candidate actions per side at ply 2")
     ap.add_argument("--search-depth2-seeds", type=int, default=4, help="CRN seeds per cell at ply 2")
+    ap.add_argument("--search-depth2-children", type=int, default=0,
+                    help="sampled ply-1 outcomes averaged per refined cell (0 = all, 1 = only the first, as before 2026-12-23)")
     ap.add_argument("--search-preview", action=argparse.BooleanOptionalAction, default=False, help="also search Team Preview")
     ap.add_argument("--search-value-ckpt", default="", help="optional separate checkpoint for search leaf V_hat")
     ap.add_argument("--search-belief-ckpt", default="", help="optional Ataraxos autoregressive CTSBeliefTransformer checkpoint for CTS world sampling")
@@ -979,6 +981,7 @@ def main() -> None:
             depth2_cells=args.search_depth2_cells,
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,
+            depth2_children=args.search_depth2_children,
             search_preview=args.search_preview,
             bring_mode=args.bring_mode,
             bring_temp=args.bring_temp,
@@ -1023,7 +1026,7 @@ def main() -> None:
             "closer_val": search_cfg.closer_val,
             "opp_source": search_cfg.opp_source, "depth2_max_alive": search_cfg.depth2_max_alive,
             "depth2_cells": search_cfg.depth2_cells, "depth2_k": search_cfg.depth2_k,
-            "depth2_seeds": search_cfg.depth2_seeds,
+            "depth2_seeds": search_cfg.depth2_seeds, "depth2_children": search_cfg.depth2_children,
             "search_preview": search_cfg.search_preview,
             "cts_prior": search_cfg.cts_prior,
             "value_checkpoint": args.search_value_ckpt,

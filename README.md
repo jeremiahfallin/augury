@@ -129,7 +129,8 @@ pairwise action head and 6 auxiliary heads, and end-of-battle rewards (+1 win, -
 - `evaluate.py`: `ppk-eval`, benchmarks a checkpoint against `all` (or one of `random`,
   `maxbp`/`max_base_power`, `heuristic`/`simple_heuristics`) or another checkpoint, on
   `--teams random|meta|mix|<path>`, with optional `--search` (`--search-k`, `--search-seeds`,
-  `--search-worlds`, `--search-opp-prior`, `--search-opp-source`).
+  `--search-worlds`, `--search-opp-prior`, `--search-opp-source`, and for endgame depth 2
+  `--search-depth2-alive`, `--search-depth2-children`; see `docs/DEPTH2_CHILDREN.md`).
 - `dashboard.py`, `dashboard.html`: `ppk-dash`, a zero-dependency read-only web dashboard
   (`runs/*/metrics.jsonl`, `config.json`, `train.log`, Showdown benchmarks, and `nvidia-smi`
   GPU telemetry). On `tower`, `sh server/dashboard.sh start` serves it at `http://192.168.1.49:8019`.
