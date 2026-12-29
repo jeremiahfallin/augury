@@ -579,26 +579,45 @@ async def _forfeit_and_disconnect(ours: MirrorPlayer, them: Player | None) -> No
             pass
 
 
+def _battle_progress(ours: MirrorPlayer) -> tuple[int, tuple[tuple[str, int], ...]]:
+    """Snapshot `(n_finished, active_turns)` so active games advancing turns don't trip the stall guard."""
+    active = tuple(sorted(
+        (tag, int(getattr(b, "turn", 0)))
+        for tag, b in getattr(ours, "battles", {}).items()
+        if not getattr(b, "finished", False)
+    ))
+    return len(ours.results), active
+
+
 async def _wait_with_stall_guard(task: asyncio.Task, ours: MirrorPlayer, them: Player | None,
                                  out: Path, stall_seconds: float, log_progress: bool = False,
                                  total: int = 0) -> None:
-    done, idle = 0, 0.0
+    done = len(ours.results)
+    last_progress = _battle_progress(ours)
+    last_change = time.monotonic()
+    poll_s = min(1.0, max(0.05, float(stall_seconds) / 4.0)) if stall_seconds > 0 else 0.05
     stalled = False
     while not task.done():
-        await asyncio.sleep(1)
+        await asyncio.sleep(poll_s)
+        cur_progress = _battle_progress(ours)
         if len(ours.results) != done:
-            done, idle = len(ours.results), 0.0
+            done = len(ours.results)
+            last_progress = cur_progress
+            last_change = time.monotonic()
             if log_progress:
                 s = summarize(ours.results)
                 wr_txt = f"{s['win_rate']:.1%}" if s.get("win_rate") is not None else "n/a"
                 print(f"  [{done}/{total}] {s['wins']}-{s['losses']}-{s['ties']} "
                       f"({wr_txt}, desyncs={s['desyncs']})", flush=True)
             continue
-        idle += 1
-        if idle >= stall_seconds:
+        if cur_progress != last_progress:
+            last_progress = cur_progress
+            last_change = time.monotonic()
+            continue
+        if time.monotonic() - last_change >= stall_seconds:
             stalled = True
             path = dump_stall(ours, them, out)
-            print(f"No battle finished in {stall_seconds:.0f} s: stopping; open battles in {path}", flush=True)
+            print(f"No battle progress in {stall_seconds:.0f} s: stopping; open battles in {path}", flush=True)
             task.cancel()
             break
     if stalled:
@@ -882,7 +901,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=0,
                     help="parallel worker processes (0 = auto: len(--challenge) / 4 for bare prefix or --search vs builtin, 1 otherwise)")
     ap.add_argument("--concurrent", type=int, default=0, help="battles at once per worker (default 1 for --challenge/--search, 8 otherwise)")
-    ap.add_argument("--stall-seconds", type=float, default=180.0, help="abort if no battle finishes in this many seconds")
+    ap.add_argument("--stall-seconds", type=float, default=180.0,
+                    help="abort if no battle finishes or advances a turn in this many seconds")
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--greedy", action="store_true", help="take the most likely choice instead of sampling")
     ap.add_argument("--loops", type=int, default=0, help="override recurrent loops for LoopedEntityTransformer (0 = default)")

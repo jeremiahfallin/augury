@@ -137,6 +137,37 @@ def test_wait_with_stall_guard_propagates_errors_and_forfeits_on_stall(tmp_path:
     asyncio.run(_run_stall())
 
 
+def test_wait_with_stall_guard_resets_when_turns_advance(tmp_path: Path):
+    pytest.importorskip("poke_env")
+    from ppokemon_rl.showdown_bench import _wait_with_stall_guard
+
+    async def _run_active_long_game():
+        open_battle = SimpleNamespace(turn=1, finished=False, last_request={"active": []})
+        ours = SimpleNamespace(
+            results=[],
+            battles={"b-long": open_battle},
+            failures={},
+            mirrors={},
+            ps_client=None,
+        )
+
+        async def slow_but_progressing():
+            # Total duration (0.75s) exceeds stall_seconds (0.35s), but turns advance every 0.15s.
+            for t in range(2, 7):
+                await asyncio.sleep(0.15)
+                open_battle.turn = t
+            open_battle.finished = True
+            ours.results.append({"battle": "b-long", "won": True, "tied": False, "turns": 6, "desync": False})
+
+        task = asyncio.create_task(slow_but_progressing())
+        await _wait_with_stall_guard(task, ours, None, tmp_path, stall_seconds=0.35)
+        assert not task.cancelled()
+        assert len(ours.results) == 1
+        assert not list(tmp_path.glob("stall-*.json"))
+
+    asyncio.run(_run_active_long_game())
+
+
 def test_send_pair_pm_and_wait_ack_handles_ack_and_timeout():
     pytest.importorskip("poke_env")
     from ppokemon_rl.showdown_bench import _send_pair_pm_and_wait_ack
