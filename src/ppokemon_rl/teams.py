@@ -1507,9 +1507,9 @@ def build_team_list(
                     mc_t, mc_w = [], []
             has_mc = bool(mc_t)
             if has_limitless and has_mc:
-                f_md, f_lim = 0.45, 0.35
+                f_md, f_lim = 0.40, 0.45
             elif has_limitless:
-                f_md, f_lim = 0.55, 0.45
+                f_md, f_lim = 0.50, 0.50
             elif has_mc:
                 f_md, f_lim = 0.75, 0.0
             else:
@@ -1677,7 +1677,7 @@ def build_species_overrides_list(n: int, species: set[str], mutate_frac: float,
         return None
     # Share a handful of distinct mutated dexes across mutated slots so VecEnv startup stays fast
     # while still exposing the policy to many different mutated Pokémon per update.
-    n_variants = min(n_mut, 32)
+    n_variants = min(n_mut, 128)
     variants = [
         sample_species_overrides(species, rng, stat_sigma=stat_sigma, type_prob=type_prob)
         for _ in range(n_variants)

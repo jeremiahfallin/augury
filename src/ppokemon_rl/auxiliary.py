@@ -54,27 +54,36 @@ CTS_HEADS = {
     "foe_ability": int(ppk_py.ABILITY_VOCAB),
     "foe_moves": int(ppk_py.MOVE_VOCAB),
 }
-ALL_HEADS = {**HEADS, **CTS_HEADS}
+# Optional KataGo-style terminal outcome heads (end-of-battle survival, final HP, final HP margin):
+TERMINAL_HEADS = {
+    "alive_end": POKEMON,
+    "hp_end": POKEMON,
+    "hp_margin": 1,
+}
+ALL_HEADS = {**HEADS, **CTS_HEADS, **TERMINAL_HEADS}
 # Each loss's weight within the auxiliary loss, so that each is of order 0.1 to 1 once learning
 # starts: HP changes are fractions, mostly 0, so their squared error is small.
 WEIGHTS = {
     "opp": 1.0, "hp": 10.0, "faint": 1.0, "turns": 0.5, "weather": 1.0, "terrain": 1.0,
     "foe_item": 1.0, "foe_ability": 1.0, "foe_moves": 1.0,
+    "alive_end": 0.5, "hp_end": 3.0, "hp_margin": 1.0,
 }
 
 
 def parse_heads(spec: str) -> dict[str, int]:
-    """`--aux`: "" (none), "all", "cts", "all,cts", or a comma-separated list of ALL_HEADS → {name: width}."""
+    """`--aux`: "" (none), "all", "cts", "terminal", "all,cts,terminal", or comma-separated ALL_HEADS → {name: width}."""
     out: dict[str, int] = {}
     for tok in (s.strip() for s in spec.split(",") if s.strip()):
         if tok == "all":
             out.update(HEADS)
         elif tok == "cts":
             out.update(CTS_HEADS)
+        elif tok == "terminal":
+            out.update(TERMINAL_HEADS)
         elif tok in ALL_HEADS:
             out[tok] = ALL_HEADS[tok]
         else:
-            raise ValueError(f"unknown auxiliary head {tok!r}; choices are all, cts, {', '.join(ALL_HEADS)}")
+            raise ValueError(f"unknown auxiliary head {tok!r}; choices are all, cts, terminal, {', '.join(ALL_HEADS)}")
     return out
 
 
@@ -223,6 +232,10 @@ class Targets:
     foe_known: np.ndarray | None = None       # [N, 6] bool
     foe_unrev_item: np.ndarray | None = None  # [N, 6] bool
     foe_unrev_ability: np.ndarray | None = None  # [N, 6] bool
+    alive_end: np.ndarray | None = None       # [N, 12] float32 (1=alive at battle end, 0=fainted)
+    hp_end: np.ndarray | None = None          # [N, 12] float32 (final HP fraction [0, 1])
+    term_mask: np.ndarray | None = None       # [N, 12] bool (present & alive now, uniquely matched at normal end)
+    hp_margin: np.ndarray | None = None       # [N] float32 (final HP sum diff / brought_count in [-1, 1]; NaN if unknown)
 
     def slice_rows(self, idx: np.ndarray) -> "Targets":
         return Targets(
@@ -241,6 +254,10 @@ class Targets:
             foe_known=self.foe_known[idx] if self.foe_known is not None else None,
             foe_unrev_item=self.foe_unrev_item[idx] if self.foe_unrev_item is not None else None,
             foe_unrev_ability=self.foe_unrev_ability[idx] if self.foe_unrev_ability is not None else None,
+            alive_end=self.alive_end[idx] if self.alive_end is not None else None,
+            hp_end=self.hp_end[idx] if self.hp_end is not None else None,
+            term_mask=self.term_mask[idx] if self.term_mask is not None else None,
+            hp_margin=self.hp_margin[idx] if self.hp_margin is not None else None,
         )
 
     def valid_totals(self) -> dict[str, float]:
@@ -252,6 +269,10 @@ class Targets:
             "weather": float((self.weather >= 0).sum()),
             "terrain": float((self.terrain >= 0).sum()),
         }
+        if self.term_mask is not None:
+            totals["term_mask"] = float(self.term_mask.sum())
+        if self.hp_margin is not None:
+            totals["hp_margin"] = float(np.isfinite(self.hp_margin).sum())
         if self.foe_known is not None:
             fk = self.foe_known
             totals["foe_moves"] = float(fk.sum())
@@ -291,15 +312,45 @@ def targets(roll, field: FieldNames) -> Targets:
         last_vals = np.stack([o[_AUX_COLS] for o in roll.last_obs.values()])
         nxt_c[last_idx] = last_vals
         has_next[last_idx] = True
-    hp, faint, mask = _pokemon_targets_from_parts(*_pokemon_compact(obs_c), *_pokemon_compact(nxt_c), has_next)
+    i0, hp0, f0, p0 = _pokemon_compact(obs_c)
+    hp, faint, mask = _pokemon_targets_from_parts(i0, hp0, f0, p0, *_pokemon_compact(nxt_c), has_next)
 
     end = np.full(n, np.nan)
+    term_idx = np.full(n, -1, dtype=np.int64)
     for t in reversed(range(n)):  # a trajectory's links point forward
         if t in roll.end_turn:
             end[t] = roll.end_turn[t]
+            if t in roll.last_obs:
+                term_idx[t] = t
         elif nxt_index[t] >= 0:
             end[t] = end[nxt_index[t]]
+            term_idx[t] = term_idx[nxt_index[t]]
     turns = np.log1p(np.maximum(end - obs_c[:, _C_TURN], 0)).astype(np.float32)
+
+    has_term = term_idx >= 0
+    alive_end = np.zeros((n, POKEMON), dtype=np.float32)
+    hp_end = np.zeros((n, POKEMON), dtype=np.float32)
+    term_mask = np.zeros((n, POKEMON), dtype=bool)
+    hp_margin = np.full(n, np.nan, dtype=np.float32)
+    if has_term.any():
+        term_obs_c = np.zeros_like(obs_c)
+        term_obs_c[has_term] = nxt_c[term_idx[has_term]]
+        i_e, hp_e, f_e, p_e = _pokemon_compact(term_obs_c)
+        same_e = (i0[:, :, None] == i_e[:, None, :]) & p_e[:, None, :] & _SAME_SIDE
+        unique_e = same_e.sum(-1) == 1
+        term_mask = p0 & ~f0 & unique_e & has_term[:, None]
+        alive_bool = (same_e & ~f_e[:, None, :]).any(-1)
+        hp_e_matched = (same_e * np.where(f_e, 0.0, hp_e)[:, None, :]).sum(-1)
+        alive_end = np.where(term_mask, alive_bool.astype(np.float32), 0.0)
+        hp_end = np.where(term_mask, np.clip(hp_e_matched, 0.0, 1.0), 0.0).astype(np.float32)
+        own_cnt = np.maximum(term_obs_c[:, _C_OWN_COUNT], 1.0)
+        own_hp_sum = np.where(p_e[:, :TEAM_SIZE] & ~f_e[:, :TEAM_SIZE], hp_e[:, :TEAM_SIZE], 0.0).sum(1)
+        foe_faint_cnt = (p_e[:, TEAM_SIZE:] & f_e[:, TEAM_SIZE:]).sum(1)
+        foe_alive_cnt = (p_e[:, TEAM_SIZE:] & ~f_e[:, TEAM_SIZE:]).sum(1)
+        foe_unseen_alive = np.maximum(own_cnt - foe_faint_cnt - foe_alive_cnt, 0.0)
+        foe_hp_sum = np.where(p_e[:, TEAM_SIZE:] & ~f_e[:, TEAM_SIZE:], hp_e[:, TEAM_SIZE:], 0.0).sum(1) + foe_unseen_alive
+        margin_val = np.clip((own_hp_sum - foe_hp_sum) / own_cnt, -1.0, 1.0).astype(np.float32)
+        hp_margin = np.where(has_term, margin_val, np.nan).astype(np.float32)
 
     weather = np.where(has_next, field.classify_col(WEATHER, nxt_c[:, _C_WEATHER]), -1)
     terrain = np.where(has_next, field.classify_col(TERRAIN, nxt_c[:, _C_TERRAIN]), -1)
@@ -344,6 +395,7 @@ def targets(roll, field: FieldNames) -> Targets:
         opp_comps, opp_n, opp_action, hp, faint, mask, turns, weather, terrain,
         foe_item=foe_item, foe_ability=foe_ability, foe_moves=foe_moves,
         foe_known=foe_known, foe_unrev_item=foe_unrev_item, foe_unrev_ability=foe_unrev_ability,
+        alive_end=alive_end, hp_end=hp_end, term_mask=term_mask, hp_margin=hp_margin,
     )
 
 
@@ -422,6 +474,37 @@ def losses(
                     res[key] = (ce_k * row_weights[known]).sum() / denom
             else:
                 res[key] = F.cross_entropy(out[key], tg[key], ignore_index=-1)
+
+    if "term_mask" in tg and (tmask := tg["term_mask"].float()).any():
+        if use_ht:
+            assert row_weights is not None and full_totals is not None
+            w_tmask = tmask * row_weights.unsqueeze(1)
+            denom = full_totals.get("term_mask", 0.0) * denom_scale
+            if denom > 0.0:
+                if "alive_end" in out and "alive_end" in tg:
+                    bce_a = F.binary_cross_entropy_with_logits(out["alive_end"], tg["alive_end"], reduction="none")
+                    res["alive_end"] = (bce_a * w_tmask).sum() / denom
+                if "hp_end" in out and "hp_end" in tg:
+                    pred_he = torch.sigmoid(out["hp_end"])
+                    res["hp_end"] = ((pred_he - tg["hp_end"]).pow(2) * w_tmask).sum() / denom
+        else:
+            tcount = tmask.sum()
+            if "alive_end" in out and "alive_end" in tg:
+                bce_a = F.binary_cross_entropy_with_logits(out["alive_end"], tg["alive_end"], reduction="none")
+                res["alive_end"] = (bce_a * tmask).sum() / tcount
+            if "hp_end" in out and "hp_end" in tg:
+                pred_he = torch.sigmoid(out["hp_end"])
+                res["hp_end"] = ((pred_he - tg["hp_end"]).pow(2) * tmask).sum() / tcount
+    if "hp_margin" in out and "hp_margin" in tg and (known := torch.isfinite(tg["hp_margin"])).any():
+        pred_hm = torch.tanh(out["hp_margin"].squeeze(-1)[known])
+        se_hm = (pred_hm - tg["hp_margin"][known]).pow(2)
+        if use_ht:
+            assert row_weights is not None and full_totals is not None
+            denom = full_totals.get("hp_margin", 0.0) * denom_scale
+            if denom > 0.0:
+                res["hp_margin"] = (se_hm * row_weights[known]).sum() / denom
+        else:
+            res["hp_margin"] = se_hm.mean()
 
     # CTS set-inference auxiliary heads (only active when both head and CTS targets are present)
     if "foe_known" in tg and tg["foe_known"].any():

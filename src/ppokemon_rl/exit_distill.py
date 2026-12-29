@@ -1078,6 +1078,8 @@ def main() -> None:
     ap.add_argument("--search-depth2-cells", type=int, default=3)
     ap.add_argument("--search-depth2-k", type=int, default=5)
     ap.add_argument("--search-depth2-seeds", type=int, default=2)
+    ap.add_argument("--search-preview-temp", type=float, default=0.0,
+                    help="Team Preview sampling temp during ExIt collection (0 = greedy argmax, <0 = raw policy)")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--loops", type=int, default=0)
     # Training hyperparameters
@@ -1156,7 +1158,8 @@ def main() -> None:
             depth2_cells=args.search_depth2_cells,
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,
-            search_preview=False, threads=args.threads, loops=loops, amp=args.amp,
+            search_preview=False, preview_temp=args.search_preview_temp,
+            threads=args.threads, loops=loops, amp=args.amp,
             cts=use_cts, cts_belief_temp=args.search_cts_temp, cts_prior=args.cts_prior,
         )
         searcher = MatrixSearcher(

@@ -415,10 +415,10 @@ class LoopedEntityTransformer(nn.Module):
         else:
             self.value_bin_centers = None
 
-        # Auxiliary heads (hp & faint read off all 12 Pokémon tokens; CTS foe_* read off 6 foe tokens!)
+        # Auxiliary heads (hp, faint, alive_end, hp_end read off all 12 Pokémon tokens; CTS foe_* off 6 foe tokens!)
         self.aux = nn.ModuleDict()
         for name, width in c.aux.items():
-            if name in ("hp", "faint"):
+            if name in ("hp", "faint", "alive_end", "hp_end"):
                 self.aux[name] = nn.Linear(d, 1)
             elif name in ("foe_item", "foe_ability", "foe_moves"):
                 self.aux[name] = nn.Linear(d, width)
@@ -824,7 +824,7 @@ class LoopedEntityTransformer(nn.Module):
         h_all_live = torch.cat([h_own_live, h_foe], dim=1)  # [B, 12, D]
         aux_out = {}
         for name, head in self.aux.items():
-            if name in ("hp", "faint"):
+            if name in ("hp", "faint", "alive_end", "hp_end"):
                 aux_out[name] = head(h_all_live).squeeze(-1)  # [B, 12]
             elif name in ("foe_item", "foe_ability", "foe_moves"):
                 aux_out[name] = head(h_foe)  # [B, 6, VOCAB]

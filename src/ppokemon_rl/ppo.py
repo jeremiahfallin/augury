@@ -127,6 +127,7 @@ class Config:
     minibatch: int = 2048  # each epoch splits the rollout into round(decisions / this) even minibatches
     clip: float = 0.2
     clip_high: float = 0.0  # upper PPO clip, 1 + this (0 = --clip); above --clip, a choice that worked can gain faster
+    adv_clip: float = 0.0  # symmetric winsorization clip on normalized advantages before PG loss (0 disables, e.g. 4.0)
     ht_subsample: bool = False  # unbiased 1/p Horvitz-Thompson advantage subsampling (default off until parity-gated)
     ht_top_frac: float = 0.35  # deterministic top-|adv| share kept with weight 1.0 under --ht-subsample
     ht_low_frac: float = 0.25  # uniform-without-replacement share of remaining rows kept with weight 1/p
@@ -965,6 +966,8 @@ def ppo_update(
             a = adv[mb]
             if not use_ht:
                 a = (a - a.mean()) / (a.std(correction=0) + 1e-8)  # correction=0: finite for 1 decision
+            if cfg.adv_clip > 0.0:
+                a = a.clamp(-cfg.adv_clip, cfg.adv_clip)
             pol_row = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + clip_high) * a)
             val_row = compute_value_loss(
                 v_raw, ret[mb],
@@ -1589,6 +1592,8 @@ def parse_args() -> Config:
         ap.error("--floor-coef must be >= 0")
     if cfg.clip_high and cfg.clip_high < cfg.clip:
         ap.error("--clip-high must be 0 (same as --clip) or >= --clip")
+    if cfg.adv_clip < 0.0:
+        ap.error("--adv-clip must be >= 0")
     if not (0.0 <= cfg.ht_top_frac <= 1.0):
         ap.error("--ht-top-frac must be in [0, 1]")
     if not (0.0 <= cfg.ht_low_frac <= 1.0):
@@ -1903,8 +1908,9 @@ def main() -> None:
             f"(battle={cfg.ent_coef}), magnet_mult={cfg.preview_magnet_mult}x, "
             f"league_preview_temp={cfg.league_preview_temp}"
         )
-    if cfg.floor_coef > 0.0 or cfg.clip_high > 0.0:
-        log(f"Move variety: floor_coef={cfg.floor_coef}, clip=-{cfg.clip}/+{cfg.clip_high or cfg.clip}")
+    if cfg.floor_coef > 0.0 or cfg.clip_high > 0.0 or cfg.adv_clip > 0.0:
+        adv_note = f", adv_clip=+/-{cfg.adv_clip:g}" if cfg.adv_clip > 0.0 else ""
+        log(f"Move variety: floor_coef={cfg.floor_coef}, clip=-{cfg.clip}/+{cfg.clip_high or cfg.clip}{adv_note}")
     if cfg.ht_subsample:
         est_kept = cfg.ht_top_frac + (1.0 - cfg.ht_top_frac) * cfg.ht_low_frac
         log(f"Horvitz-Thompson subsampling enabled: top={cfg.ht_top_frac:.0%}, low={cfg.ht_low_frac:.0%} "
