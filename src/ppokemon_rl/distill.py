@@ -44,6 +44,7 @@ from .arena import Arena, PolicyPlayer
 from .engine import PROJECT_DIR, engine_commit
 from .evaluate import play_match
 from .features import check_engine
+from .jepa import JEPAPredictor, jepa_alignment_loss, precompute_jepa_targets
 from .league import League
 from .ppo import Config as PPOConfig
 from .ppo import Rollout, collect, resolve_amp
@@ -90,6 +91,8 @@ class DistillConfig:
     max_grad_norm: float = 1.0
     vf_coef: float = 1.0
     aux_coef: float = 0.2
+    jepa_coef: float = 0.0  # Cross-View JEPA latent alignment weight to teacher latents (0 disables; e.g. 0.1)
+    jepa_pool_weight: float = 0.5  # relative weight of pooled-trunk cosine loss vs 6 foe token cosine loss
     temp: float = 1.0
     # Student architecture (default: 7.96M LoopedEntityTransformer)
     arch: str = "transformer"
@@ -153,8 +156,11 @@ def distill_update(
     opt: torch.optim.Optimizer,
     roll: Rollout,
     cfg: DistillConfig,
+    *,
+    jepa_pred: JEPAPredictor | None = None,
+    jepa_opt: torch.optim.Optimizer | None = None,
 ) -> dict[str, float]:
-    """Run `cfg.epochs` of exact masked policy KL + value loss + ground-truth aux loss on `roll`."""
+    """Run `cfg.epochs` of exact masked policy KL + value loss + ground-truth aux + optional JEPA loss on `roll`."""
     dev = cfg.device
     use_amp = resolve_amp(dev, cfg.amp)
     comps_np, n_np = pad_choices(roll.comps)
@@ -175,12 +181,30 @@ def distill_update(
             "distill_update requires structured observations in `roll.struct` whenever either "
             "teacher or student is a structured-obs model (pass capture_structured=True to Arena)"
         )
+    use_jepa = bool(
+        cfg.jepa_coef > 0.0
+        and jepa_pred is not None
+        and jepa_opt is not None
+        and student_struct
+        and teacher_struct
+        and obs_struct_dev is not None
+    )
+    priv_obs_dev: StructuredObs | None = None
+    if use_jepa and len(roll.priv_struct) == len(roll):
+        p_batch = (
+            roll.priv_struct.to_batch()
+            if hasattr(roll.priv_struct, "to_batch")
+            else StructuredObs.stack(roll.priv_struct)
+        )
+        priv_obs_dev = p_batch.to(dev)
     comps = torch.from_numpy(comps_np).to(dev)
     n_legal = torch.from_numpy(n_np).to(dev)
     targets = roll.targets.to(dev) if roll.targets is not None else None
 
     student.train()
     teacher.eval()
+    if use_jepa and jepa_pred is not None:
+        jepa_pred.train()
     v_mode = str(getattr(student.config, "value_mode", "scalar"))
     v_loss_type = str(cfg.value_loss).lower().strip()
     stats: dict[str, list[float]] = {
@@ -195,6 +219,13 @@ def distill_update(
     t_logits_all, t_val_all, t_pair_all = _precompute_teacher_outputs(
         teacher, t_obs_all, cfg.minibatch, use_amp,
     )
+    jepa_tgt_foe = jepa_tgt_pool = None
+    if use_jepa:
+        jepa_obs_all = priv_obs_dev if priv_obs_dev is not None else obs_struct_dev
+        assert jepa_obs_all is not None
+        jepa_tgt_foe, jepa_tgt_pool = precompute_jepa_targets(
+            teacher, jepa_obs_all, cfg.minibatch, use_amp,
+        )
 
     for _ in range(cfg.epochs):
         for mb in torch.randperm(n, device=dev).tensor_split(chunks):
@@ -211,11 +242,22 @@ def distill_update(
                 t_probs = torch.where(valid, t_logp.exp(), torch.zeros_like(t_logp))
                 t_val = t_val_all[mb]
 
+            h_foe_s = h_pool_s = None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is not None and student.aux:
-                    s_logits, s_val, s_pair, s_aux, s_vraw = student(s_obs, aux=True, return_v_logits=True)
+                    if use_jepa:
+                        s_logits, s_val, s_pair, s_aux, s_vraw, h_foe_s, h_pool_s = student(
+                            s_obs, aux=True, return_v_logits=True, return_latents=True,
+                        )
+                    else:
+                        s_logits, s_val, s_pair, s_aux, s_vraw = student(s_obs, aux=True, return_v_logits=True)
                 else:
-                    s_logits, s_val, s_pair, s_vraw = student(s_obs, aux=False, return_v_logits=True)
+                    if use_jepa:
+                        s_logits, s_val, s_pair, s_vraw, h_foe_s, h_pool_s = student(
+                            s_obs, aux=False, return_v_logits=True, return_latents=True,
+                        )
+                    else:
+                        s_logits, s_val, s_pair, s_vraw = student(s_obs, aux=False, return_v_logits=True)
                     s_aux = None
             s_scores = choice_logits(s_logits.float(), comps_mb, n_mb, s_pair.float(), student.pair_emb)
             s_logp = F.log_softmax(s_scores * inv_t, dim=1)
@@ -241,11 +283,41 @@ def distill_update(
                     aux_l_val = float(a_tot.item())
                     if "opp_acc" in aux_res:
                         stats.setdefault("opp_acc", []).append(float(aux_res["opp_acc"].item()))
+                    if "volatility_mae" in aux_res:
+                        stats.setdefault("vol_mae", []).append(float(aux_res["volatility_mae"].item()))
+
+            if (
+                use_jepa
+                and jepa_pred is not None
+                and h_foe_s is not None
+                and h_pool_s is not None
+                and jepa_tgt_foe is not None
+                and jepa_tgt_pool is not None
+                and isinstance(s_obs, StructuredObs)
+            ):
+                foe_valid = s_obs.mon_feats[:, 6:12, 1] > 0.5
+                jepa_l, jepa_metrics = jepa_alignment_loss(
+                    jepa_pred,
+                    h_foe_s.float(),
+                    h_pool_s.float(),
+                    jepa_tgt_foe[mb],
+                    jepa_tgt_pool[mb],
+                    foe_valid,
+                    pool_weight=cfg.jepa_pool_weight,
+                )
+                loss = loss + cfg.jepa_coef * jepa_l
+                for k, v in jepa_metrics.items():
+                    stats.setdefault(k, []).append(float(v.item()))
 
             opt.zero_grad(set_to_none=True)
+            if use_jepa and jepa_opt is not None:
+                jepa_opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(student.parameters(), cfg.max_grad_norm)
             opt.step()
+            if use_jepa and jepa_pred is not None and jepa_opt is not None:
+                torch.nn.utils.clip_grad_norm_(jepa_pred.parameters(), cfg.max_grad_norm)
+                jepa_opt.step()
 
             with torch.no_grad():
                 agree = (s_scores.argmax(dim=1) == t_scores.argmax(dim=1)).float().mean().item()
@@ -270,6 +342,7 @@ def _build_rollout_arena(
     prev_field=None,
     *,
     capture_structured: bool = False,
+    capture_omniscient: bool = False,
 ) -> Arena:
     pool, species = build_team_pool(
         cfg.teams, rng, mutate_frac=cfg.mutate_frac, pool_size=cfg.pool_size, meta_frac=cfg.meta_frac,
@@ -303,6 +376,7 @@ def _build_rollout_arena(
         fast_rng=cfg.fast_rng,
         cts=cfg.cts,
         capture_structured=capture_structured,
+        capture_omniscient=capture_omniscient,
     )
     if prev_field is not None:
         arena.field = prev_field
@@ -343,6 +417,12 @@ def parse_args() -> DistillConfig:
         ap.error("--species-mode requires --arch transformer")
     if cfg.value_loss not in VALID_VALUE_LOSSES:
         ap.error(f"--value-loss must be one of {', '.join(VALID_VALUE_LOSSES)}")
+    if cfg.jepa_coef < 0.0:
+        ap.error("--jepa-coef must be >= 0")
+    if cfg.jepa_pool_weight < 0.0:
+        ap.error("--jepa-pool-weight must be >= 0")
+    if cfg.jepa_coef > 0.0 and cfg.arch != "transformer":
+        ap.error("--jepa-coef > 0 requires --arch transformer")
     if cfg.eval_every < 0:
         ap.error("--eval-every must be >= 0")
     cfg.run = cfg.run or time.strftime("distill-%Y%m%d-%H%M%S")
@@ -437,6 +517,16 @@ def main() -> None:
         student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5,
         fused=(torch.device(cfg.device).type == "cuda"),
     )
+    jepa_pred: JEPAPredictor | None = None
+    jepa_opt: torch.optim.Optimizer | None = None
+    if cfg.jepa_coef > 0.0:
+        if not bool(getattr(teacher, "needs_structured", False)):
+            raise SystemExit("--jepa-coef > 0 requires a LoopedEntityTransformer --teacher")
+        jepa_pred = JEPAPredictor(cfg.d_model, int(teacher.config.d_model)).to(cfg.device)
+        jepa_opt = torch.optim.AdamW(
+            jepa_pred.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-5,
+            fused=(torch.device(cfg.device).type == "cuda"),
+        )
 
     (run_dir / "config.json").write_text(json.dumps({
         "config": dataclasses.asdict(cfg),
@@ -459,6 +549,10 @@ def main() -> None:
     if init_info is not None:
         log(f"Init from teacher: copied {init_info['copied']}/{init_info['total']} tensors "
             f"(flipped_event_recency={init_info['flipped_event_recency']})")
+    if jepa_pred is not None:
+        log(f"Cross-View JEPA enabled: coef={cfg.jepa_coef}, pool_weight={cfg.jepa_pool_weight} "
+            f"(d={cfg.d_model}->{int(teacher.config.d_model)}, "
+            f"{sum(p.numel() for p in jepa_pred.parameters()):,} pred params)")
 
     teacher_player = PolicyPlayer(teacher, cfg.device, amp=use_amp)
     student_player = PolicyPlayer(student, cfg.device, amp=use_amp)
@@ -492,9 +586,11 @@ def main() -> None:
     )
 
     need_struct = bool(getattr(teacher, "needs_structured", False) or getattr(student, "needs_structured", False))
+    need_omni = bool(cfg.jepa_coef > 0.0 and (cfg.cts or bool(getattr(teacher, "world_stats", False))))
     dagger_active = False
     arena = _build_rollout_arena(
-        cfg, teacher_player, teacher_player, False, league, rng, capture_structured=need_struct,
+        cfg, teacher_player, teacher_player, False, league, rng,
+        capture_structured=need_struct, capture_omniscient=need_omni,
     )
     total_dec = 0
     best_vs_teacher = -1.0
@@ -506,6 +602,9 @@ def main() -> None:
         lr = cfg.lr_end + 0.5 * (cfg.lr - cfg.lr_end) * (1.0 + math.cos(math.pi * frac))
         for g in opt.param_groups:
             g["lr"] = lr
+        if jepa_opt is not None:
+            for g in jepa_opt.param_groups:
+                g["lr"] = lr
 
         want_dagger = ch > cfg.dagger_start
         need_rebuild = (want_dagger != dagger_active) or (cfg.refresh_every > 0 and ch > 1 and (ch - 1) % cfg.refresh_every == 0)
@@ -516,7 +615,7 @@ def main() -> None:
             del arena
             arena = _build_rollout_arena(
                 cfg, actor, teacher_player, dagger_active, league, rng,
-                prev_field=prev_field, capture_structured=need_struct,
+                prev_field=prev_field, capture_structured=need_struct, capture_omniscient=need_omni,
             )
             if want_dagger and ch == cfg.dagger_start + 1:
                 log(f"--- Switching to DAgger student rollouts at chunk {ch} ---")
@@ -527,12 +626,19 @@ def main() -> None:
         if roll.targets is None and student.aux and len(roll):
             roll.targets = auxiliary.targets(roll, arena.field)
         t1 = time.perf_counter()
-        u_stats = distill_update(student, teacher, opt, roll, cfg)
+        u_stats = distill_update(student, teacher, opt, roll, cfg, jepa_pred=jepa_pred, jepa_opt=jepa_opt)
         t2 = time.perf_counter()
         total_dec += len(roll)
 
         mode_tag = "DAgger" if dagger_active else "Teach "
         opp_str = f"  opp {u_stats['opp_acc']:.0%}" if "opp_acc" in u_stats else ""
+        jepa_str = (
+            f"  jepa[l={u_stats['jepa_loss']:.3f} foe={u_stats.get('jepa_foe_cos', 0.0):.2f} "
+            f"pool={u_stats.get('jepa_pool_cos', 0.0):.2f}]"
+            if "jepa_loss" in u_stats
+            else ""
+        )
+        vol_str = f"  vol {u_stats['vol_mae']:.3f}" if "vol_mae" in u_stats else ""
         val_str = (
             f"vmse {u_stats['val_mse']:.4f}"
             if cfg.value_loss == "mse"
@@ -541,7 +647,7 @@ def main() -> None:
         msg = (
             f"chunk {ch:3d}/{cfg.chunks} [{mode_tag}]  {len(roll):6,d} dec ({total_dec/1e6:4.2f}M)  "
             f"lr {lr:.1e}  kl {u_stats['kl']:.4f}  {val_str}  "
-            f"top1 {u_stats['top1_agree']:.1%}{opp_str}  "
+            f"top1 {u_stats['top1_agree']:.1%}{opp_str}{jepa_str}{vol_str}  "
             f"({t1-t0:.1f}s col + {t2-t1:.1f}s trn)"
         )
 

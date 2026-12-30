@@ -61,6 +61,7 @@ from .engine import PROJECT_DIR, engine_commit
 from .evaluate import ALL_BASELINES, play_match
 from .exploiter import ExploiterManager
 from .features import check_engine
+from .jepa import JEPAPredictor, jepa_alignment_loss, precompute_jepa_targets
 from .league import League, Snapshot
 from .midgame import RARE_TURNS, START_TURNS
 from .move_style import MoveStyleCounter
@@ -111,6 +112,9 @@ class Config:
     huber_delta: float = 0.5  # Huber delta when --value-loss huber
     omniscient_critic: bool = False  # asymmetric actor-critic: privileged critic sees unmasked sets + foe stats for GAE
     priv_critic_d_model: int = 0  # privileged critic width (0 = match --d-model)
+    jepa_coef: float = 0.0  # Cross-View JEPA latent alignment weight (0 disables; e.g. 0.1)
+    jepa_teacher: str = ""  # optional frozen omniscient/OTS teacher checkpoint for JEPA targets (else uses --omniscient-critic)
+    jepa_pool_weight: float = 0.5  # relative weight of pooled-trunk cosine loss vs 6 foe token cosine loss
     updates: int = 300
     envs: int = 256  # concurrent VecEnv battles
     rounds: int = 64  # decision rounds per update
@@ -600,7 +604,8 @@ def collect(
                 rd = acted[learner]
                 style.record_round_decisions(rd)
                 priv_vals: np.ndarray | None = None
-                has_priv = priv_critic is not None and rd.priv_struct is not None and len(rd.slots) > 0
+                has_priv_obs = rd.priv_struct is not None and len(rd.slots) > 0
+                has_priv = priv_critic is not None and has_priv_obs
                 if has_priv:
                     priv_vals = _eval_priv_values(
                         priv_critic, rd.priv_struct, cfg.device, use_amp,
@@ -613,11 +618,11 @@ def collect(
                         struct=rd.struct,
                         cts_gt=rd.cts_gt,
                         team_arch=rd.team_arch,
-                        priv_struct=rd.priv_struct if has_priv else None,
+                        priv_struct=rd.priv_struct if has_priv_obs else None,
                         priv_vals=priv_vals,
                     )
                 else:
-                    if has_priv:
+                    if has_priv_obs:
                         roll.priv_struct.append_chunk(rd.priv_struct)
                     for i, (slot, o, c, a, logp, value) in enumerate(zip(
                         rd.slots, rd.obs, rd.comps, rd.actions, rd.extra["logp"], rd.extra["value"]
@@ -808,6 +813,10 @@ def ppo_update(
     specialist_kl_coef: float = 0.0,
     priv_critic: torch.nn.Module | None = None,
     priv_opt: torch.optim.Optimizer | None = None,
+    jepa_pred: JEPAPredictor | None = None,
+    jepa_opt: torch.optim.Optimizer | None = None,
+    jepa_target: torch.nn.Module | None = None,
+    compiled_jepa_target: torch.nn.Module | None = None,
     apply_preview_reg: bool = True,
     compiled_agent: torch.nn.Module | None = None,
     compiled_magnet: torch.nn.Module | None = None,
@@ -822,9 +831,19 @@ def ppo_update(
     fwd_priv = priv_critic if compiled_priv_critic is None else compiled_priv_critic
     n_full = len(roll)
     use_priv = bool(priv_critic is not None and priv_opt is not None and len(roll.priv_struct) == n_full)
+    use_jepa = bool(
+        cfg.jepa_coef > 0.0
+        and jepa_pred is not None
+        and jepa_opt is not None
+        and jepa_target is not None
+        and len(roll.priv_struct) == n_full
+        and bool(getattr(agent, "needs_structured", False))
+    )
     agent.train()
     if use_priv and priv_critic is not None:
         priv_critic.train()
+    if use_jepa and jepa_pred is not None:
+        jepa_pred.train()
     adv_np, ret_np = roll.advantages(cfg.gamma, cfg.gae_lambda, use_priv=use_priv)
 
     aux_full_totals: dict[str, float] | None = None
@@ -845,7 +864,7 @@ def ppo_update(
         else:
             obs_arr = roll.obs.to_array() if isinstance(roll.obs, _ChunkedObsList) else np.stack(roll.obs)
             obs_dev = torch.from_numpy(obs_arr[keep_idx]).to(dev)
-        if use_priv:
+        if use_priv or use_jepa:
             p_batch = (
                 roll.priv_struct.to_batch()
                 if isinstance(roll.priv_struct, _ChunkedStructList)
@@ -869,7 +888,7 @@ def ppo_update(
         else:
             obs_arr = roll.obs.to_array() if isinstance(roll.obs, _ChunkedObsList) else np.stack(roll.obs)
             obs_dev = torch.from_numpy(obs_arr).to(dev)
-        if use_priv:
+        if use_priv or use_jepa:
             p_batch = (
                 roll.priv_struct.to_batch()
                 if isinstance(roll.priv_struct, _ChunkedStructList)
@@ -919,6 +938,14 @@ def ppo_update(
                 )
                 arch_cache[arch] = (row_to_cache, t_lg, t_pr)
 
+    # Precompute stop-grad omniscient JEPA target latents once per update (stationary across epochs).
+    jepa_tgt_foe = jepa_tgt_pool = None
+    if use_jepa and jepa_target is not None and priv_obs_dev is not None and n_kept > 0:
+        jepa_tgt_foe, jepa_tgt_pool = precompute_jepa_targets(
+            jepa_target, priv_obs_dev, cfg.minibatch, use_amp,
+            compiled_model=compiled_jepa_target,
+        )
+
     t_grad0 = time.perf_counter()
     if timings is not None:
         timings["wf_prep_s"] = t_grad0 - t_prep0
@@ -948,11 +975,22 @@ def ppo_update(
             w_mb = ht_w[mb] if ht_w is not None else None
             obs_mb = obs_dev.index(mb) if is_struct_obs else obs_dev[mb]
             agent_inp = obs_mb.as_tuple() if use_agent_tuple else obs_mb
+            h_foe_s = h_pool_s = None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 if targets is None:
-                    logits, value, pair, v_raw = fwd_agent(agent_inp, return_v_logits=True)
+                    if use_jepa:
+                        logits, value, pair, v_raw, h_foe_s, h_pool_s = fwd_agent(
+                            agent_inp, return_v_logits=True, return_latents=True,
+                        )
+                    else:
+                        logits, value, pair, v_raw = fwd_agent(agent_inp, return_v_logits=True)
                 else:
-                    logits, value, pair, aux_out, v_raw = fwd_agent(agent_inp, aux=True, return_v_logits=True)
+                    if use_jepa:
+                        logits, value, pair, aux_out, v_raw, h_foe_s, h_pool_s = fwd_agent(
+                            agent_inp, aux=True, return_v_logits=True, return_latents=True,
+                        )
+                    else:
+                        logits, value, pair, aux_out, v_raw = fwd_agent(agent_inp, aux=True, return_v_logits=True)
             logits, value, pair, v_raw = logits.float(), value.float(), pair.float(), v_raw.float()
             if targets is not None:
                 aux_out = {k: v.float() for k, v in aux_out.items()}
@@ -1095,11 +1133,40 @@ def ppo_update(
                 loss = loss + cfg.aux_coef * auxiliary.total(aux)
                 for k, v in aux.items():
                     stats_t.setdefault(f"aux_{k}", []).append(v.detach())
+            if (
+                use_jepa
+                and jepa_pred is not None
+                and h_foe_s is not None
+                and h_pool_s is not None
+                and jepa_tgt_foe is not None
+                and jepa_tgt_pool is not None
+                and isinstance(obs_mb, StructuredObs)
+            ):
+                foe_valid = obs_mb.mon_feats[:, 6:12, 1] > 0.5
+                jepa_l, jepa_metrics = jepa_alignment_loss(
+                    jepa_pred,
+                    h_foe_s.float(),
+                    h_pool_s.float(),
+                    jepa_tgt_foe[mb],
+                    jepa_tgt_pool[mb],
+                    foe_valid,
+                    pool_weight=cfg.jepa_pool_weight,
+                    row_weights=w_mb,
+                    ht_denom=ht_denom if w_mb is not None else None,
+                )
+                loss = loss + cfg.jepa_coef * jepa_l
+                for k, v in jepa_metrics.items():
+                    stats_t.setdefault(k, []).append(v)
 
             opt.zero_grad(set_to_none=True)
+            if use_jepa and jepa_opt is not None:
+                jepa_opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.max_grad_norm)
             opt.step()
+            if use_jepa and jepa_pred is not None and jepa_opt is not None:
+                torch.nn.utils.clip_grad_norm_(jepa_pred.parameters(), cfg.max_grad_norm)
+                jepa_opt.step()
 
             if use_priv and priv_critic is not None and priv_opt is not None and priv_obs_dev is not None:
                 priv_mb = priv_obs_dev.index(mb)
@@ -1272,7 +1339,7 @@ def make_arena(cfg: Config, learner: PolicyPlayer, rng: random.Random, league: L
         cts=cfg.cts,
         team_slices=team_slices,
         team_archetypes=team_archetypes,
-        capture_omniscient=bool(cfg.omniscient_critic and cfg.arch == "transformer"),
+        capture_omniscient=bool((cfg.omniscient_critic or cfg.jepa_coef > 0.0) and cfg.arch == "transformer"),
         midgame_frac=cfg.midgame_frac,
         midgame_rare_frac=cfg.midgame_rare_frac,
     )
@@ -1391,6 +1458,29 @@ def _load_or_warmstart_priv_critic(
     return {"priv_critic": "fresh", "priv_optimizer": False}
 
 
+def _load_jepa_pred(
+    ckpt: dict,
+    jepa_pred: JEPAPredictor,
+    jepa_opt: torch.optim.Optimizer | None,
+) -> dict:
+    """Restore a saved `JEPAPredictor` (and its optimizer) from `ckpt` when shapes match."""
+    if "jepa_pred" not in ckpt:
+        return {"jepa_pred": "fresh", "jepa_optimizer": False}
+    src_sd = ckpt["jepa_pred"]
+    dst_sd = jepa_pred.state_dict()
+    exact = set(src_sd.keys()) == set(dst_sd.keys()) and all(
+        src_sd[k].shape == dst_sd[k].shape for k in dst_sd
+    )
+    if not exact:
+        return {"jepa_pred": "fresh_shape_mismatch", "jepa_optimizer": False}
+    jepa_pred.load_state_dict(src_sd)
+    resumed_jopt = False
+    if jepa_opt is not None and "jepa_optimizer" in ckpt:
+        jepa_opt.load_state_dict(ckpt["jepa_optimizer"])
+        resumed_jopt = True
+    return {"jepa_pred": "resumed", "jepa_optimizer": resumed_jopt}
+
+
 def load_resume(
     path: str | Path,
     agent: torch.nn.Module,
@@ -1399,6 +1489,8 @@ def load_resume(
     *,
     priv_critic: torch.nn.Module | None = None,
     priv_opt: torch.optim.Optimizer | None = None,
+    jepa_pred: JEPAPredictor | None = None,
+    jepa_opt: torch.optim.Optimizer | None = None,
 ) -> dict:
     """Load model weights (and optimizer state if present) from a checkpoint into `agent` and `opt`.
 
@@ -1485,6 +1577,8 @@ def load_resume(
             out["vocab_remapped"] = remap_info
         if priv_critic is not None:
             out |= _load_or_warmstart_priv_critic(ckpt, agent, priv_critic, priv_opt)
+        if jepa_pred is not None:
+            out |= _load_jepa_pred(ckpt, jepa_pred, jepa_opt)
         return out
     agent.load_state_dict(remapped_model)
     resumed_opt = False
@@ -1496,6 +1590,8 @@ def load_resume(
         out["vocab_remapped"] = remap_info
     if priv_critic is not None:
         out |= _load_or_warmstart_priv_critic(ckpt, agent, priv_critic, priv_opt)
+    if jepa_pred is not None:
+        out |= _load_jepa_pred(ckpt, jepa_pred, jepa_opt)
     return out
 
 
@@ -1522,6 +1618,17 @@ def parse_args() -> Config:
         ap.error(f"--value-loss must be one of {', '.join(VALID_VALUE_LOSSES)}")
     if cfg.omniscient_critic and cfg.arch != "transformer":
         ap.error("--omniscient-critic requires --arch transformer")
+    if cfg.jepa_coef < 0.0:
+        ap.error("--jepa-coef must be >= 0")
+    if cfg.jepa_pool_weight < 0.0:
+        ap.error("--jepa-pool-weight must be >= 0")
+    if cfg.jepa_teacher and not Path(cfg.jepa_teacher).is_file():
+        ap.error(f"--jepa-teacher not found: {cfg.jepa_teacher}")
+    if cfg.jepa_coef > 0.0:
+        if cfg.arch != "transformer":
+            ap.error("--jepa-coef > 0 requires --arch transformer")
+        if not cfg.omniscient_critic and not cfg.jepa_teacher:
+            ap.error("--jepa-coef > 0 requires --omniscient-critic or --jepa-teacher")
     if cfg.cts and cfg.arch != "transformer":
         ap.error("--cts requires --arch transformer")
     if cfg.event_age_emb and cfg.arch != "transformer":
@@ -1731,6 +1838,28 @@ def main() -> None:
         priv_opt = make_adam(priv_critic.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
         log(f"Omniscient Critic enabled: {sum(p.numel() for p in priv_critic.parameters()):,} params "
             f"(d={priv_cfg.d_model}, world_stats=True, value_loss={cfg.value_loss})")
+
+    jepa_target: torch.nn.Module | None = None
+    jepa_pred: JEPAPredictor | None = None
+    jepa_opt: torch.optim.Optimizer | None = None
+    jepa_target_label = ""
+    if cfg.jepa_coef > 0.0 and cfg.arch == "transformer":
+        if cfg.jepa_teacher:
+            jepa_target, jt_meta = load_agent(cfg.jepa_teacher, cfg.device)
+            if not bool(getattr(jepa_target, "needs_structured", False)):
+                raise SystemExit(f"--jepa-teacher must be a LoopedEntityTransformer checkpoint: {cfg.jepa_teacher}")
+            jepa_target.eval().requires_grad_(False)
+            jepa_target_label = f"teacher:{cfg.jepa_teacher} (run={jt_meta.get('run', '?')})"
+        else:
+            assert priv_critic is not None
+            jepa_target = priv_critic
+            jepa_target_label = "priv_critic"
+        d_target = int(jepa_target.config.d_model)
+        jepa_pred = JEPAPredictor(cfg.d_model, d_target).to(cfg.device)
+        jepa_opt = make_adam(jepa_pred.parameters(), lr=cfg.lr, device=cfg.device, eps=1e-5)
+        log(f"Cross-View JEPA enabled: coef={cfg.jepa_coef}, pool_weight={cfg.jepa_pool_weight}, "
+            f"target={jepa_target_label} (d={cfg.d_model}->{d_target}, "
+            f"{sum(p.numel() for p in jepa_pred.parameters()):,} pred params)")
     if cfg.arch == "transformer":
         eff_depth = cfg.prelude_layers + cfg.core_layers * cfg.loops + cfg.postlude_layers
         extra_bits = []
@@ -1751,12 +1880,21 @@ def main() -> None:
         log(f"Agent: {sum(p.numel() for p in agent.parameters()):,} parameters (mlp, pair_dim={cfg.pair_dim})")
 
     if cfg.resume:
-        info = load_resume(cfg.resume, agent, opt, cfg.device, priv_critic=priv_critic, priv_opt=priv_opt)
+        info = load_resume(
+            cfg.resume, agent, opt, cfg.device,
+            priv_critic=priv_critic, priv_opt=priv_opt,
+            jepa_pred=jepa_pred, jepa_opt=jepa_opt,
+        )
         warm_note = f", fresh_aux={len(info['warm_start_missing'])} tensors" if info.get("warm_start_missing") else ""
         priv_note = (
             f", priv_critic={info['priv_critic']}"
             + (" (opt=yes)" if info.get("priv_optimizer") else "")
             if "priv_critic" in info else ""
+        )
+        jepa_note = (
+            f", jepa_pred={info['jepa_pred']}"
+            + (" (opt=yes)" if info.get("jepa_optimizer") else "")
+            if "jepa_pred" in info else ""
         )
         remap = info.get("vocab_remapped")
         remap_note = (
@@ -1764,7 +1902,7 @@ def main() -> None:
             if remap else ""
         )
         log(f"Resumed from {cfg.resume} (run={info['run']}, update={info['update']}, "
-            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note}{priv_note}{remap_note})")
+            f"optimizer={'yes' if info['optimizer'] else 'no'}{warm_note}{priv_note}{jepa_note}{remap_note})")
 
     anchor_player = None
     anchor_label = None
@@ -1789,6 +1927,12 @@ def main() -> None:
     compiled_priv_critic: torch.nn.Module | None = None
     if priv_critic is not None and compile_active:
         compiled_priv_critic, _ = maybe_compile(priv_critic, enabled=True, device=cfg.device)
+    compiled_jepa_target: torch.nn.Module | None = None
+    if jepa_target is not None and compile_active:
+        if jepa_target is priv_critic:
+            compiled_jepa_target = compiled_priv_critic
+        else:
+            compiled_jepa_target, _ = maybe_compile(jepa_target, enabled=True, device=cfg.device)
     if compile_active:
         log("Runtime: torch.compile(dynamic=True) enabled on CUDA (fused Adam)")
     elif cfg.compile and torch.device(cfg.device).type == "cuda":
@@ -1942,6 +2086,9 @@ def main() -> None:
         if priv_opt is not None:
             for group in priv_opt.param_groups:
                 group["lr"] = lr
+        if jepa_opt is not None:
+            for group in jepa_opt.param_groups:
+                group["lr"] = lr
         wf: dict[str, float] = {}
         t0 = time.perf_counter()
         roll, stats = collect(
@@ -1957,6 +2104,8 @@ def main() -> None:
             specialist_teachers=specialist_teachers if spec_kl_t > 0.0 else None,
             specialist_kl_coef=spec_kl_t,
             priv_critic=priv_critic, priv_opt=priv_opt,
+            jepa_pred=jepa_pred, jepa_opt=jepa_opt,
+            jepa_target=jepa_target, compiled_jepa_target=compiled_jepa_target,
             compiled_agent=compiled_agent if compile_active else None,
             compiled_magnet=compiled_magnet,
             compiled_priv_critic=compiled_priv_critic,
@@ -2083,6 +2232,8 @@ def main() -> None:
             assert_model_finite(agent, "agent")
             if priv_critic is not None:
                 assert_model_finite(priv_critic, "priv_critic")
+            if jepa_pred is not None:
+                assert_model_finite(jepa_pred, "jepa_pred")
             extra = {"update": update, "engine_commit": commit, "run": cfg.run}
             if is_save or is_tourney:
                 save_agent(run_dir / f"update_{update:04d}.pt", agent, **extra)
@@ -2090,6 +2241,9 @@ def main() -> None:
             if priv_critic is not None and priv_opt is not None:
                 latest_extra["priv_critic"] = priv_critic.state_dict()
                 latest_extra["priv_optimizer"] = priv_opt.state_dict()
+            if jepa_pred is not None and jepa_opt is not None:
+                latest_extra["jepa_pred"] = jepa_pred.state_dict()
+                latest_extra["jepa_optimizer"] = jepa_opt.state_dict()
             save_agent(run_dir / "latest.pt", agent, optimizer=opt.state_dict(), **latest_extra)
 
         if is_tourney and tourney_ledger is not None:
@@ -2158,6 +2312,11 @@ def main() -> None:
             line += f"  fkl {stats['floor_kl']:.2f}"
         if "priv_evar" in stats:
             line += f"  priv[evar={stats['priv_evar']:+.2f} bce={stats['priv_val_bce']:.3f}]"
+        if "jepa_loss" in stats:
+            line += (f"  jepa[l={stats['jepa_loss']:.3f} foe={stats.get('jepa_foe_cos', 0.0):.2f} "
+                     f"pool={stats.get('jepa_pool_cos', 0.0):.2f}]")
+        if "aux_volatility_mae" in stats:
+            line += f"  vol={stats['aux_volatility_mae']:.3f}"
         if "midgame_share" in stats:
             if "midgame_rare_share" in stats:
                 line += f"  mid {stats['midgame_share']:.0%}({stats['midgame_rare_share']:.0%}r)"

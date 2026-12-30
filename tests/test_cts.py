@@ -186,7 +186,7 @@ def test_cts_aux_heads_ppo_update_and_ots_warm_start(tmp_path: Path):
     save_agent(cts_ckpt, cts_agent, update=1, run="cts-test")
     reloaded, _ = load_agent(cts_ckpt, "cpu")
     assert reloaded.cts is True
-    assert set(reloaded.aux.keys()) == set(auxiliary.ALL_HEADS.keys())
+    assert set(reloaded.aux.keys()) == set(auxiliary.parse_heads("all,cts").keys())
 
     # 2. Run CTS collect() + ppo_update() with mixed OTS+CTS League snapshots (separate vmap buckets!)
     rng = random.Random(202)

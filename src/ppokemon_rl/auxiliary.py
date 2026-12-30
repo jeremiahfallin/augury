@@ -60,18 +60,23 @@ TERMINAL_HEADS = {
     "hp_end": POKEMON,
     "hp_margin": 1,
 }
-ALL_HEADS = {**HEADS, **CTS_HEADS, **TERMINAL_HEADS}
+# Optional JEPAfish-style 1-turn value-volatility head: predicts expected |p_{t+1} - p_t| in [0, 1].
+VOLATILITY_HEADS = {
+    "volatility": 1,
+}
+ALL_HEADS = {**HEADS, **CTS_HEADS, **TERMINAL_HEADS, **VOLATILITY_HEADS}
 # Each loss's weight within the auxiliary loss, so that each is of order 0.1 to 1 once learning
 # starts: HP changes are fractions, mostly 0, so their squared error is small.
 WEIGHTS = {
     "opp": 1.0, "hp": 10.0, "faint": 1.0, "turns": 0.5, "weather": 1.0, "terrain": 1.0,
     "foe_item": 1.0, "foe_ability": 1.0, "foe_moves": 1.0,
     "alive_end": 0.5, "hp_end": 3.0, "hp_margin": 1.0,
+    "volatility": 4.0,
 }
 
 
 def parse_heads(spec: str) -> dict[str, int]:
-    """`--aux`: "" (none), "all", "cts", "terminal", "all,cts,terminal", or comma-separated ALL_HEADS → {name: width}."""
+    """`--aux`: "" (none), "all", "cts", "terminal", "volatility"/"vol", or comma-separated ALL_HEADS → {name: width}."""
     out: dict[str, int] = {}
     for tok in (s.strip() for s in spec.split(",") if s.strip()):
         if tok == "all":
@@ -80,10 +85,14 @@ def parse_heads(spec: str) -> dict[str, int]:
             out.update(CTS_HEADS)
         elif tok == "terminal":
             out.update(TERMINAL_HEADS)
+        elif tok in ("vol", "volatility"):
+            out.update(VOLATILITY_HEADS)
         elif tok in ALL_HEADS:
             out[tok] = ALL_HEADS[tok]
         else:
-            raise ValueError(f"unknown auxiliary head {tok!r}; choices are all, cts, terminal, {', '.join(ALL_HEADS)}")
+            raise ValueError(
+                f"unknown auxiliary head {tok!r}; choices are all, cts, terminal, volatility, {', '.join(ALL_HEADS)}"
+            )
     return out
 
 
@@ -236,6 +245,7 @@ class Targets:
     hp_end: np.ndarray | None = None          # [N, 12] float32 (final HP fraction [0, 1])
     term_mask: np.ndarray | None = None       # [N, 12] bool (present & alive now, uniquely matched at normal end)
     hp_margin: np.ndarray | None = None       # [N] float32 (final HP sum diff / brought_count in [-1, 1]; NaN if unknown)
+    volatility: np.ndarray | None = None      # [N] float32 (|p_{t+1} - p_t| = |v_next - v_now| / 2 in [0, 1]; NaN if unknown)
 
     def slice_rows(self, idx: np.ndarray) -> "Targets":
         return Targets(
@@ -258,6 +268,7 @@ class Targets:
             hp_end=self.hp_end[idx] if self.hp_end is not None else None,
             term_mask=self.term_mask[idx] if self.term_mask is not None else None,
             hp_margin=self.hp_margin[idx] if self.hp_margin is not None else None,
+            volatility=self.volatility[idx] if self.volatility is not None else None,
         )
 
     def valid_totals(self) -> dict[str, float]:
@@ -273,6 +284,8 @@ class Targets:
             totals["term_mask"] = float(self.term_mask.sum())
         if self.hp_margin is not None:
             totals["hp_margin"] = float(np.isfinite(self.hp_margin).sum())
+        if self.volatility is not None:
+            totals["volatility"] = float(np.isfinite(self.volatility).sum())
         if self.foe_known is not None:
             fk = self.foe_known
             totals["foe_moves"] = float(fk.sum())
@@ -355,6 +368,28 @@ def targets(roll, field: FieldNames) -> Targets:
     weather = np.where(has_next, field.classify_col(WEATHER, nxt_c[:, _C_WEATHER]), -1)
     terrain = np.where(has_next, field.classify_col(TERRAIN, nxt_c[:, _C_TERRAIN]), -1)
 
+    # JEPAfish-style 1-turn value volatility: |p_{t+1} - p_t| = |v_next - v_now| / 2 in [0, 1].
+    volatility = np.full(n, np.nan, dtype=np.float32)
+    if len(roll.value) == n:
+        vals_v = np.asarray(roll.value, dtype=np.float32)
+        v_next = np.full(n, np.nan, dtype=np.float32)
+        has_nxt_dec = nxt_index >= 0
+        if has_nxt_dec.any():
+            v_next[has_nxt_dec] = vals_v[nxt_index[has_nxt_dec]]
+        done_arr = np.asarray(roll.done, dtype=bool)
+        rew_arr = np.asarray(roll.reward, dtype=np.float32)
+        boot_arr = np.asarray(roll.bootstrap, dtype=np.float32)
+        for t in range(n):
+            if has_nxt_dec[t]:
+                continue
+            if done_arr[t]:
+                if t in roll.end_turn:
+                    v_next[t] = float(np.clip(rew_arr[t], -1.0, 1.0))
+            elif t in roll.last_obs:
+                v_next[t] = float(np.clip(boot_arr[t], -1.0, 1.0))
+        valid_v = np.isfinite(v_next) & np.isfinite(vals_v)
+        volatility[valid_v] = np.clip(np.abs(v_next[valid_v] - vals_v[valid_v]) * 0.5, 0.0, 1.0)
+
     opp_n = np.ones(n, dtype=np.int64)
     opp_action = np.full(n, -1, dtype=np.int64)
     max_opp = 1
@@ -396,6 +431,7 @@ def targets(roll, field: FieldNames) -> Targets:
         foe_item=foe_item, foe_ability=foe_ability, foe_moves=foe_moves,
         foe_known=foe_known, foe_unrev_item=foe_unrev_item, foe_unrev_ability=foe_unrev_ability,
         alive_end=alive_end, hp_end=hp_end, term_mask=term_mask, hp_margin=hp_margin,
+        volatility=volatility,
     )
 
 
@@ -505,6 +541,22 @@ def losses(
                 res["hp_margin"] = (se_hm * row_weights[known]).sum() / denom
         else:
             res["hp_margin"] = se_hm.mean()
+
+    if "volatility" in out and "volatility" in tg and (known := torch.isfinite(tg["volatility"])).any():
+        pred_vol = torch.sigmoid(out["volatility"].squeeze(-1)[known])
+        tgt_vol = tg["volatility"][known]
+        se_vol = (pred_vol - tgt_vol).pow(2)
+        ae_vol = (pred_vol - tgt_vol).abs()
+        if use_ht:
+            assert row_weights is not None and full_totals is not None
+            denom = full_totals.get("volatility", 0.0) * denom_scale
+            if denom > 0.0:
+                res["volatility"] = (se_vol * row_weights[known]).sum() / denom
+            w_vol = row_weights[known]
+            res["volatility_mae"] = ((ae_vol * w_vol).sum() / w_vol.sum().clamp_min(1e-8)).detach()
+        else:
+            res["volatility"] = se_vol.mean()
+            res["volatility_mae"] = ae_vol.mean().detach()
 
     # CTS set-inference auxiliary heads (only active when both head and CTS targets are present)
     if "foe_known" in tg and tg["foe_known"].any():

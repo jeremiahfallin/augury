@@ -234,6 +234,8 @@ class SearchConfig:
     bring_temp: float = 0.25  # z-scored Boltzmann temp for marginal preview / PiKL prior in nash mode
     opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
     depth2_max_alive: int = 2  # trigger selective ply-2 refinement when both sides have <= this many alive (0=off)
+    depth2_vol_thresh: float = 0.0  # trigger selective ply-2 when predicted 1-turn volatility >= this (0=off)
+    vol_seed_scale: float = 0.0  # JEPAfish 3-tier seed scaling around `seeds` by predicted volatility (0=off, e.g. 0.5)
     depth2_cells: int = 4  # top `d2 × d2` active cells refined to depth 2 in endgame
     depth2_k: int = 6  # max candidate actions per side at ply 2
     depth2_seeds: int = 4  # CRN seeds per cell at ply 2
@@ -262,6 +264,7 @@ class SearchResult:
     nash_probs: np.ndarray | None = None  # [K_me] unpruned RM+ Bayesian Nash mixed strategy (before _clean_probs)
     raw_value: float | None = None  # unpenalized Nash payoff p^T M q in [-1, 1] (no PiKL log-prior shift)
     world_weights: np.ndarray | None = None  # [W] normalized world probabilities used in Bayesian Nash solve
+    volatility: float | None = None  # predicted expected 1-turn win-probability swing in [0, 1] when aux head exists
 
 
 def _normalize_world_weights(world_weights: np.ndarray | None, w_cnt: int) -> np.ndarray:
@@ -749,6 +752,7 @@ class MatrixSearcher:
         self.belief_model = belief_model.eval() if belief_model is not None else None
         self.bring_model = bring_model.eval() if bring_model is not None else None
         self._last_world_weights: np.ndarray | None = None
+        self._last_root_vol: float | None = None
         self.device = torch.device(device)
         self.cfg = cfg or SearchConfig()
         self.rng = rng or random.Random(1)
@@ -883,9 +887,13 @@ class MatrixSearcher:
         aux_heads = getattr(self.agent, "aux", None) or {}
         want_opp = bool(need_aux and "opp" in aux_heads)
         want_cts = bool(want_cts_aux and any(k in aux_heads for k in ("foe_item", "foe_ability", "foe_moves")))
-        if want_opp or want_cts:
+        want_vol = bool("volatility" in aux_heads)
+        self._last_root_vol = None
+        if want_opp or want_cts or want_vol:
             logits, value, pair, aux_out = self._forward(obs_t, aux=True)
             opp_logits = aux_out.get("opp") if want_opp else None
+            if want_vol and "volatility" in aux_out:
+                self._last_root_vol = float(torch.sigmoid(aux_out["volatility"].reshape(-1)[0]).item())
             cts_logits = (
                 {
                     "item": aux_out["foe_item"][0].cpu().numpy() if "foe_item" in aux_out else None,
@@ -1785,6 +1793,7 @@ class MatrixSearcher:
             env, side, need_aux=need_aux, pre_obs_flat=root_flat, pre_struct=root_struct,
             want_cts_aux=cfg.cts,
         )
+        root_vol = self._last_root_vol
 
         if req_me == "teampreview" and not cfg.search_preview:
             if cfg.greedy or cfg.preview_temp == 0.0:
@@ -1804,7 +1813,7 @@ class MatrixSearcher:
                 candidates=np.arange(n_choices, dtype=np.int32),
                 payoff_matrix=np.zeros((1, n_choices, 1), dtype=np.float64),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0, leaves=0,
-                nash_probs=tp_probs, raw_value=root_val,
+                nash_probs=tp_probs, raw_value=root_val, volatility=root_vol,
             )
 
         k_me = min(cfg.top_k, n_choices)
@@ -1818,15 +1827,32 @@ class MatrixSearcher:
         # Under CTS never peek at `len(env.legal_choices(opp_side))` — use public request_state only!
         opp_waiting = (env.request_state(opp_side) == "")
 
-        # Check public alive counts for selective endgame depth-2 deepening
+        # Check public alive counts and JEPAfish volatility gate for selective depth-2 deepening
         do_depth2 = False
-        if cfg.depth2_max_alive > 0 and not opp_waiting and req_me == "move":
-            obs_pub = env.observation(side)
+        if not opp_waiting and req_me == "move":
+            if cfg.depth2_max_alive > 0:
+                obs_pub = env.observation(side)
+                if (
+                    int(obs_pub["self"].get("pokemonLeft", 4)) <= cfg.depth2_max_alive
+                    and int(obs_pub["foe"].get("pokemonLeft", 4)) <= cfg.depth2_max_alive
+                ):
+                    do_depth2 = True
             if (
-                int(obs_pub["self"].get("pokemonLeft", 4)) <= cfg.depth2_max_alive
-                and int(obs_pub["foe"].get("pokemonLeft", 4)) <= cfg.depth2_max_alive
+                not do_depth2
+                and cfg.depth2_vol_thresh > 0.0
+                and root_vol is not None
+                and root_vol >= cfg.depth2_vol_thresh
             ):
                 do_depth2 = True
+
+        # JEPAfish-style 3-tier rollout seed budget scaling driven by predicted 1-turn volatility
+        eff_seeds = cfg.seeds
+        if cfg.vol_seed_scale > 0.0 and root_vol is not None and req_me == "move":
+            ref_vol = cfg.depth2_vol_thresh if cfg.depth2_vol_thresh > 0.0 else 0.12
+            if root_vol >= ref_vol:
+                eff_seeds = max(cfg.seeds, int(round(cfg.seeds * (1.0 + cfg.vol_seed_scale))))
+            elif root_vol < 0.5 * ref_vol:
+                eff_seeds = max(1, int(round(cfg.seeds / (1.0 + cfg.vol_seed_scale))))
 
         # Map foe teamIndex -> observation row 0..5 for neural CTS world sampling
         row_by_ti: dict[int, int] | None = None
@@ -1838,7 +1864,7 @@ class MatrixSearcher:
                     row_by_ti[ti] = j
 
         # 2. Build W honest determinized world clones (OTS or CTS)
-        req_worlds = max(1, min(cfg.worlds, cfg.seeds))
+        req_worlds = max(1, min(cfg.worlds, eff_seeds))
         world_envs = self._build_world_envs(
             env, opp_side, req_worlds, side=side, tracker=tracker,
             cts_tracker=me_cts, cts_logits=cts_logits, row_by_ti=row_by_ti,
@@ -1848,7 +1874,7 @@ class MatrixSearcher:
         world_weights = getattr(self, "_last_world_weights", None)
         if world_weights is None or len(world_weights) != n_worlds:
             world_weights = _normalize_world_weights(None, n_worlds)
-        seeds_per_world = max(1, math.ceil(cfg.seeds / n_worlds))
+        seeds_per_world = max(1, math.ceil(eff_seeds / n_worlds))
 
         pikl_term: np.ndarray | float = (
             cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
@@ -1989,6 +2015,7 @@ class MatrixSearcher:
             nash_probs=p_nash,
             raw_value=raw_val,
             world_weights=world_weights,
+            volatility=root_vol,
         )
 
 

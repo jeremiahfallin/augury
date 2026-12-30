@@ -219,7 +219,7 @@ def test_cts_exit_collect_anchor_and_train_preserves_belief_heads(tmp_path: Path
     )
     loaded, _ = load_agent(summary["best_path"], dev)
     assert loaded.cts is True
-    assert set(loaded.aux.keys()) == set(auxiliary.ALL_HEADS.keys())
+    assert set(loaded.aux.keys()) == set(auxiliary.parse_heads("all,cts").keys())
     # CTS belief heads must stay finite and receive real anchor gradients!
     assert torch.isfinite(loaded.aux["foe_moves"].weight).all()
     assert not torch.allclose(loaded.aux["foe_moves"].weight, before_mv)

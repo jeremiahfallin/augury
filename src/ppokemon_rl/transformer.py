@@ -471,6 +471,9 @@ class LoopedEntityTransformer(nn.Module):
         # Base-rate bias init for multi-label CTS move head (~4/533 ≈ sigmoid(-4.5)) avoids Epoch-0 spike
         if "foe_moves" in self.aux and self.aux["foe_moves"].bias is not None:
             nn.init.constant_(self.aux["foe_moves"].bias, -4.5)
+        # Base-rate bias init for 1-turn volatility head (~0.12 win-prob swing ≈ sigmoid(-2.0))
+        if "volatility" in self.aux and self.aux["volatility"].bias is not None:
+            nn.init.constant_(self.aux["volatility"].bias, -2.0)
 
     def compute_static_tables(
         self,
@@ -692,6 +695,7 @@ class LoopedEntityTransformer(nn.Module):
         loops: int | None = None,
         *,
         return_v_logits: bool = False,
+        return_latents: bool = False,
         static_tables: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None = None,
         tables_only: bool = False,
     ):
@@ -817,6 +821,10 @@ class LoopedEntityTransformer(nn.Module):
             pair = h.new_empty(b, 0)
 
         if not aux:
+            if return_latents:
+                if return_v_logits:
+                    return logits, value, pair, v_raw, h_foe, h_pool
+                return logits, value, pair, h_foe, h_pool
             if return_v_logits:
                 return logits, value, pair, v_raw
             return logits, value, pair
@@ -830,6 +838,10 @@ class LoopedEntityTransformer(nn.Module):
                 aux_out[name] = head(h_foe)  # [B, 6, VOCAB]
             else:
                 aux_out[name] = head(h_pool)
+        if return_latents:
+            if return_v_logits:
+                return logits, value, pair, aux_out, v_raw, h_foe, h_pool
+            return logits, value, pair, aux_out, h_foe, h_pool
         if return_v_logits:
             return logits, value, pair, aux_out, v_raw
         return logits, value, pair, aux_out
