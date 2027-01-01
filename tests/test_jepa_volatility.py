@@ -37,7 +37,7 @@ from ppokemon_rl.ppo import (
     parse_args,
     ppo_update,
 )
-from ppokemon_rl.search import MatrixSearcher, SearchConfig
+from ppokemon_rl.search import MatrixSearcher, SearchConfig, _select_diverse_candidates
 
 
 def _small_xformer_cfg(
@@ -368,6 +368,13 @@ def test_matrix_search_volatility_gating_and_seed_scaling():
     res_d2 = s_d2.decide(env, 0)
     assert res_d2.leaves > res_base.leaves
 
+    # 1b. depth2_vol_min_turn=4 suppresses volatility-triggered depth-2 on Turn 1
+    d2_t4_cfg = copy.copy(d2_cfg)
+    d2_t4_cfg.depth2_vol_min_turn = 4
+    s_d2_t4 = MatrixSearcher(agent_vol, "cpu", d2_t4_cfg, rng=random.Random(1))
+    res_d2_t4 = s_d2_t4.decide(env, 0)
+    assert res_d2_t4.leaves == res_base.leaves
+
     # 2. 3-tier seed scaling: high vol boosts leaves, low vol reduces leaves
     scale_cfg = copy.copy(base_cfg)
     scale_cfg.seeds = 8
@@ -381,6 +388,45 @@ def test_matrix_search_volatility_gating_and_seed_scaling():
     res_lo = s_lo.decide(env, 0)
     assert res_lo.volatility is not None and res_lo.volatility < 0.02
     assert res_hi.leaves > res_lo.leaves
+
+
+def test_diverse_candidates_preserves_redirection_and_pivots_on_mega_turns():
+    """Redirection/ally-support (`followme`, `helpinghand`) and damaging pivots (`uturn`, `flipturn`)
+    must survive candidate selection even when top-3 lines are all Mega Evolutions and `fakeout` competes."""
+    choices = [
+        "move hypervoice mega, move moonblast +1",
+        "move hypervoice mega, move moonblast +2",
+        "move dazzlinggleam mega, move fakeout +1",
+        "move dazzlinggleam mega, move fakeout +2",
+        "move moonblast +1 mega, move protect",
+        "switch 3, move moonblast +1 mega",
+        "move hypervoice mega, switch 4",
+        "move hypervoice, move moonblast +1",
+        "move protect, switch 3",
+        "move hypervoice mega, move psychic +1",
+        "move hypervoice mega, move shadowball +2",
+        "move hypervoice mega, move followme",
+        "move uturn +1, move moonblast +2",
+        "move hypervoice mega, move helpinghand -1",
+        "move flipturn +2, move protect",
+    ]
+    # Put followme / uturn / helpinghand / flipturn deep in the tail below top-10
+    probs = np.array(
+        [0.25, 0.20, 0.15, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02, 0.015, 0.002, 0.0015, 0.001, 0.0005],
+        dtype=np.float64,
+    )
+    sel = _select_diverse_candidates(choices, probs, k=10, is_opp=False, diverse=True)
+    picked = {choices[int(i)] for i in sel}
+    assert len(sel) == 10
+    assert "move hypervoice mega, move followme" in picked
+    assert "move uturn +1, move moonblast +2" in picked
+    assert "move hypervoice, move moonblast +1" in picked  # non-Mega quota still preserved
+
+    # Opponent screening pool (k=16) also preserves both redirection and pivot categories
+    sel_opp = _select_diverse_candidates(choices, probs, k=12, is_opp=True, diverse=True)
+    picked_opp = {choices[int(i)] for i in sel_opp}
+    assert "move hypervoice mega, move followme" in picked_opp
+    assert "move uturn +1, move moonblast +2" in picked_opp
 
 
 def test_league_compat_with_volatility_head():

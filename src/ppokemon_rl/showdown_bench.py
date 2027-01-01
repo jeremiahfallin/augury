@@ -935,6 +935,8 @@ def main() -> None:
     ap.add_argument("--search-depth2-alive", type=int, default=2, help="trigger selective depth-2 when both sides have <= N alive (0=off)")
     ap.add_argument("--search-depth2-vol", type=float, default=0.0,
                     help="trigger selective depth-2 when predicted 1-turn volatility >= threshold (0=off)")
+    ap.add_argument("--search-depth2-vol-min-turn", type=int, default=1,
+                    help="minimum turn for volatility-triggered depth-2 (default 1; e.g. 4 avoids T1-3 CTS overfitting)")
     ap.add_argument("--search-vol-seed-scale", type=float, default=0.0,
                     help="JEPAfish 3-tier seed budget scaling around --search-seeds by predicted volatility (0=off, e.g. 0.5)")
     ap.add_argument("--search-depth2-cells", type=int, default=4, help="top d2 x d2 cells refined to depth 2")
@@ -1005,6 +1007,7 @@ def main() -> None:
             opp_source=args.search_opp_source,
             depth2_max_alive=args.search_depth2_alive,
             depth2_vol_thresh=args.search_depth2_vol,
+            depth2_vol_min_turn=args.search_depth2_vol_min_turn,
             vol_seed_scale=args.search_vol_seed_scale,
             depth2_cells=args.search_depth2_cells,
             depth2_k=args.search_depth2_k,
@@ -1054,7 +1057,9 @@ def main() -> None:
             "prior_floor": search_cfg.prior_floor, "min_prob": search_cfg.min_prob, "temp": search_cfg.temp,
             "closer_val": search_cfg.closer_val,
             "opp_source": search_cfg.opp_source, "depth2_max_alive": search_cfg.depth2_max_alive,
-            "depth2_vol_thresh": search_cfg.depth2_vol_thresh, "vol_seed_scale": search_cfg.vol_seed_scale,
+            "depth2_vol_thresh": search_cfg.depth2_vol_thresh,
+            "depth2_vol_min_turn": search_cfg.depth2_vol_min_turn,
+            "vol_seed_scale": search_cfg.vol_seed_scale,
             "depth2_cells": search_cfg.depth2_cells, "depth2_k": search_cfg.depth2_k,
             "depth2_seeds": search_cfg.depth2_seeds, "depth2_children": search_cfg.depth2_children,
             "search_preview": search_cfg.search_preview,

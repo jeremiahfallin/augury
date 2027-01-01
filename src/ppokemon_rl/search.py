@@ -68,15 +68,31 @@ _COMPETITIVE_SPREADS = (
 )
 
 
-_PROTECT_MOVES = (
+_PROTECT_MOVES = frozenset({
     "protect", "detect", "kingsshield", "spikyshield", "banefulbunker",
     "wideguard", "quickguard", "silktrap", "burningbulwark", "obstruct", "endure",
-)
-_SUPPORT_MOVES = (
-    "encore", "fakeout", "tailwind", "trickroom", "followme", "ragepowder",
-    "helpinghand", "partingshot", "allyswitch", "sleeppowder", "spore",
+})
+_REDIRECT_ALLY_MOVES = frozenset({
+    "followme", "ragepowder", "helpinghand", "coaching", "allyswitch", "encore",
+})
+_PIVOT_MOVES = frozenset({
+    "partingshot", "uturn", "voltswitch", "flipturn", "chillyreception",
+})
+_SUPPORT_MOVES = frozenset({
+    "fakeout", "tailwind", "trickroom", "sleeppowder", "spore",
     "taunt", "willowisp", "thunderwave", "icywind", "snarl",
-)
+    "wideguard", "quickguard",
+})
+
+
+def _choice_move_names(parts: list[str]) -> tuple[str, ...]:
+    """Extract canonical move names from split Showdown choice parts."""
+    out: list[str] = []
+    for p in parts:
+        toks = p.split()
+        if len(toks) >= 2 and toks[0] == "move":
+            out.append(toks[1])
+    return tuple(out)
 
 
 def _select_diverse_candidates(
@@ -88,7 +104,7 @@ def _select_diverse_candidates(
     diverse: bool = True,
 ) -> np.ndarray:
     """Select up to `k` legal action indices, preserving high-prior moves while guaranteeing
-    category coverage for switches, Protects, key support/disruption moves, and non-Mega lines."""
+    category coverage for switches, Protects, redirection/ally-support, pivots, disruption, and non-Mega lines."""
     n = len(choices)
     order = np.argsort(-probs)
     if n <= k or not diverse or k <= 3:
@@ -104,6 +120,8 @@ def _select_diverse_candidates(
     seen_sw_prot_key: set[tuple[int, str]] = set()
     dsw: list[int] = []
     prot: list[int] = []
+    redir: list[int] = []
+    piv: list[int] = []
     supp: list[int] = []
     no_mega: list[int] = []
 
@@ -111,9 +129,10 @@ def _select_diverse_candidates(
         i = int(idx)
         c = choices[i]
         parts = c.split(", ")
+        mvs = _choice_move_names(parts)
         p0_sw = parts[0].startswith("switch ")
         p1_sw = len(parts) > 1 and parts[1].startswith("switch ")
-        has_prot = any(m in c for m in _PROTECT_MOVES)
+        has_prot = any(m in _PROTECT_MOVES for m in mvs)
         if p0_sw:
             sw0.append(i)
             if parts[0] not in seen_sw0_tgt:
@@ -133,7 +152,11 @@ def _select_diverse_candidates(
                 sw_prot_distinct.append(i)
         if has_prot:
             prot.append(i)
-        if any(m in c for m in _SUPPORT_MOVES):
+        if any(m in _REDIRECT_ALLY_MOVES for m in mvs):
+            redir.append(i)
+        if any(m in _PIVOT_MOVES for m in mvs):
+            piv.append(i)
+        if any(m in _SUPPORT_MOVES for m in mvs):
             supp.append(i)
         if " mega" not in c:
             no_mega.append(i)
@@ -145,12 +168,14 @@ def _select_diverse_candidates(
     if is_opp:
         if k >= 16:
             # Stage-1 Double-Oracle screening pool: guarantee full switch+protect, distinct-bench
-            # switch+action, and double-switch coverage so defensive pivots aren't dropped before Stage 1.
-            k_base = max(4, k - 12)
+            # switch+action, redirection/ally-support, pivot, and double-switch coverage.
+            k_base = max(4, k - 14)
             quotas.extend(sw_prot_distinct[:2])
             quotas.extend(sw0_distinct[:2])
             quotas.extend(sw1_distinct[:2])
             quotas.extend(prot[:2])
+            quotas.extend(redir[:2])
+            quotas.extend(piv[:2])
             quotas.extend(supp[:2])
             if top3_all_mega:
                 quotas.extend(no_mega[:2])
@@ -161,11 +186,13 @@ def _select_diverse_candidates(
             quotas.extend(sw0[:3])
             quotas.extend(sw1[:3])
         else:
-            k_base = max(2, k - 7)
+            k_base = max(2, k - 8)
             quotas.extend(sw_prot_distinct[:1])
             quotas.extend(sw0_distinct[:2])
             quotas.extend(sw1_distinct[:2])
             quotas.extend(prot[:2])
+            quotas.extend(redir[:1])
+            quotas.extend(piv[:1])
             quotas.extend(supp[:1])
             if top3_all_mega:
                 quotas.extend(no_mega[:2])
@@ -173,14 +200,15 @@ def _select_diverse_candidates(
                 quotas.extend(no_mega[:1])
             quotas.extend(dsw[:1])
     else:
-        k_base = max(2, k - 5) if k >= 8 else max(2, k - 4)
+        k_base = max(2, k - 6) if k >= 10 else (max(2, k - 5) if k >= 8 else max(2, k - 4))
         quotas.extend(sw0_distinct[:1])
         quotas.extend(sw1_distinct[:1])
         quotas.extend(prot[:1])
+        quotas.extend(redir[:1])
+        quotas.extend(piv[:1])
+        quotas.extend(supp[:1])
         if top3_all_mega:
             quotas.extend(no_mega[:1])
-        else:
-            quotas.extend(supp[:1])
         quotas.extend(sw_prot_distinct[:1])
 
     selected: list[int] = [int(i) for i in order[:k_base]]
@@ -235,6 +263,7 @@ class SearchConfig:
     opp_source: str = "policy"  # "policy" (on determinized world), "aux" (egocentric aux['opp']), or "blend"
     depth2_max_alive: int = 2  # trigger selective ply-2 refinement when both sides have <= this many alive (0=off)
     depth2_vol_thresh: float = 0.0  # trigger selective ply-2 when predicted 1-turn volatility >= this (0=off)
+    depth2_vol_min_turn: int = 1  # minimum turn for volatility-triggered ply-2 (e.g. 4 skips Turn 1-3 CTS uncertainty)
     vol_seed_scale: float = 0.0  # JEPAfish 3-tier seed scaling around `seeds` by predicted volatility (0=off, e.g. 0.5)
     depth2_cells: int = 4  # top `d2 × d2` active cells refined to depth 2 in endgame
     depth2_k: int = 6  # max candidate actions per side at ply 2
@@ -1840,6 +1869,7 @@ class MatrixSearcher:
             if (
                 not do_depth2
                 and cfg.depth2_vol_thresh > 0.0
+                and int(env.turn) >= cfg.depth2_vol_min_turn
                 and root_vol is not None
                 and root_vol >= cfg.depth2_vol_thresh
             ):
