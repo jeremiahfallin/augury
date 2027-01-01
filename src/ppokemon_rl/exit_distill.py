@@ -1067,6 +1067,9 @@ def main() -> None:
     ap.add_argument("--w-z", type=float, default=0.20, help="weight of terminal battle outcome in v_target")
     # Search config for collection (fast training-grade Search v4 defaults)
     ap.add_argument("--search-k", type=int, default=8)
+    ap.add_argument("--search-my-screen-k", type=int, default=0,
+                    help="Stage-1 coarse-to-fine own-candidate screening pool (> --search-k enables screening, e.g. 24)")
+    ap.add_argument("--search-my-screen-seeds", type=int, default=2)
     ap.add_argument("--search-opp-k", type=int, default=12)
     ap.add_argument("--search-opp-screen-k", type=int, default=0, help="Stage-1 Double-Oracle opponent screening pool (e.g. 24)")
     ap.add_argument("--search-opp-screen-seeds", type=int, default=2, help="CRN seeds per cell in Stage-1 opponent screening")
@@ -1074,7 +1077,11 @@ def main() -> None:
     ap.add_argument("--search-seeds", type=int, default=8)
     ap.add_argument("--search-worlds", type=int, default=2)
     ap.add_argument("--search-prior-bonus", type=float, default=0.04)
+    ap.add_argument("--search-prior-floor", type=float, default=0.002)
     ap.add_argument("--search-depth2-alive", type=int, default=2)
+    ap.add_argument("--search-depth2-vol", type=float, default=0.0)
+    ap.add_argument("--search-depth2-vol-min-turn", type=int, default=1)
+    ap.add_argument("--search-vol-seed-scale", type=float, default=0.0)
     ap.add_argument("--search-depth2-cells", type=int, default=3)
     ap.add_argument("--search-depth2-k", type=int, default=5)
     ap.add_argument("--search-depth2-seeds", type=int, default=2)
@@ -1147,14 +1154,19 @@ def main() -> None:
             for p in ckpt_paths
         ]
         scfg = SearchConfig(
-            top_k=args.search_k, opp_top_k=args.search_opp_k,
+            top_k=args.search_k,
+            my_screen_k=args.search_my_screen_k, my_screen_seeds=args.search_my_screen_seeds,
+            opp_top_k=args.search_opp_k,
             opp_screen_k=args.search_opp_screen_k, opp_screen_seeds=args.search_opp_screen_seeds,
             seeds=args.search_seeds, worlds=args.search_worlds, crn=True,
             diverse_candidates=True, determinize=True, determinize_spreads=True,
             belief_tracking=True, opp_prior_weight=args.search_opp_prior,
-            prior_bonus=args.search_prior_bonus, prior_floor=0.002,
+            prior_bonus=args.search_prior_bonus, prior_floor=args.search_prior_floor,
             min_prob=0.12, temp=0.5, opp_source="blend",
             depth2_max_alive=args.search_depth2_alive,
+            depth2_vol_thresh=args.search_depth2_vol,
+            depth2_vol_min_turn=args.search_depth2_vol_min_turn,
+            vol_seed_scale=args.search_vol_seed_scale,
             depth2_cells=args.search_depth2_cells,
             depth2_k=args.search_depth2_k,
             depth2_seeds=args.search_depth2_seeds,

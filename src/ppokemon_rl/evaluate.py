@@ -332,6 +332,10 @@ def main() -> None:
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True, help="BF16 mixed precision on CUDA")
     ap.add_argument("--search", action="store_true", help="enable Bayesian Nash 1-turn matrix search (`search.py`)")
     ap.add_argument("--search-k", type=int, default=10, help="top-K joint actions for `side` in matrix search")
+    ap.add_argument("--search-my-screen-k", type=int, default=0,
+                    help="Stage-1 coarse-to-fine own-candidate screening pool (> --search-k enables screening, e.g. 24)")
+    ap.add_argument("--search-my-screen-seeds", type=int, default=2,
+                    help="CRN seeds per cell during Stage-1 own-candidate screening")
     ap.add_argument("--search-opp-k", type=int, default=0, help="top-K opponent replies (0 = same as --search-k)")
     ap.add_argument("--search-opp-screen-k", type=int, default=0, help="Stage-1 Double-Oracle opponent screening pool (0 = off)")
     ap.add_argument("--search-opp-screen-seeds", type=int, default=2, help="CRN seeds per cell in Stage-1 opponent screening")
@@ -441,6 +445,8 @@ def main() -> None:
     if args.search:
         scfg = SearchConfig(
             top_k=args.search_k,
+            my_screen_k=args.search_my_screen_k,
+            my_screen_seeds=args.search_my_screen_seeds,
             opp_top_k=args.search_opp_k,
             opp_screen_k=args.search_opp_screen_k,
             opp_screen_seeds=args.search_opp_screen_seeds,

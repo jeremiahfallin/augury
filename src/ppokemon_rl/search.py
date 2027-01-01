@@ -200,16 +200,32 @@ def _select_diverse_candidates(
                 quotas.extend(no_mega[:1])
             quotas.extend(dsw[:1])
     else:
-        k_base = max(2, k - 6) if k >= 10 else (max(2, k - 5) if k >= 8 else max(2, k - 4))
-        quotas.extend(sw0_distinct[:1])
-        quotas.extend(sw1_distinct[:1])
-        quotas.extend(prot[:1])
-        quotas.extend(redir[:1])
-        quotas.extend(piv[:1])
-        quotas.extend(supp[:1])
-        if top3_all_mega:
-            quotas.extend(no_mega[:1])
-        quotas.extend(sw_prot_distinct[:1])
+        if k >= 16:
+            # Stage-1 own-candidate screening pool: wide coverage across redirection/ally-support,
+            # damaging pivots, switches, Protects, disruption, and non-Mega lines.
+            k_base = max(4, k - 14)
+            quotas.extend(sw0_distinct[:2])
+            quotas.extend(sw1_distinct[:2])
+            quotas.extend(prot[:2])
+            quotas.extend(redir[:3])
+            quotas.extend(piv[:3])
+            quotas.extend(supp[:2])
+            if top3_all_mega:
+                quotas.extend(no_mega[:2])
+            elif top3_has_mega:
+                quotas.extend(no_mega[:1])
+            quotas.extend(sw_prot_distinct[:2])
+        else:
+            k_base = max(2, k - 6) if k >= 10 else (max(2, k - 5) if k >= 8 else max(2, k - 4))
+            quotas.extend(sw0_distinct[:1])
+            quotas.extend(sw1_distinct[:1])
+            quotas.extend(prot[:1])
+            quotas.extend(redir[:1])
+            quotas.extend(piv[:1])
+            quotas.extend(supp[:1])
+            if top3_all_mega:
+                quotas.extend(no_mega[:1])
+            quotas.extend(sw_prot_distinct[:1])
 
     selected: list[int] = [int(i) for i in order[:k_base]]
     seen = set(selected)
@@ -234,6 +250,8 @@ def _select_diverse_candidates(
 @dataclass
 class SearchConfig:
     top_k: int = 10  # max candidate joint actions for `side` in the payoff matrix
+    my_screen_k: int = 0  # Stage-1 coarse-to-fine own-candidate screening pool (> top_k enables screening)
+    my_screen_seeds: int = 2  # CRN seeds per cell during Stage-1 own-candidate screening
     opp_top_k: int = 0  # max opponent candidate replies (0 = same as `top_k`)
     opp_screen_k: int = 0  # Stage-1 Double-Oracle screening pool (> opp_top_k enables coarse-to-fine screening)
     opp_screen_seeds: int = 2  # CRN seeds per cell during Stage-1 opponent screening
@@ -1389,6 +1407,79 @@ class MatrixSearcher:
             opp_pr[w] = pr / s if s > 1e-12 else np.full(eff_k, 1.0 / eff_k)
         return opp_idx, opp_pr
 
+    def _screen_my_candidates(
+        self,
+        world_env0: ppk_py.Env,
+        side: int,
+        scr_my_cands: np.ndarray,
+        my_probs_all: np.ndarray,
+        opp_cands0: np.ndarray,
+        opp_waiting: bool,
+        k_me: int,
+        *,
+        me_cts: SingleEnvCTSTracker | None = None,
+        opp_cts: SingleEnvCTSTracker | None = None,
+    ) -> tuple[np.ndarray, int]:
+        """Stage-1 coarse-to-fine own-candidate screening on World 0 (MAP belief):
+        evaluates `K_my_screen × min(8, K_opp) × my_screen_seeds` cheaply and promotes the
+        `k_me` strongest own candidates (Nash-active + best-response + highest EV + top prior)
+        so sub-1% redirection/pivot/support plays survive into Stage-2 full-seed Nash."""
+        eff_scr = len(scr_my_cands)
+        eff_k = max(1, min(k_me, eff_scr))
+        if eff_scr <= eff_k:
+            return scr_my_cands, 0
+
+        opp_sub = opp_cands0[:1] if opp_waiting else opp_cands0[: min(8, len(opp_cands0))]
+        scr_seeds = max(1, int(self.cfg.my_screen_seeds))
+        scr_leaves = eff_scr * len(opp_sub) * scr_seeds
+        pool_scr = self._ensure_pool(world_env0, scr_leaves, ply2=False)
+        M_scr, _, _, _ = self._rollout_world(
+            pool_scr, world_env0, side, scr_my_cands, opp_sub, opp_waiting, scr_seeds,
+            capture_cells=False, me_cts=me_cts, opp_cts=opp_cts,
+        )
+        scr_prior = my_probs_all[scr_my_cands].astype(np.float64)
+        scr_prior /= max(float(scr_prior.sum()), 1e-12)
+        pikl_scr: np.ndarray | float = (
+            self.cfg.prior_bonus * np.log(np.maximum(scr_prior, max(self.cfg.prior_floor, 1e-6)))[None, :, None]
+            if self.cfg.prior_bonus > 0.0
+            else 0.0
+        )
+        p_s1, q_s1, _, _ = solve_bayesian_nash_rm_plus(
+            M_scr[None, :, :] + pikl_scr,
+            iters=150,
+            opp_priors=None,
+            opp_prior_weight=0.0,
+        )
+        ev_s1 = M_scr @ q_s1[0]
+        if isinstance(pikl_scr, np.ndarray):
+            ev_s1 = ev_s1 + pikl_scr[0, :, 0]
+
+        chosen_local: list[int] = []
+        seen: set[int] = set()
+
+        def _add(i: int) -> None:
+            if i not in seen and len(chosen_local) < eff_k:
+                seen.add(i)
+                chosen_local.append(i)
+
+        # 1. All Nash-active own rows in Stage-1 equilibrium
+        for i in np.argsort(-p_s1):
+            if p_s1[int(i)] >= 0.015:
+                _add(int(i))
+        # 2. Best own response against each of the top opponent replies
+        for j in range(min(6, M_scr.shape[1])):
+            _add(int(np.argmax(M_scr[:, j])))
+        # 3. Top rows by equilibrium EV (captures high-value tail lines like Follow Me / Flip Turn)
+        for i in np.argsort(-ev_s1):
+            _add(int(i))
+        # 4. Backfill any remaining slots by raw policy prior
+        for i in range(eff_scr):
+            _add(i)
+
+        promoted = scr_my_cands[np.asarray(chosen_local, dtype=np.int32)]
+        promoted = promoted[np.argsort(-my_probs_all[promoted])].astype(np.int32)
+        return promoted, scr_leaves
+
     def _screen_opp_candidates(
         self,
         world_envs: list[ppk_py.Env],
@@ -1846,8 +1937,10 @@ class MatrixSearcher:
             )
 
         k_me = min(cfg.top_k, n_choices)
+        want_my_screen = bool(cfg.my_screen_k > k_me and req_me != "teampreview")
+        prop_my_k = min(cfg.my_screen_k, n_choices) if want_my_screen else k_me
         my_cands = _select_diverse_candidates(
-            choices, my_probs_all, k_me, is_opp=False,
+            choices, my_probs_all, prop_my_k, is_opp=False,
             diverse=(cfg.diverse_candidates and req_me != "teampreview"),
         )
         my_prior = my_probs_all[my_cands].astype(np.float64)
@@ -1913,12 +2006,27 @@ class MatrixSearcher:
         )
 
         # 3. Propose world-specific opponent candidate replies in ONE batched GPU forward (B = W),
-        #    with optional Stage-1 Double-Oracle screening (`opp_screen_k > opp_top_k`) on World 0.
+        #    with optional Stage-1 own-candidate (`my_screen_k > top_k`) and Double-Oracle opponent
+        #    (`opp_screen_k > opp_top_k`) screening on World 0.
         scr_leaves = 0
         if opp_waiting:
             opp_cands = np.full((n_worlds, 1), -1, dtype=np.int32)
             opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
             k_opp = 1
+            if want_my_screen and len(my_cands) > k_me:
+                my_cands, my_scr_leaves = self._screen_my_candidates(
+                    world_envs[0], side, my_cands, my_probs_all, opp_cands[0], True, k_me,
+                    me_cts=me_cts, opp_cts=opp_cts,
+                )
+                scr_leaves += my_scr_leaves
+                k_me = len(my_cands)
+                my_prior = my_probs_all[my_cands].astype(np.float64)
+                my_prior /= max(float(my_prior.sum()), 1e-12)
+                pikl_term = (
+                    cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
+                    if cfg.prior_bonus > 0.0
+                    else 0.0
+                )
         else:
             # Derive legal opponent action count strictly from determinized worlds (zero CTS leakage!)
             world_min_opp = min(len(w.legal_choices(opp_side)) for w in world_envs)
@@ -1927,6 +2035,20 @@ class MatrixSearcher:
                 opp_cands = np.full((n_worlds, 1), -1, dtype=np.int32)
                 opp_priors = np.ones((n_worlds, 1), dtype=np.float64)
                 k_opp = 1
+                if want_my_screen and len(my_cands) > k_me:
+                    my_cands, my_scr_leaves = self._screen_my_candidates(
+                        world_envs[0], side, my_cands, my_probs_all, opp_cands[0], True, k_me,
+                        me_cts=me_cts, opp_cts=opp_cts,
+                    )
+                    scr_leaves += my_scr_leaves
+                    k_me = len(my_cands)
+                    my_prior = my_probs_all[my_cands].astype(np.float64)
+                    my_prior /= max(float(my_prior.sum()), 1e-12)
+                    pikl_term = (
+                        cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
+                        if cfg.prior_bonus > 0.0
+                        else 0.0
+                    )
             else:
                 opp_k_cfg = cfg.opp_top_k if cfg.opp_top_k > 0 else cfg.top_k
                 est_k_opp = min(opp_k_cfg, world_min_opp)
@@ -1935,11 +2057,26 @@ class MatrixSearcher:
                 opp_cands, opp_priors = self._propose_opp_for_worlds(
                     world_envs, opp_side, aux_opp_logits, prop_k, opp_cts=opp_cts,
                 )
+                if want_my_screen and len(my_cands) > k_me:
+                    my_cands, my_scr_leaves = self._screen_my_candidates(
+                        world_envs[0], side, my_cands, my_probs_all, opp_cands[0], False, k_me,
+                        me_cts=me_cts, opp_cts=opp_cts,
+                    )
+                    scr_leaves += my_scr_leaves
+                    k_me = len(my_cands)
+                    my_prior = my_probs_all[my_cands].astype(np.float64)
+                    my_prior /= max(float(my_prior.sum()), 1e-12)
+                    pikl_term = (
+                        cfg.prior_bonus * np.log(np.maximum(my_prior, max(cfg.prior_floor, 1e-6)))[None, :, None]
+                        if cfg.prior_bonus > 0.0
+                        else 0.0
+                    )
                 if want_screen and opp_cands.shape[1] > est_k_opp:
-                    opp_cands, opp_priors, scr_leaves = self._screen_opp_candidates(
+                    opp_cands, opp_priors, opp_scr_leaves = self._screen_opp_candidates(
                         world_envs, side, my_cands, my_prior, opp_cands, opp_priors, est_k_opp,
                         pikl_term, me_cts=me_cts, opp_cts=opp_cts,
                     )
+                    scr_leaves += opp_scr_leaves
                 k_opp = opp_cands.shape[1]
 
         # 4. Evaluate each world's K_me × K_opp payoff matrix in parallel on one persistent VecEnv

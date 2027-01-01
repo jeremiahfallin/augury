@@ -429,6 +429,35 @@ def test_diverse_candidates_preserves_redirection_and_pivots_on_mega_turns():
     assert "move uturn +1, move moonblast +2" in picked_opp
 
 
+def test_my_screen_k_stage1_own_screening():
+    """Verify Stage-1 coarse-to-fine own-candidate screening (`my_screen_k > top_k`) runs cleanly,
+    expands Stage-1 leaves while preserving `top_k` final candidates, and leaves `my_screen_k=0` unchanged."""
+    torch.manual_seed(11)
+    rng = random.Random(101)
+    t1 = ppk_py.random_team(random_seed(rng), fast=True)
+    t2 = ppk_py.random_team(random_seed(rng), fast=True)
+    env = ppk_py.Env(random_seed(rng), t1, t2)
+    env.step(env.legal_choices(0)[0], env.legal_choices(1)[0])
+    assert env.request_state(0) == "move"
+
+    agent = make_agent(_small_xformer_cfg(cts=True, aux=auxiliary.parse_heads("all,cts,volatility")))
+    base_cfg = SearchConfig(
+        top_k=4, my_screen_k=0, opp_top_k=4, opp_screen_k=8, opp_screen_seeds=2,
+        seeds=4, worlds=2, depth2_max_alive=0, threads=1, cts=True, cts_prior="none",
+    )
+    scr_cfg = copy.copy(base_cfg)
+    scr_cfg.my_screen_k = 16
+    scr_cfg.my_screen_seeds = 2
+
+    res_base = MatrixSearcher(agent, "cpu", base_cfg, rng=random.Random(7)).decide(env, 0)
+    res_scr = MatrixSearcher(agent, "cpu", scr_cfg, rng=random.Random(7)).decide(env, 0)
+
+    assert len(res_scr.candidates) <= base_cfg.top_k
+    assert res_scr.leaves > res_base.leaves
+    assert math.isfinite(res_scr.value) and abs(res_scr.value) <= 1.0001
+    assert np.isclose(float(res_scr.probs.sum()), 1.0, atol=1e-5)
+
+
 def test_league_compat_with_volatility_head():
     """Models with the `volatility` aux head stack and run cleanly in `League` / `BatchedTransformerRunner`."""
     torch.manual_seed(0)
