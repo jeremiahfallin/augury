@@ -1,7 +1,7 @@
 [project]
 name = "ppokemon-rl"
 version = "0.1.0"
-description = "RL training on the ppokemon battle engine (Pokémon Champions doubles, Regulation M-C / M-D)"
+description = "Augur: RL training on the ppokemon battle engine (Pokémon Champions doubles, Regulation M-C / M-D)"
 readme = "README.md"
 authors = [
     { name = "Jeremiah", email = "jeremiah.fallin@gmail.com" }

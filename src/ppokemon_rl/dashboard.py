@@ -1,4 +1,4 @@
-"""Lightweight read-only training dashboard for `ppokemon-rl`.
+"""Lightweight read-only training dashboard for Augur (`ppokemon-rl`).
 
     uv run ppk-dash                                # http://127.0.0.1:8019 reading ./runs
     uv run ppk-dash --host 0.0.0.0 --port 8019     # LAN-accessible (e.g. via server/dashboard.sh)
@@ -1130,7 +1130,7 @@ def main() -> None:
     ap.add_argument("--runs", type=Path, default=PROJECT_DIR / "runs", help="runs directory to watch")
     args = ap.parse_args()
     server = create_server(args.runs, args.host, args.port)
-    print(f"ppokemon-rl dashboard reading {args.runs} -> http://{args.host}:{args.port}", flush=True)
+    print(f"Augur dashboard reading {args.runs} -> http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

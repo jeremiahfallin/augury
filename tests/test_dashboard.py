@@ -112,7 +112,7 @@ def test_http_endpoints_serve_strict_json_and_html(tmp_path):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"{base}/") as r:
             body = r.read().decode("utf-8")
-            assert r.status == 200 and "ppokemon-rl" in body
+            assert r.status == 200 and "Augur" in body
         with opener.open(f"{base}/api/runs") as r:
             data = json.loads(r.read())
             assert [x["name"] for x in data["runs"]] == ["test-run"]

@@ -1,6 +1,6 @@
-# ppokemon-rl
+# Augur
 
-Reinforcement learning on the ppokemon battle engine: a Rust engine for Pokémon Champions
+Reinforcement learning bot (`ppokemon-rl`) trained on the ppokemon battle engine: a Rust engine for Pokémon Champions
 doubles (Regulation M-C / M-D) that matches Pokémon Showdown bug-for-bug, written by an unattended
 coding agent on the server (tower) and checked against Showdown around the clock.
 

@@ -1,6 +1,6 @@
-# ppokemon-rl
+# Augur (`ppokemon-rl`)
 
-Jeremiah's RL training project for the ppokemon battle engine. `README.md` has the layout,
+Jeremiah's RL training project for Augur on the ppokemon battle engine. `README.md` has the layout,
 commands and server setup.
 
 - The engine is `../ppokemon-engine` (a clone of the engine supervisor's repository on tower),
